@@ -86,6 +86,7 @@ impl PermissionPolicy for RbacPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contracts::RoleDef;
     use serde_json::json;
 
     fn table() -> RoleTable {

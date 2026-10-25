@@ -45,8 +45,14 @@ arch-preview.png
 arch-final.png
 # 注意: agent-kit-flow-diagram.png 与 agent-kit-*.html 是交付物,不忽略
 
+# ===== 场景 demo 构建产物(ops-agent-demo / ops-agent-py / ops-agent-ts) =====
+ops-agent-demo/target/
+ops-agent-ts/node_modules/
+
 # ===== 环境与密钥(永远不要提交) =====
 .env
 .env.*
 *.key
 /agent-kit/core/target/
+
+target/

@@ -46,9 +46,9 @@ pub fn experience_text(state: &crate::contracts::RunState) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    // 截断 input 防止超长
-    let input_preview = if state.input.len() > 120 {
-        format!("{}...", &state.input[..120])
+    // 截断 input 防止超长(按字符截断,字节切片会在多字节 UTF-8 边界处 panic)
+    let input_preview = if state.input.chars().count() > 120 {
+        format!("{}...", state.input.chars().take(120).collect::<String>())
     } else {
         state.input.clone()
     };
@@ -65,6 +65,7 @@ pub fn experience_text(state: &crate::contracts::RunState) -> String {
 mod tests {
     use super::*;
     use crate::contracts::{Message, RunStatus};
+    use serde_json::json;
 
     fn state(steps: u32, with_tools: bool, status: RunStatus) -> crate::contracts::RunState {
         let mut messages = vec![Message::user("deploy the service")];
@@ -119,5 +120,14 @@ mod tests {
         assert!(text.contains("3 steps"));
         assert!(text.contains("file_read×1"));
         assert!(text.contains("deployed successfully"));
+    }
+
+    #[test]
+    fn experience_text_cjk_input_does_not_panic() {
+        // 超过 120 字节的中文输入:字节切片会 panic 在多字节字符边界内
+        let mut s = state(2, false, RunStatus::Finished);
+        s.input = "排查线上告警".repeat(40);
+        let text = experience_text(&s);
+        assert!(text.contains("排查线上告警"));
     }
 }

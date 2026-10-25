@@ -457,7 +457,7 @@ mod tests {
         assert!(
             results[0].1.contains("Rust"),
             "top result should be about Rust: {:?}",
-            results.iter().map(|r| &r.1[..20.min(r.1.len())]).collect::<Vec<_>>()
+            results.iter().map(|r| r.1.chars().take(20).collect::<String>()).collect::<Vec<_>>()
         );
     }
 

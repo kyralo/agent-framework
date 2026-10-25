@@ -1,0 +1,34 @@
+{
+  "manifest_version": 1,
+  "protocol_version": 1,
+  "limits": {
+    "total_steps": 24,
+    "max_depth": 2,
+    "parallel_tools": 4,
+    "llm_retries": 2,
+    "context_budget": 24000,
+    "result_ref_bytes": 65536
+  },
+  "roles": {
+    "operator": { "allow": ["read", "write"], "ask": ["dangerous"] },
+    "reviewer": { "allow": ["read"], "deny": ["write", "dangerous"] }
+  },
+  "profiles": {
+    "default": { "max_steps": 10, "roles": ["operator"] },
+    "reviewer": { "system_prompt": "You are a strict ops reviewer.", "max_steps": 4, "roles": ["reviewer"] },
+    "writer": {
+      "system_prompt": "You are an IT ops agent. Be concise.",
+      "max_steps": 12,
+      "roles": ["operator"],
+      "review": { "critic": "reviewer", "max_revisions": 2 }
+    }
+  },
+  "layers": {
+    "capability": {
+      "llm":   { "extensions": [ { "plugin": "ops-agent", "mode": "replace", "required": true } ] },
+      "tools": { "extensions": [ { "plugin": "ops-agent", "mode": "add", "required": true } ] }
+    },
+    "policy": { "permission": { "builtin": "rbac" } },
+    "foundation": { "state_store": { "builtin": "sqlite" } }
+  }
+}
