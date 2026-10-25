@@ -1,0 +1,52 @@
+# ===== Rust 基座 (core/) =====
+core/target/
+core/.agent-kit-state/
+core/.agent-kit-state-blobs-test*/
+core/*.db
+
+# ===== Java SDK (sdk-java/) =====
+sdk-java/target/
+sdk-java/.classpath
+sdk-java/.project
+sdk-java/.settings/
+*.class
+
+# ===== Python SDK (sdk-python/) =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+*.db
+
+# ===== TypeScript SDK (sdk-typescript/) =====
+sdk-typescript/node_modules/
+sdk-typescript/dist/
+
+# ===== 运行时产物(测试/演示产生的状态目录与数据库) =====
+.agent-kit-state/
+.agent-kit-state*/
+*.db
+*.sqlite
+
+# ===== IDE / 编辑器 =====
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ===== 临时与预览产物(截图/中间渲染) =====
+arch-preview.png
+arch-final.png
+# 注意: agent-kit-flow-diagram.png 与 agent-kit-*.html 是交付物,不忽略
+
+# ===== 环境与密钥(永远不要提交) =====
+.env
+.env.*
+*.key
+/agent-kit/core/target/

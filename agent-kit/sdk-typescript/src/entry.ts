@@ -1,0 +1,323 @@
+/** 应用入口：Node 进程拉起 Rust 基座，注册扩展实现，并经控制连接下发任务。
+ *
+ * 生命周期：start() 拉起基座子进程（带随机口令）→ 读到 AGENT_KIT_READY 行拿到端口
+ * → 扩展连入 → 控制连接连入。close() 请求基座退出并回收子进程；
+ * Node 进程被强杀时，基座因 stdin 管道关闭而自行退出。 */
+
+import { ChildProcess, spawn } from "child_process";
+import * as crypto from "crypto";
+import * as net from "net";
+import { createInterface } from "readline";
+
+import { PluginRuntime } from "./runtime";
+import { Envelope, FrameReader, encodeFrame, helloEnvelope, requestEnvelope } from "./protocol";
+
+export class AgentException extends Error {
+  constructor(readonly code: string, message: string) {
+    super(`${code}: ${message}`);
+  }
+}
+
+/** 一次运行（或恢复）的结果。 */
+export class RunResult {
+  constructor(private readonly raw: any) {}
+
+  get runId(): string { return this.raw.run_id ?? ""; }
+  get sessionId(): string { return this.raw.session_id ?? ""; }
+  get status(): string { return this.raw.status ?? ""; }
+  get answer(): string | null { return this.raw.answer ?? null; }
+  get steps(): number { return this.raw.steps ?? 0; }
+  get events(): any[] { return this.raw.events ?? []; }
+  get resumeToken(): string | null { return this.raw.resume_token ?? null; }
+  get suspendedReason(): string | null { return this.raw.suspended_reason ?? null; }
+
+  suspended(): boolean { return this.status === "suspended"; }
+  finished(): boolean { return this.status === "finished"; }
+}
+
+export interface RunOptions {
+  profile?: string;
+  sessionId?: string;
+  /** 主体角色（RBAC），进入 run 请求并与 profile 指派取并集。 */
+  roles?: string[];
+}
+
+/** 控制连接：应用入口经它向基座下发任务。请求串行（同一时刻一个在途任务）。
+ * 这条连接断开，基座会认为入口已不在并退出。 */
+export class ControlClient {
+  private sock?: net.Socket;
+  private reader = new FrameReader();
+  private pending = new Map<string, { resolve: (e: Envelope) => void; reject: (e: Error) => void }>();
+  private seq = 0;
+
+  static async connect(host: string, port: number, token?: string): Promise<ControlClient> {
+    const client = new ControlClient();
+    client.sock = await new Promise<net.Socket>((resolve, reject) => {
+      const s = net.connect({ host, port });
+      const timer = setTimeout(() => {
+        s.destroy();
+        reject(new Error("control connect timeout"));
+      }, 3000);
+      s.once("connect", () => {
+        clearTimeout(timer);
+        s.setNoDelay(true);
+        resolve(s);
+      });
+      s.once("error", (e) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+    });
+
+    const hello: any = { protocol: 1, role: "control", plugin: "entry" };
+    if (token !== undefined) {
+      hello.token = token;
+    }
+    client.startReading();
+    const ack = await client.call(helloEnvelope("hello-control", hello), 8000);
+    const payload = (ack.payload ?? {}) as any;
+    if (payload.error) {
+      client.close();
+      throw new Error(`base refused control connection: ${payload.error}`);
+    }
+    return client;
+  }
+
+  private call(env: Envelope, timeoutMs = 120000): Promise<Envelope> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(env.id);
+        reject(new Error(`control call timeout: ${env.method}`));
+      }, timeoutMs);
+      this.pending.set(env.id, {
+        resolve: (e) => {
+          clearTimeout(timer);
+          resolve(e);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      this.write(env).catch((e) => {
+        clearTimeout(timer);
+        this.pending.delete(env.id);
+        reject(e);
+      });
+    });
+  }
+
+  private write(env: Envelope): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const sock = this.sock;
+      if (!sock || sock.destroyed) {
+        reject(new Error("control connection closed"));
+        return;
+      }
+      sock.write(encodeFrame(env), () => resolve());
+    });
+  }
+
+  /** 挂上帧处理；由 connect 之后调用。 */
+  startReading(): void {
+    const sock = this.sock!;
+    sock.on("data", (chunk: Buffer) => {
+      let frames: Envelope[];
+      try {
+        frames = this.reader.push(chunk);
+      } catch {
+        sock.destroy();
+        return;
+      }
+      for (const env of frames) {
+        const entry = this.pending.get(env.id);
+        if (entry) {
+          this.pending.delete(env.id);
+          if (env.error) {
+            entry.reject(new AgentException(env.error.code, env.error.message));
+          } else {
+            entry.resolve(env);
+          }
+        }
+      }
+    });
+    sock.on("close", () => {
+      for (const [, entry] of this.pending) {
+        entry.reject(new Error("base closed the control connection"));
+      }
+      this.pending.clear();
+    });
+  }
+
+  async run(input: string, options?: RunOptions): Promise<RunResult> {
+    const payload: any = { input };
+    if (options?.profile) {
+      payload.profile = options.profile;
+    }
+    if (options?.sessionId) {
+      payload.session_id = options.sessionId;
+    }
+    if (options?.roles && options.roles.length > 0) {
+      payload.roles = options.roles;
+    }
+    this.seq += 1;
+    const resp = await this.call(requestEnvelope(`r${this.seq}`, "agent", "run", "", payload));
+    return new RunResult(resp.payload);
+  }
+
+  /** 批准或拒绝一个挂起的运行，并让它继续。令牌只能用一次。 */
+  async resume(resumeToken: string, approve: boolean): Promise<RunResult> {
+    this.seq += 1;
+    const resp = await this.call(
+      requestEnvelope(`r${this.seq}`, "agent", "resume", "", { resume_token: resumeToken, approve }));
+    return new RunResult(resp.payload);
+  }
+
+  async scratchPut(sessionId: string, namespace: string, value: unknown): Promise<void> {
+    this.seq += 1;
+    await this.call(requestEnvelope(`r${this.seq}`, "agent", "scratch_put", "",
+      { session_id: sessionId, namespace, value }));
+  }
+
+  async scratchGet(sessionId: string, namespace: string): Promise<unknown> {
+    this.seq += 1;
+    const resp = await this.call(requestEnvelope(`r${this.seq}`, "agent", "scratch_get", "",
+      { session_id: sessionId, namespace }));
+    return (resp.payload as any)?.value ?? null;
+  }
+
+  /** 健康检查：返回基座状态。 */
+  async status(): Promise<any> {
+    this.seq += 1;
+    const resp = await this.call(requestEnvelope(`r${this.seq}`, "agent", "status", "", {}));
+    return resp.payload;
+  }
+
+  async shutdown(): Promise<void> {
+    try {
+      this.seq += 1;
+      await this.call(requestEnvelope(`r${this.seq}`, "agent", "shutdown", "", {}), 3000);
+    } catch {
+      // 基座可能已退出
+    }
+  }
+
+  close(): void {
+    this.sock?.destroy();
+    this.sock = undefined;
+  }
+}
+
+export interface AgentKitOptions {
+  manifest: string;
+  plugin?: PluginRuntime;
+  /** Rust 基座可执行文件；缺省读环境变量 AGENT_KIT_BASE。 */
+  base?: string;
+  startupTimeoutMs?: number;
+}
+
+export class AgentKit {
+  private child?: ChildProcess;
+  private control?: ControlClient;
+
+  private constructor(private readonly plugin?: PluginRuntime) {}
+
+  static async start(opts: AgentKitOptions): Promise<AgentKit> {
+    const base = opts.base ?? process.env.AGENT_KIT_BASE;
+    if (!base) {
+      throw new Error("Rust base binary not configured: use base or AGENT_KIT_BASE");
+    }
+    const kit = new AgentKit(opts.plugin);
+    const token = crypto.randomUUID();
+    // stdin 保持打开：进程消失（含被强杀）时管道关闭，基座自行退出。
+    kit.child = spawn(base, [
+      "serve", "--manifest", opts.manifest, "--listen", "127.0.0.1:0", "--exit-on-stdin-eof",
+    ], {
+      env: { ...process.env, AGENT_KIT_TOKEN: token },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    try {
+      const addr = await kit.awaitReady(opts.startupTimeoutMs ?? 15000);
+      const colon = addr.lastIndexOf(":");
+      const host = addr.slice(0, colon);
+      const port = Number(addr.slice(colon + 1));
+
+      if (opts.plugin) {
+        await opts.plugin.connect(host, port, token, 5000);
+        opts.plugin.serve();
+      }
+      kit.control = await ControlClient.connect(host, port, token);
+      return kit;
+    } catch (e) {
+      kit.child.kill("SIGKILL");
+      throw e;
+    }
+  }
+
+  private awaitReady(timeoutMs: number): Promise<string> {
+    const child = this.child!;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`base did not become ready within ${timeoutMs}ms`)), timeoutMs);
+      const lines = createInterface({ input: child.stdout! });
+      lines.on("line", (line: string) => {
+        if (line.startsWith("AGENT_KIT_READY ")) {
+          clearTimeout(timer);
+          resolve(line.slice("AGENT_KIT_READY ".length).trim());
+        } else {
+          process.stderr.write(`[base stdout] ${line}\n`);
+        }
+      });
+      child.once("exit", () => {
+        clearTimeout(timer);
+        reject(new Error("base exited before it was ready"));
+      });
+    });
+  }
+
+  async run(input: string, options?: RunOptions): Promise<RunResult> {
+    return this.control!.run(input, options);
+  }
+
+  async resume(resumeToken: string, approve: boolean): Promise<RunResult> {
+    return this.control!.resume(resumeToken, approve);
+  }
+
+  async scratchPut(sessionId: string, namespace: string, value: unknown): Promise<void> {
+    await this.control!.scratchPut(sessionId, namespace, value);
+  }
+
+  async scratchGet(sessionId: string, namespace: string): Promise<unknown> {
+    return this.control!.scratchGet(sessionId, namespace);
+  }
+
+  /** 健康检查。 */
+  async status(): Promise<any> {
+    return this.control!.status();
+  }
+
+  /** 基座子进程的 pid，便于排查。 */
+  basePid(): number {
+    return this.child!.pid!;
+  }
+
+  async close(): Promise<void> {
+    await this.control?.shutdown();
+    this.control?.close();
+    this.plugin?.close();
+    const child = this.child;
+    if (child) {
+      child.stdin?.end();
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          setTimeout(resolve, 500);
+        }, 3000);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      this.child = undefined;
+    }
+  }
+}

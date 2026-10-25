@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Agent Kit 接入文档</title>
+<style>
+:root{--bg:#fafaf9;--s:#fff;--bd:#e7e5e4;--bds:#d6d3d1;--tx:#1c1917;--tx2:#57534e;--tx3:#a8a29e;--ac:#2563eb;--acs:#eff6ff;--gr:#059669;--r:12px;--sh:0 12px 40px rgba(0,0,0,.08)}
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:var(--bg);color:var(--tx);font-family:'DM Sans','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:16px;line-height:1.75;-webkit-font-smoothing:antialiased}
+.hero{padding:110px 40px 44px;text-align:center;max-width:860px;margin:0 auto}
+.hero .badge{display:inline-block;background:var(--acs);color:var(--ac);font-size:13px;font-weight:600;letter-spacing:.8px;text-transform:uppercase;padding:6px 16px;border-radius:20px;margin-bottom:18px}
+.hero h1{font-family:'DM Serif Display','Songti SC','Noto Serif SC',serif;font-size:42px;font-weight:400;line-height:1.2;letter-spacing:-1px}
+.hero h1 em{font-style:italic;color:var(--ac)}
+.hero p{font-size:16px;color:var(--tx2);margin-top:12px;line-height:1.8}
+.wrap{max-width:960px;margin:0 auto;padding:0 40px 60px}
+h2{font-family:'DM Serif Display','Songti SC','Noto Serif SC',serif;font-size:28px;font-weight:400;letter-spacing:-.4px;margin:52px 0 6px;padding-top:28px;border-top:1px solid var(--bd)}
+h2:first-of-type{border-top:none}
+h3{font-size:19px;font-weight:600;margin:30px 0 8px}
+h4{font-size:16px;font-weight:600;margin:22px 0 6px}
+p{margin:8px 0;color:var(--tx2)}
+p code{background:var(--acs);color:var(--ac);border-radius:4px;padding:1px 6px;font-family:monospace;font-size:.88em}
+pre{background:#1c1917;color:#e7e5e4;border-radius:10px;padding:18px 22px;overflow-x:auto;margin:14px 0;font-size:13px;line-height:1.6;font-family:'JetBrains Mono',monospace}
+pre.diagram-pre{background:var(--s);border:1px solid var(--bd);color:var(--tx2);font-size:12.5px}
+pre code{background:none;color:inherit}
+table{width:100%;border-collapse:separate;border-spacing:0;border:1px solid var(--bd);border-radius:10px;overflow:hidden;background:var(--s);margin:16px 0}
+th{background:#fafaf9;font-size:12.5px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:var(--tx2);text-align:left;padding:10px 16px;border-bottom:1px solid var(--bd)}
+td{padding:10px 16px;font-size:14px;border-bottom:1px solid var(--bd);line-height:1.6;color:var(--tx2)}
+td code{background:var(--acs);color:var(--ac);border-radius:4px;padding:1px 5px;font-family:monospace;font-size:.85em}
+tr:last-child td{border-bottom:none}
+blockquote{border-left:3px solid var(--ac);background:var(--acs);padding:14px 20px;border-radius:0 10px 10px 0;margin:16px 0;color:var(--tx2);font-size:14.5px}
+ul{margin:8px 0 8px 22px;color:var(--tx2)}
+li{margin:4px 0}
+hr{border:none;border-top:1px solid var(--bd);margin:28px 0}
+footer{border-top:1px solid var(--bd);padding:36px;text-align:center}
+footer p{font-size:13px;color:var(--tx3)}
+@media(max-width:768px){.hero{padding:80px 16px 32px}.hero h1{font-size:30px}.wrap{padding:0 16px 40px}}
+</style>
+</head>
+<body>
+<header class="hero">
+<span class="badge">Agent Kit · Integration Guide</span>
+<h1>接入<em>文档</em></h1>
+<p>面向要把 Agent Kit 用进自己项目的开发者——四条接入路径、全部内置能力、配置参考与常见问题。代码是唯一事实来源。</p>
+</header>
+<div class="wrap">
+<h1>Agent Kit 接入文档</h1>
+<blockquote>面向要把 Agent Kit 用进自己项目的开发者。代码是唯一事实来源——本文所有接口、参数、环境变量均来自当前实现。</blockquote>
+<p>></p>
+<blockquote>快速上手见 [QUICKSTART.md](QUICKSTART.md)；协议规范见 [docs/protocol.md](docs/protocol.md)；接口汇总见 [docs/interfaces.md](docs/interfaces.md)。</blockquote>
+<hr>
+<h2>1. 架构一览</h2>
+<pre><code>你的应用（Java / Python / TypeScript）
+    │  AgentKit.start() 拉起基座子进程
+    ▼
+Rust 基座（agent-kit serve）
+    │  引擎：循环 / RBAC / 评审门 / 待办板 / 压缩 / 溢盘 / 断路器
+    │  内置工具：file_read/edit/write · todo_write · team_note · read_reference
+    │            retrieval_* · memory_* · clock · delegate · skill_load
+    ▼
+你的扩展（LLM 适配器 + 工具）——经消息管线接入</code></pre>
+<p>你只需要做三件事：**选模型、写工具、配清单**。其余（循环、审批、预算、检查点、事件流）由引擎承担。</p>
+<h2>2. 四条接入路径</h2>
+<h3>2.1 路径一：接入模型（必选，llm 槽位）</h3>
+<p>三语言 SDK 均内置 OpenAI 兼容适配器，支持 OpenAI / Azure / Ollama / vLLM 端点。</p>
+<p>**Python（零外部依赖）**</p>
+<pre><code>from agentkit import AgentKit, PluginRuntime, OpenAIAdapter
+
+llm = OpenAIAdapter(
+    base_url=&quot;http://localhost:11434/v1&quot;,   # Ollama；OpenAI 用 https://api.openai.com/v1
+    api_key=&quot;ollama&quot;,                        # 缺省读 OPENAI_API_KEY 环境变量
+    model=&quot;llama3&quot;,
+    max_retries=3,                           # 指数退避重试
+)
+plugin = PluginRuntime(&quot;my-app&quot;, llm=llm, tools=[...])</code></pre>
+<p>**Java（java.net.http，无额外依赖）**</p>
+<pre><code>LlmProvider llm = new OpenAIAdapter(&quot;http://localhost:11434/v1&quot;, null, &quot;llama3&quot;);
+PluginRuntime plugin = PluginRuntime.builder(&quot;my-app&quot;).llm(llm).build();</code></pre>
+<p>**TypeScript（原生 fetch，Node 18+）**</p>
+<pre><code>const llm = new OpenAIAdapter({ baseUrl: &quot;http://localhost:11434/v1&quot;, model: &quot;llama3&quot; });
+const plugin = new PluginRuntime({ name: &quot;my-app&quot;, llm, tools: [...] });</code></pre>
+<p>自定义模型（如 Anthropic 原生 Messages API）：实现 `LlmProvider` 接口的 `name()` / `complete()`，可选重写 `streaming()` / `complete_stream()`（返回真则走流式增量）。</p>
+<h3>2.2 路径二：注册工具（tools 槽位，多实现并存）</h3>
+<pre><code>from agentkit.models import ToolSpec, ToolResult
+from agentkit.spi import Tool
+
+class SearchDocs(Tool):
+    def spec(self):
+        return ToolSpec(
+            name=&quot;search_docs&quot;,
+            description=&quot;Search internal documentation. Use when the user asks about company policies or product specs.&quot;,
+            parameters={&quot;type&quot;: &quot;object&quot;,
+                        &quot;properties&quot;: {&quot;query&quot;: {&quot;type&quot;: &quot;string&quot;}},
+                        &quot;required&quot;: [&quot;query&quot;]},
+            side_effect=&quot;read&quot;,      # read=直接执行 / write=需审批 / dangerous
+            timeout_ms=5000,         # 引擎强制超时
+        )
+
+    def invoke(self, ctx, args):
+        # ctx.run_id / ctx.idempotency_key（副作用去重）/ ctx.cancelled()（提前退出）/ ctx.roles（RBAC）
+        return ToolResult.ok(f&quot;results for {args[&#x27;query&#x27;]}&quot;)</code></pre>
+<p>工具治理由引擎承担，你不需要处理：超时强制断开、只读工具自动并行、写工具审批挂起、RBAC 裁决与隐藏、大结果溢盘（>64KB 自动转引用）、幂等键防重复执行。</p>
+<p>接入 MCP 生态：基座内置 MCP stdio 客户端，`register_mcp_tools(&mut registry, "npx", &["-y", "@modelcontextprotocol/server-filesystem", "/data"])` 一行接入任意 MCP server 的全部工具。</p>
+<h3>2.3 路径三：配置清单（manifest.json）</h3>
+<pre><code>{
+  &quot;manifest_version&quot;: 1,
+  &quot;protocol_version&quot;: 1,
+  &quot;limits&quot;: {
+    &quot;total_steps&quot;: 32,          &quot;max_depth&quot;: 3,
+    &quot;parallel_tools&quot;: 4,        &quot;llm_timeout_ms&quot;: 120000,
+    &quot;context_budget&quot;: 24000,    &quot;result_ref_bytes&quot;: 65536
+  },
+  &quot;roles&quot;: {
+    &quot;viewer&quot;:   { &quot;allow&quot;: [&quot;read&quot;], &quot;deny&quot;: [&quot;write&quot;, &quot;dangerous&quot;] },
+    &quot;operator&quot;: { &quot;allow&quot;: [&quot;read&quot;, &quot;write&quot;], &quot;ask&quot;: [&quot;dangerous&quot;] },
+    &quot;admin&quot;:    { &quot;allow&quot;: [&quot;*&quot;] }
+  },
+  &quot;profiles&quot;: {
+    &quot;default&quot;: { &quot;max_steps&quot;: 8 },
+    &quot;writer&quot;:  { &quot;system_prompt&quot;: &quot;You are a spec writer.&quot;,
+                 &quot;review&quot;: { &quot;critic&quot;: &quot;critic&quot;, &quot;max_revisions&quot;: 2 } },
+    &quot;critic&quot;:  { &quot;system_prompt&quot;: &quot;You are a strict reviewer.&quot;, &quot;max_steps&quot;: 3,
+                 &quot;roles&quot;: [&quot;viewer&quot;] }
+  },
+  &quot;layers&quot;: {
+    &quot;capability&quot;: {
+      &quot;llm&quot;:   { &quot;extensions&quot;: [{ &quot;plugin&quot;: &quot;my-app&quot;, &quot;mode&quot;: &quot;replace&quot;, &quot;required&quot;: true }] },
+      &quot;tools&quot;: { &quot;extensions&quot;: [{ &quot;plugin&quot;: &quot;my-app&quot;, &quot;mode&quot;: &quot;add&quot;, &quot;required&quot;: true }] }
+    },
+    &quot;foundation&quot;: { &quot;state_store&quot;: { &quot;builtin&quot;: &quot;sqlite&quot; } }
+  }
+}</code></pre>
+<p>启动并运行：</p>
+<pre><code>with AgentKit(manifest=&quot;manifest.json&quot;, plugin=plugin,
+              base=&quot;core/target/release/agent-kit&quot;).start() as kit:
+    r = kit.run(&quot;起草一份部署规范&quot;, profile=&quot;writer&quot;, roles=[&quot;operator&quot;])
+    while r.suspended():                          # 写工具等审批
+        print(r.suspended_reason)
+        r = kit.resume(r.resume_token, approve=True)
+    print(r.answer)</code></pre>
+<h3>2.4 路径四：纯 Rust 嵌入（无 SDK）</h3>
+<pre><code>agent-kit run &quot;your prompt&quot; --manifest manifest.json --expect &quot;关键词&quot;</code></pre>
+<p>`Runtime::build(&manifest, None, frontend)` 直接装配，适合嵌入既有 Rust 服务。</p>
+<h2>3. 内置能力（开箱即用，无需注册）</h2>
+<table><thead><tr><th>能力</th><th>工具/机制</th><th>触发方式</th></tr></thead><tbody><tr><td>规划</td><td>`todo_write` + 待办板</td><td>模型自我规划；Planner 分解自动种子化；计划每步注入上下文、随检查点保存</td></tr><tr><td>反思</td><td>评审门</td><td>profile 配 `review`；答案先经 critic 子运行审查，不通过带反馈修订，次数硬顶</td></tr><tr><td>多智能体</td><td>`delegate` + `team_note_write/read`</td><td>模型调 delegate 起子运行（独立上下文/预算继承/可并行）；团队笔记会话级共享</td></tr><tr><td>文件操作</td><td>`file_read/file_edit/file_write`</td><td>自动注册；路径限定 `AGENT_KIT_WORKDIR`，`file_edit` 唯一匹配否则报错并给候选</td></tr><tr><td>RAG 检索</td><td>`retrieval_add/search`</td><td>`AGENT_KIT_RAG=on` 启用；TF-IDF+余弦，SQLite 持久化</td></tr><tr><td>用户记忆</td><td>`memory_write/read`</td><td>`AGENT_KIT_MEMORY=on`；四格式（simple/enhanced/json_card/advanced 含实体消歧）</td></tr><tr><td>Skills</td><td>`skill_load` + 目录常驻</td><td>`AGENT_KIT_SKILLS_DIR=skills`；SKILL.md frontmatter 常驻，正文按需加载</td></tr><tr><td>大结果</td><td>溢盘 + `read_reference`</td><td>超过 `result_ref_bytes` 自动落盘转引用</td></tr><tr><td>上下文压缩</td><td>预算两级压缩</td><td>超 `context_budget` 先截旧工具结果再滚动窗口；丢弃段溢盘进 notes</td></tr><tr><td>状态栏</td><td>`LlmRequest.status_bar`</td><td>每步自动注入（步数/预算/工具计数/时间），独立字段不破坏增量与缓存</td></tr></tbody></table>
+<h2>4. 可选 SPI（契约已定义，按需实现）</h2>
+<table><thead><tr><th>接口</th><th>槽位/模式</th><th>说明</th></tr></thead><tbody><tr><td>`LlmProvider`</td><td>llm / replace</td><td>模型层（必选其一：适配器或自实现）</td></tr><tr><td>`Tool`</td><td>tools / add</td><td>工具（多实现并存）</td></tr><tr><td>`ContextAssembler`</td><td>context / replace</td><td>上下文组装策略（默认 budget）</td></tr><tr><td>`Planner`</td><td>planner / replace</td><td>任务分解（默认 noop；>1 步自动种子化待办板）</td></tr><tr><td>`PermissionPolicy`</td><td>permission / replace</td><td>权限（默认 read_only；清单选 rbac 启用角色表）</td></tr><tr><td>`Hook`</td><td>hooks / intercept</td><td>工具调用前后拦截（审计/格式化/阻断）</td></tr><tr><td>`Tracer` / `Evaluator` / `StateStore` / `Sandbox` / `MemoryStore`</td><td>各槽位</td><td>追踪/评测/持久化/沙箱/记忆</td></tr></tbody></table>
+<p>管线已接通 `llm` 与 `tools`；其余槽位经进程内 Rust 实现生效（Java/Python/TS 的 SPI 接口已定义，管线接通在路线图）。</p>
+<h2>5. 配置参考</h2>
+<h3>环境变量（基座行为）</h3>
+<table><thead><tr><th>变量</th><th>作用</th><th>默认</th></tr></thead><tbody><tr><td>`AGENT_KIT_TOKEN`</td><td>启动口令（所有连接握手必带）</td><td>无</td></tr><tr><td>`AGENT_KIT_BASE`</td><td>基座二进制路径（SDK 拉起用）</td><td>pip 安装时自动发现</td></tr><tr><td>`AGENT_KIT_STATE_DIR`</td><td>sqlite/file/memory/RAG 的存储根目录</td><td>`./.agent-kit-state`</td></tr><tr><td>`AGENT_KIT_WORKDIR`</td><td>文件三件套的工作区根（拒绝越界）</td><td>当前目录</td></tr><tr><td>`AGENT_KIT_RAG`</td><td>`on` 注册检索工具</td><td>off</td></tr><tr><td>`AGENT_KIT_MEMORY`</td><td>`on` 注册记忆工具</td><td>off</td></tr><tr><td>`AGENT_KIT_SKILLS_DIR`</td><td>Skills 扫描目录</td><td>不启用</td></tr><tr><td>`AGENT_KIT_METRICS_PORT`</td><td>Prometheus /metrics 端口</td><td>不启用</td></tr><tr><td>`AGENT_KIT_LOG_FORMAT`</td><td>`json` 结构化日志</td><td>文本</td></tr><tr><td>`AGENT_KIT_SANDBOX_TIMEOUT_MS`</td><td>local 沙箱执行超时</td><td>10000</td></tr><tr><td>`AGENT_KIT_CONTEXT_BUDGET`</td><td>上下文字符预算（清单 limits.context_budget 优先生效）</td><td>24000</td></tr></tbody></table>
+<h3>CLI</h3>
+<pre><code>agent-kit validate --manifest m.json        # 清单校验
+agent-kit serve  --manifest m.json --listen 0.0.0.0:7878 [--exit-on-stdin-eof]
+agent-kit run    &quot;prompt&quot; --manifest m.json --expect &quot;子串&quot;
+agent-kit eval   --task-set tasks.json --k 5 --manifest m.json   # Pass@k / Pass^k
+agent-kit attribute --run &lt;run_id&gt; --manifest m.json            # 失败归因（首个偏离步骤）
+agent-kit inspect [--session &lt;id&gt;] [--run &lt;id&gt;]</code></pre>
+<p>任务集格式（eval）：`[{"name": "...", "input": "...", "expect": "子串|exact:全等", "profile": "default"}]`</p>
+<h3>Docker</h3>
+<pre><code>docker compose up -d                          # 基座 + PostgreSQL
+docker compose --profile monitoring up -d     # + Prometheus + Grafana</code></pre>
+<h2>6. 健康检查与关停</h2>
+<pre><code>kit.status()   # {&quot;status&quot;:&quot;ready|draining&quot;,&quot;in_flight&quot;:0,&quot;events_total&quot;:42,&quot;uptime_secs&quot;:300,&quot;version&quot;:&quot;0.1.0&quot;}</code></pre>
+<ul><li>**优雅关停**：SIGTERM/SIGINT → 拒绝新任务（`draining`）→ 等在途运行完成（30s 宽限）→ 退出；K8s readiness 探 `status` 即可平滑摘流。</li><li>**强杀安全**：入口进程被 kill -9 时基座经 stdin 管道关闭自动退出，不留孤儿。</li></ul>
+<h2>7. 事件流（可观测）</h2>
+<p>统一事件（随 run 响应返回 + 控制连接实时推送 `event` 帧）：`run_started`、`llm_delta`、`llm_responded`、`llm_usage`、`context_compressed`、`todo_updated`、`review_looped`、`tool_started`、`tool_finished`、`team_note`（写入时带版本号）、`run_suspended`、`run_resumed`、`run_finished`、`run_failed`。</p>
+<p>Prometheus 指标（`AGENT_KIT_METRICS_PORT`）：`agent_kit_runs_total/failed/suspended`、`llm_calls/tokens_total`、`tool_calls/errors_total`、`events_published_total`、`connections_active`、`in_flight`。</p>
+<h2>8. 常见问题</h2>
+<table><thead><tr><th>问题</th><th>处理</th></tr></thead><tbody><tr><td>启动报 "Rust base binary not found"</td><td>传 `base=` 或设 `AGENT_KIT_BASE`，或 `pip install` wheel（自动发现内嵌二进制）</td></tr><tr><td>工具总被拒绝</td><td>检查 RBAC：清单 `roles` + profile/run 的 `roles`；被 Deny 的工具对模型不可见</td></tr><tr><td>运行总是挂起</td><td>写副作用工具默认 `ask`——入口需 `resume(token, approve)`，或清单给该角色 `allow`</td></tr><tr><td>上下文越来越贵</td><td>确认 `context_budget`/`result_ref_bytes` 生效；工具返回大文本会自动溢盘转引用</td></tr><tr><td>增量历史何时全量重发</td><td>前缀被压缩改写、并行子运行交错、或插件回 `history_miss`——引擎自动全量重发一次</td></tr><tr><td>如何看失败原因</td><td>`agent-kit attribute --run <id>`（sqlite 启用时回放轨迹，定位首个偏离步骤）</td></tr></tbody></table>
+<h2>9. 版本与兼容</h2>
+<ul><li>清单 `manifest_version`/`protocol_version` 当前均为 `1`；握手校验，不匹配拒绝。</li><li>协议只做向后兼容新增字段；接收方忽略未知字段（三语言 SDK 已配置）。</li><li>破坏性变更提升 `protocol_version` 并行支持。</li></ul>
+</div>
+<footer><p>Agent Kit · 接入文档 · 与 INTEGRATION.md 同步生成</p></footer>
+</body>
+</html>

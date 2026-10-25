@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 640" width="760" height="640" role="img" aria-label="吴恩达四大范式在本项目中的落点：策略归扩展，机制归引擎" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Helvetica, Arial, sans-serif" font-size="13">
+<defs><marker id="p-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9CA3AF"/></marker></defs>
+<rect width="760" height="640" fill="#FFFFFF"/>
+<text x="24" y="28" font-weight="600" font-size="15" fill="#1F2937">四大范式 × 引擎机制：策略归扩展，机制归引擎</text>
+<text x="24" y="46" font-size="11.5" fill="#6B7280">范式左列为策略（写在扩展/模型里），右列为引擎已提供的机制；引擎自身不含任何范式分支</text>
+
+<g id="reflect">
+<rect x="24" y="66" width="344" height="130" rx="10" fill="#FEF2F2" fill-opacity="0.5" stroke="#DC2626" stroke-width="1.25"/>
+<text x="40" y="90" font-weight="600" fill="#1F2937">① 反思 Reflection</text>
+<text x="40" y="108" font-size="11.5" fill="#6B7280">策略：批评标准（critic profile 的提示词）</text>
+<rect x="40" y="120" width="140" height="62" rx="8" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.25"/>
+<text x="110" y="140" text-anchor="middle" font-weight="600" font-size="12" fill="#1F2937">评审门 review</text>
+<text x="110" y="156" text-anchor="middle" font-size="11" fill="#6B7280">critic 子运行审查答案</text>
+<text x="110" y="171" text-anchor="middle" font-size="11" fill="#6B7280">PASS / 反馈修订循环</text>
+<rect x="196" y="120" width="140" height="62" rx="8" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.25"/>
+<text x="266" y="140" text-anchor="middle" font-weight="600" font-size="12" fill="#1F2937">成本硬顶</text>
+<text x="266" y="156" text-anchor="middle" font-size="11" fill="#6B7280">max_revisions + 总步数</text>
+<text x="266" y="171" text-anchor="middle" font-size="11" fill="#6B7280">反思不会无限烧 token</text>
+</g>
+
+<g id="tool">
+<rect x="392" y="66" width="344" height="130" rx="10" fill="#EFF6FF" fill-opacity="0.55" stroke="#2563EB" stroke-width="1.25"/>
+<text x="408" y="90" font-weight="600" fill="#1F2937">② 工具使用 Tool Use</text>
+<text x="408" y="108" font-size="11.5" fill="#6B7280">策略：工具本身（插件提供）</text>
+<rect x="408" y="120" width="150" height="62" rx="8" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.25"/>
+<text x="483" y="140" text-anchor="middle" font-weight="600" font-size="12" fill="#1F2937">工具治理</text>
+<text x="483" y="156" text-anchor="middle" font-size="11" fill="#6B7280">schema · 超时强制 · 幂等键</text>
+<text x="483" y="171" text-anchor="middle" font-size="11" fill="#6B7280">只读并行 / 写串行</text>
+<rect x="570" y="120" width="150" height="62" rx="8" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.25"/>
+<text x="645" y="140" text-anchor="middle" font-weight="600" font-size="12" fill="#1F2937">大结果引用 + RBAC</text>
+<text x="645" y="156" text-anchor="middle" font-size="11" fill="#6B7280">溢盘 read_reference</text>
+<text x="645" y="171" text-anchor="middle" font-size="11" fill="#6B7280">按需读取 · 角色裁决</text>
+</g>
+
+<g id="plan">
+<rect x="24" y="212" width="344" height="130" rx="10" fill="#ECFDF5" fill-opacity="0.55" stroke="#059669" stroke-width="1.25"/>
+<text x="40" y="236" font-weight="600" fill="#1F2937">③ 规划 Planning</text>
+<text x="40" y="254" font-size="11.5" fill="#6B7280">策略：分解与重规划的内容（模型 / Planner 槽位）</text>
+<rect x="40" y="266" width="140" height="62" rx="8" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.25"/>
+<text x="110" y="286" text-anchor="middle" font-weight="600" font-size="12" fill="#1F2937">待办板</text>
+<text x="110" y="302" text-anchor="middle" font-size="11" fill="#6B7280">todo_write 自我规划</text>
+<text x="110" y="317" text-anchor="middle" font-size="11" fill="#6B7280">计划每步注入上下文</text>
+<rect x="196" y="266" width="140" height="62" rx="8" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.25"/>
+<text x="266" y="286" text-anchor="middle" font-weight="600" font-size="12" fill="#1F2937">种子化 + 持久化</text>
+<text x="266" y="302" text-anchor="middle" font-size="11" fill="#6B7280">Planner 分解 → 初始待办</text>
+<text x="266" y="317" text-anchor="middle" font-size="11" fill="#6B7280">随检查点保存 · 事件</text>
+</g>
+
+<g id="multi">
+<rect x="392" y="212" width="344" height="130" rx="10" fill="#F5F3FF" fill-opacity="0.6" stroke="#7C3AED" stroke-width="1.25"/>
+<text x="408" y="236" font-weight="600" fill="#1F2937">④ 多智能体协作 Multi-agent</text>
+<text x="408" y="254" font-size="11.5" fill="#6B7280">策略：团队拓扑与对话（外循环扩展）</text>
+<rect x="408" y="266" width="150" height="62" rx="8" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.25"/>
+<text x="483" y="286" text-anchor="middle" font-weight="600" font-size="12" fill="#1F2937">运行树</text>
+<text x="483" y="302" text-anchor="middle" font-size="11" fill="#6B7280">delegate 子运行 · 并行</text>
+<text x="483" y="317" text-anchor="middle" font-size="11" fill="#6B7280">预算继承 · 深度上限</text>
+<rect x="570" y="266" width="150" height="62" rx="8" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.25"/>
+<text x="645" y="286" text-anchor="middle" font-weight="600" font-size="12" fill="#1F2937">共享黑板</text>
+<text x="645" y="302" text-anchor="middle" font-size="11" fill="#6B7280">team_note 团队笔记</text>
+<text x="645" y="317" text-anchor="middle" font-size="11" fill="#6B7280">会话级 · 子运行可见</text>
+</g>
+
+<g id="workflow">
+<rect x="24" y="358" width="712" height="96" rx="10" fill="#FFF7ED" fill-opacity="0.55" stroke="#EA580C" stroke-width="1.5"/>
+<text x="40" y="382" font-weight="600" fill="#1F2937">Agentic Workflow：确定性主干 + 局部灵活节点</text>
+<text x="40" y="400" font-size="11.5" fill="#6B7280">主干（引擎，不可绕过）：状态机 · 检查点 · 预算/超时/取消 · RBAC · 串行审批 · 幂等恢复</text>
+<text x="40" y="418" font-size="11.5" fill="#6B7280">灵活节点（槽位，可替换）：模型决策 · 工具执行 · Planner/critic 提示词 · 外循环拓扑</text>
+<text x="40" y="440" font-size="11.5" fill="#9CA3AF">对应设计要点 §1“薄而可组合”与 §9“机制归引擎，策略归扩展”</text>
+</g>
+
+<g id="outer">
+<rect x="24" y="470" width="712" height="60" rx="8" fill="none" stroke="#9CA3AF" stroke-width="1.25" stroke-dasharray="4 4"/>
+<text x="40" y="493" font-size="11.5" fill="#6B7280">改进循环（评测、调 prompt）在运行时之外 —— 最大尺度的反思不属于引擎</text>
+<text x="40" y="511" font-size="11.5" fill="#9CA3AF">Evaluator 槽位 + 事件回放是它的挂点</text>
+</g>
+
+<g id="flows">
+<path d="M368 131L392 131" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-end="url(#p-arrow)"/>
+<path d="M368 277L392 277" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-end="url(#p-arrow)"/>
+<path d="M645 358L645 390" fill="none" stroke="#D6D3D1" stroke-width="1.25" marker-end="url(#p-arrow)"/>
+</g>
+<text x="24" y="566" font-size="11.5" fill="#6B7280">四大范式 = 同一组引擎原语（运行树 / 待办板 / 评审门 / 工具槽 / 检查点 / 预算 / 事件）的四种组合；配方在扩展层。</text>
+<text x="24" y="584" font-size="11.5" fill="#6B7280">当前缺口：MCP 客户端（工具生态）与多智能体对话式编排（可由外循环扩展实现）。</text>
+<text x="24" y="616" font-size="11.5" fill="#9CA3AF">agent-kit · docs/diagrams/paradigms.svg</text>
+</svg>

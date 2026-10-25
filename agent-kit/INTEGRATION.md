@@ -1,0 +1,238 @@
+# Agent Kit 接入文档
+
+> 面向要把 Agent Kit 用进自己项目的开发者。代码是唯一事实来源——本文所有接口、参数、环境变量均来自当前实现。
+>
+> 快速上手见 [QUICKSTART.md](QUICKSTART.md)；协议规范见 [docs/protocol.md](docs/protocol.md)；接口汇总见 [docs/interfaces.md](docs/interfaces.md)。
+
+---
+
+## 1. 架构一览
+
+```
+你的应用（Java / Python / TypeScript）
+    │  AgentKit.start() 拉起基座子进程
+    ▼
+Rust 基座（agent-kit serve）
+    │  引擎：循环 / RBAC / 评审门 / 待办板 / 压缩 / 溢盘 / 断路器
+    │  内置工具：file_read/edit/write · todo_write · team_note · read_reference
+    │            retrieval_* · memory_* · clock · delegate · skill_load
+    ▼
+你的扩展（LLM 适配器 + 工具）——经消息管线接入
+```
+
+你只需要做三件事：**选模型、写工具、配清单**。其余（循环、审批、预算、检查点、事件流）由引擎承担。
+
+## 2. 四条接入路径
+
+### 2.1 路径一：接入模型（必选，llm 槽位）
+
+三语言 SDK 均内置 OpenAI 兼容适配器，支持 OpenAI / Azure / Ollama / vLLM 端点。
+
+**Python（零外部依赖）**
+
+```python
+from agentkit import AgentKit, PluginRuntime, OpenAIAdapter
+
+llm = OpenAIAdapter(
+    base_url="http://localhost:11434/v1",   # Ollama；OpenAI 用 https://api.openai.com/v1
+    api_key="ollama",                        # 缺省读 OPENAI_API_KEY 环境变量
+    model="llama3",
+    max_retries=3,                           # 指数退避重试
+)
+plugin = PluginRuntime("my-app", llm=llm, tools=[...])
+```
+
+**Java（java.net.http，无额外依赖）**
+
+```java
+LlmProvider llm = new OpenAIAdapter("http://localhost:11434/v1", null, "llama3");
+PluginRuntime plugin = PluginRuntime.builder("my-app").llm(llm).build();
+```
+
+**TypeScript（原生 fetch，Node 18+）**
+
+```typescript
+const llm = new OpenAIAdapter({ baseUrl: "http://localhost:11434/v1", model: "llama3" });
+const plugin = new PluginRuntime({ name: "my-app", llm, tools: [...] });
+```
+
+自定义模型（如 Anthropic 原生 Messages API）：实现 `LlmProvider` 接口的 `name()` / `complete()`，可选重写 `streaming()` / `complete_stream()`（返回真则走流式增量）。
+
+### 2.2 路径二：注册工具（tools 槽位，多实现并存）
+
+```python
+from agentkit.models import ToolSpec, ToolResult
+from agentkit.spi import Tool
+
+class SearchDocs(Tool):
+    def spec(self):
+        return ToolSpec(
+            name="search_docs",
+            description="Search internal documentation. Use when the user asks about company policies or product specs.",
+            parameters={"type": "object",
+                        "properties": {"query": {"type": "string"}},
+                        "required": ["query"]},
+            side_effect="read",      # read=直接执行 / write=需审批 / dangerous
+            timeout_ms=5000,         # 引擎强制超时
+        )
+
+    def invoke(self, ctx, args):
+        # ctx.run_id / ctx.idempotency_key（副作用去重）/ ctx.cancelled()（提前退出）/ ctx.roles（RBAC）
+        return ToolResult.ok(f"results for {args['query']}")
+```
+
+工具治理由引擎承担，你不需要处理：超时强制断开、只读工具自动并行、写工具审批挂起、RBAC 裁决与隐藏、大结果溢盘（>64KB 自动转引用）、幂等键防重复执行。
+
+接入 MCP 生态：基座内置 MCP stdio 客户端，`register_mcp_tools(&mut registry, "npx", &["-y", "@modelcontextprotocol/server-filesystem", "/data"])` 一行接入任意 MCP server 的全部工具。
+
+### 2.3 路径三：配置清单（manifest.json）
+
+```json
+{
+  "manifest_version": 1,
+  "protocol_version": 1,
+  "limits": {
+    "total_steps": 32,          "max_depth": 3,
+    "parallel_tools": 4,        "llm_timeout_ms": 120000,
+    "context_budget": 24000,    "result_ref_bytes": 65536
+  },
+  "roles": {
+    "viewer":   { "allow": ["read"], "deny": ["write", "dangerous"] },
+    "operator": { "allow": ["read", "write"], "ask": ["dangerous"] },
+    "admin":    { "allow": ["*"] }
+  },
+  "profiles": {
+    "default": { "max_steps": 8 },
+    "writer":  { "system_prompt": "You are a spec writer.",
+                 "review": { "critic": "critic", "max_revisions": 2 } },
+    "critic":  { "system_prompt": "You are a strict reviewer.", "max_steps": 3,
+                 "roles": ["viewer"] }
+  },
+  "layers": {
+    "capability": {
+      "llm":   { "extensions": [{ "plugin": "my-app", "mode": "replace", "required": true }] },
+      "tools": { "extensions": [{ "plugin": "my-app", "mode": "add", "required": true }] }
+    },
+    "foundation": { "state_store": { "builtin": "sqlite" } }
+  }
+}
+```
+
+启动并运行：
+
+```python
+with AgentKit(manifest="manifest.json", plugin=plugin,
+              base="core/target/release/agent-kit").start() as kit:
+    r = kit.run("起草一份部署规范", profile="writer", roles=["operator"])
+    while r.suspended():                          # 写工具等审批
+        print(r.suspended_reason)
+        r = kit.resume(r.resume_token, approve=True)
+    print(r.answer)
+```
+
+### 2.4 路径四：纯 Rust 嵌入（无 SDK）
+
+```bash
+agent-kit run "your prompt" --manifest manifest.json --expect "关键词"
+```
+
+`Runtime::build(&manifest, None, frontend)` 直接装配，适合嵌入既有 Rust 服务。
+
+## 3. 内置能力（开箱即用，无需注册）
+
+| 能力 | 工具/机制 | 触发方式 |
+|---|---|---|
+| 规划 | `todo_write` + 待办板 | 模型自我规划；Planner 分解自动种子化；计划每步注入上下文、随检查点保存 |
+| 反思 | 评审门 | profile 配 `review`；答案先经 critic 子运行审查，不通过带反馈修订，次数硬顶 |
+| 多智能体 | `delegate` + `team_note_write/read` | 模型调 delegate 起子运行（独立上下文/预算继承/可并行）；团队笔记会话级共享 |
+| 文件操作 | `file_read/file_edit/file_write` | 自动注册；路径限定 `AGENT_KIT_WORKDIR`，`file_edit` 唯一匹配否则报错并给候选 |
+| RAG 检索 | `retrieval_add/search` | `AGENT_KIT_RAG=on` 启用；TF-IDF+余弦，SQLite 持久化 |
+| 用户记忆 | `memory_write/read` | `AGENT_KIT_MEMORY=on`；四格式（simple/enhanced/json_card/advanced 含实体消歧） |
+| Skills | `skill_load` + 目录常驻 | `AGENT_KIT_SKILLS_DIR=skills`；SKILL.md frontmatter 常驻，正文按需加载 |
+| 大结果 | 溢盘 + `read_reference` | 超过 `result_ref_bytes` 自动落盘转引用 |
+| 上下文压缩 | 分层管线（`layered`）| 超 `context_budget` 依次：噪声直接删除 → 截断旧工具结果 → 上下文感知 LLM 摘要（带查询意图 + `[COMPRESSED]` 防重复 + 连续失败熔断）→ 滚动窗口；丢弃段溢盘进 notes；`ContextAssembler`/`TaskAwareAssembler` 槽位可替换 |
+| 状态栏 | `LlmRequest.status_bar` | 每步自动注入（步数/预算/工具计数/时间），独立字段不破坏增量与缓存 |
+
+## 4. 可选 SPI（契约已定义，按需实现）
+
+| 接口 | 槽位/模式 | 说明 |
+|---|---|---|
+| `LlmProvider` | llm / replace | 模型层（必选其一：适配器或自实现） |
+| `Tool` | tools / add | 工具（多实现并存） |
+| `ContextAssembler` | context / replace | 上下文组装策略（默认 budget） |
+| `Planner` | planner / replace | 任务分解（默认 noop；>1 步自动种子化待办板） |
+| `PermissionPolicy` | permission / replace | 权限（默认 read_only；清单选 rbac 启用角色表） |
+| `Hook` | hooks / intercept | 工具调用前后拦截（审计/格式化/阻断） |
+| `Tracer` / `Evaluator` / `StateStore` / `Sandbox` / `MemoryStore` | 各槽位 | 追踪/评测/持久化/沙箱/记忆 |
+
+管线已接通 `llm` 与 `tools`；其余槽位经进程内 Rust 实现生效（Java/Python/TS 的 SPI 接口已定义，管线接通在路线图）。
+
+## 5. 配置参考
+
+### 环境变量（基座行为）
+
+| 变量 | 作用 | 默认 |
+|---|---|---|
+| `AGENT_KIT_TOKEN` | 启动口令（所有连接握手必带） | 无 |
+| `AGENT_KIT_BASE` | 基座二进制路径（SDK 拉起用） | pip 安装时自动发现 |
+| `AGENT_KIT_STATE_DIR` | sqlite/file/memory/RAG 的存储根目录 | `./.agent-kit-state` |
+| `AGENT_KIT_WORKDIR` | 文件三件套的工作区根（拒绝越界） | 当前目录 |
+| `AGENT_KIT_RAG` | `on` 注册检索工具 | off |
+| `AGENT_KIT_MEMORY` | `on` 注册记忆工具 | off |
+| `AGENT_KIT_SKILLS_DIR` | Skills 扫描目录 | 不启用 |
+| `AGENT_KIT_METRICS_PORT` | Prometheus /metrics 端口 | 不启用 |
+| `AGENT_KIT_LOG_FORMAT` | `json` 结构化日志 | 文本 |
+| `AGENT_KIT_SANDBOX_TIMEOUT_MS` | local 沙箱执行超时 | 10000 |
+| `AGENT_KIT_CONTEXT_BUDGET` | 上下文字符预算（清单 `limits.context_budget` 优先生效） | 24000 |
+
+### CLI
+
+```bash
+agent-kit validate --manifest m.json        # 清单校验
+agent-kit serve  --manifest m.json --listen 0.0.0.0:7878 [--exit-on-stdin-eof]
+agent-kit run    "prompt" --manifest m.json --expect "子串"
+agent-kit eval   --task-set tasks.json --k 5 --manifest m.json   # Pass@k / Pass^k
+agent-kit attribute --run <run_id> --manifest m.json            # 失败归因（首个偏离步骤）
+agent-kit inspect [--session <id>] [--run <id>]
+```
+
+任务集格式（eval）：`[{"name": "...", "input": "...", "expect": "子串|exact:全等", "profile": "default"}]`
+
+### Docker
+
+```bash
+docker compose up -d                          # 基座 + PostgreSQL
+docker compose --profile monitoring up -d     # + Prometheus + Grafana
+```
+
+## 6. 健康检查与关停
+
+```python
+kit.status()   # {"status":"ready|draining","in_flight":0,"events_total":42,"uptime_secs":300,"version":"0.1.0"}
+```
+
+- **优雅关停**：SIGTERM/SIGINT → 拒绝新任务（`draining`）→ 等在途运行完成（30s 宽限）→ 退出；K8s readiness 探 `status` 即可平滑摘流。
+- **强杀安全**：入口进程被 kill -9 时基座经 stdin 管道关闭自动退出，不留孤儿。
+
+## 7. 事件流（可观测）
+
+统一事件（随 run 响应返回 + 控制连接实时推送 `event` 帧）：`run_started`、`llm_delta`、`llm_responded`、`llm_usage`、`context_compressed`、`todo_updated`、`review_looped`、`tool_started`、`tool_finished`、`team_note`（写入时带版本号）、`run_suspended`、`run_resumed`、`run_finished`、`run_failed`。
+
+Prometheus 指标（`AGENT_KIT_METRICS_PORT`）：`agent_kit_runs_total/failed/suspended`、`llm_calls/tokens_total`、`tool_calls/errors_total`、`events_published_total`、`connections_active`、`in_flight`。
+
+## 8. 常见问题
+
+| 问题 | 处理 |
+|---|---|
+| 启动报 "Rust base binary not found" | 传 `base=` 或设 `AGENT_KIT_BASE`，或 `pip install` wheel（自动发现内嵌二进制） |
+| 工具总被拒绝 | 检查 RBAC：清单 `roles` + profile/run 的 `roles`；被 Deny 的工具对模型不可见 |
+| 运行总是挂起 | 写副作用工具默认 `ask`——入口需 `resume(token, approve)`，或清单给该角色 `allow` |
+| 上下文越来越贵 | 确认 `context_budget`/`result_ref_bytes` 生效；工具返回大文本会自动溢盘转引用 |
+| 增量历史何时全量重发 | 前缀被压缩改写、并行子运行交错、或插件回 `history_miss`——引擎自动全量重发一次 |
+| 如何看失败原因 | `agent-kit attribute --run <id>`（sqlite 启用时回放轨迹，定位首个偏离步骤） |
+
+## 9. 版本与兼容
+
+- 清单 `manifest_version`/`protocol_version` 当前均为 `1`；握手校验，不匹配拒绝。
+- 协议只做向后兼容新增字段；接收方忽略未知字段（三语言 SDK 已配置）。
+- 破坏性变更提升 `protocol_version` 并行支持。

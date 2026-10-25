@@ -1,0 +1,89 @@
+# 运维手册
+
+> 部署、监控、健康检查、优雅关停、评估与故障排查。
+> 相关源码:`Dockerfile`、`docker-compose.yml`、`prometheus.yml`、`core/src/engine/{metrics,supervisor}.rs`。
+
+## 部署
+
+### Docker
+
+```bash
+docker compose up -d                          # 基座 + PostgreSQL
+docker compose --profile monitoring up -d     # + Prometheus(9091) + Grafana(3300)
+```
+
+Dockerfile:Rust 多阶段构建(slim)→ 精简运行时;非 root 用户;健康检查;资源限制(512M/2 CPU)。清单经 volume 挂载,状态目录持久卷。
+
+### 手动
+
+```bash
+(cd core && cargo build --release)
+AGENT_KIT_METRICS_PORT=9090 agent-kit serve --manifest manifest.json --listen 0.0.0.0:7878
+```
+
+Python wheel:`pip install agent-kit`(内嵌基座二进制,无需 Rust 工具链)。
+
+## 监控
+
+### Prometheus(设 `AGENT_KIT_METRICS_PORT`)
+
+| 指标 | 类型 | 含义 |
+|---|---|---|
+| `agent_kit_runs_total / runs_failed_total / runs_suspended_total` | counter | 运行计数 |
+| `agent_kit_llm_calls_total / llm_tokens_total` | counter | 模型调用与 token(成本) |
+| `agent_kit_tool_calls_total / tool_errors_total` | counter | 工具调用与错误 |
+| `agent_kit_events_published_total / pipeline_messages_total` | counter | 吞吐 |
+| `agent_kit_connections_active / in_flight` | gauge | 活跃连接 / 在途运行 |
+
+### 事件流
+
+统一事件实时推送(`event` 帧)到控制连接,同时随 run 响应返回完整集合:`run_started/llm_delta/llm_responded/llm_usage/context_compressed/todo_updated/review_looped/tool_started/tool_finished/run_suspended/run_resumed/run_finished/run_failed`。
+
+### 日志
+
+`AGENT_KIT_LOG_FORMAT=json` 输出结构化 JSON 行(接 ELK/Loki);缺省人类可读文本;stdout 只留 `AGENT_KIT_READY` 协议行。
+
+## 健康检查与优雅关停
+
+```python
+kit.status()  # {"status":"ready|draining","in_flight":0,"events_total":42,"uptime_secs":300,"version":"0.1.0"}
+```
+
+- SIGTERM/SIGINT → `draining`(拒绝新任务,run 请求返回 `draining` 错误码)→ 等在途运行完成(30s 宽限,每 200ms 轮询打印)→ 干净退出
+- **K8s 对接**:readiness 探 status;`draining` 即摘流;30s terminationGracePeriodSeconds
+- 入口被 kill -9 → 基座 stdin 管道关闭 → 自动退出(无孤儿)
+
+## 真实场景验证(本地无 API key 也能跑)
+
+```bash
+python3 scripts/real_scenario_test.py
+```
+
+启动本地 OpenAI 兼容 mock(真实 HTTP/SSE/function-calling 协议)走完整链路:SDK adapter → 基座 → RBAC 审批挂起/批准/拒绝 → RAG 检索 → file_write 落盘 → sqlite/rag/memory 三库持久化,20 项断言。接入真实模型只需替换 mock 为 OpenAI/Ollama 地址。
+
+## 评估
+
+```bash
+agent-kit eval --task-set tasks.json --k 5 --manifest manifest.json
+```
+
+任务集:`[{"name":"...", "input":"...", "expect":"子串|exact:全等", "profile":"default"}]`。输出 **Pass@k**(至少一次通过,能力上限)与 **Pass^k**(连续全对,业务可靠性——p=0.6 时 Pass@5≈99% 但 Pass^5 仅 7.8%)及平均步数。副作用操作应在可回滚环境采样,不能"重试直到成功"。
+
+## 故障排查
+
+| 症状 | 排查 |
+|---|---|
+| 启动报 base binary not found | 传 `base=` / 设 `AGENT_KIT_BASE` / pip 装 wheel(自动发现) |
+| 工具总被拒 | 清单 roles + profile/run roles;被 Deny 的工具对模型不可见 |
+| 运行总挂起 | 写副作用默认 ask——入口 `resume(token, approve)` 或给角色 allow |
+| 为什么失败 | `agent-kit attribute --run <id>`(sqlite 启用时回放轨迹,定位**首个**偏离步骤——后续错误往往是连锁反应) |
+| 上下文成本高 | 确认 `context_budget`/`result_ref_bytes` 生效;看 `llm_usage` 事件与 `llm_tokens_total` |
+| 事件丢失告警 | 日志搜 "event log wrapped"——超 16K 环绕;高吞吐场景降低订阅处理耗时 |
+| 插件持续失败 | 断路器打开(滑动窗口失败率 ≥60%);查插件日志,30s 后半开探测自动恢复 |
+
+## CLI 速查
+
+```bash
+agent-kit validate --manifest m.json      # 清单校验(一次性报全部问题)
+agent-kit serve/listen|eval/attribute/inspect/run
+```

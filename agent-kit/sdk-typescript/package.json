@@ -1,0 +1,14 @@
+{
+  "name": "agent-kit-sdk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TypeScript extension layer for the agent skeleton: abstract interfaces per module + message pipeline client",
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "npm run build && node --test dist/test/"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.5.0"
+  }
+}

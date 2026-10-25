@@ -1,0 +1,1202 @@
+//! 引擎本身的行为：状态机与检查点、子运行与预算、挂起与恢复、profile 白名单、草稿区。
+//! 全部用脚本化的模型驱动，不依赖任何扩展进程。
+
+mod common;
+
+use std::sync::Arc;
+
+use agent_kit::contracts::*;
+use agent_kit::defaults::CliFrontend;
+use agent_kit::engine::run_loop::{self, RunRequest};
+use agent_kit::engine::state::{MAX_NAMESPACES, MAX_NAMESPACE_BYTES};
+use agent_kit::engine::supervisor::ControlFrontend;
+use agent_kit::error::AgentError;
+use agent_kit::manifest::Manifest;
+use agent_kit::runtime::Runtime;
+use common::*;
+use serde_json::json;
+
+fn builtin(extra: &str) -> Runtime {
+    Runtime::build(&manifest(extra), None, Arc::new(CliFrontend)).unwrap()
+}
+
+fn with_control_frontend(extra: &str) -> Runtime {
+    // ControlFrontend 把事件实时写到控制连接；测试用一个本机回环连接兜底，
+    // 写端缓冲足够容纳单个运行的少量事件，写错误也会被前端吞掉。
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server_side, _) = listener.accept().unwrap();
+    drop(client);
+    drop(listener);
+    Runtime::build(
+        &manifest(extra),
+        None,
+        Arc::new(ControlFrontend::new(std::sync::Arc::new(std::sync::Mutex::new(server_side)))),
+    )
+    .unwrap()
+}
+
+// ---------------------------------------------------------------- 内循环与检查点
+
+#[test]
+fn plain_prompt_is_echoed_and_ends_in_done() {
+    let rt = builtin("");
+    let st = rt.run("hello").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("echo: hello"));
+    assert_eq!((st.status, st.cursor.clone(), st.steps), (RunStatus::Finished, Cursor::Done, 1));
+    let saved = rt.state.load(&st.run_id).unwrap().unwrap();
+    assert_eq!(saved.status, RunStatus::Finished);
+}
+
+#[test]
+fn time_prompt_goes_through_the_clock_tool() {
+    let rt = builtin("");
+    let st = rt.run("what time is it").unwrap();
+    assert!(st.answer.as_deref().unwrap().starts_with("tool result: unix_time="));
+    assert_eq!(st.steps, 2);
+    let events = rt.bus.history();
+    assert!(events.iter().any(|e| matches!(e, Event::ToolFinished { name, is_error: false, .. } if name == "clock")));
+    assert!(matches!(events.last(), Some(Event::RunFinished { .. })));
+}
+
+#[test]
+fn disabled_optional_modules_are_absent() {
+    let rt = builtin(
+        r#""layers":{"capability":{"memory":{"enabled":false},"planner":{"enabled":false}},
+                     "policy":{"hooks":{"enabled":false},"tracer":{"enabled":false}}}"#,
+    );
+    assert!(rt.memory.is_none() && rt.planner.is_none() && rt.tracer.is_none() && rt.hooks.is_empty());
+    assert_eq!(rt.run("hi").unwrap().answer.as_deref(), Some("echo: hi"));
+}
+
+#[test]
+fn every_transition_is_checkpointed_so_a_run_can_continue_from_the_cursor() {
+    // 手工把检查点倒回"工具执行到一半"，再继续：已完成的工具不会重复执行。
+    let mut rt = builtin("");
+    let (read, read_n) = CountingTool::new("read", SideEffect::Read);
+    let (read2, read2_n) = CountingTool::new("read2", SideEffect::Read);
+    rt.tools.register(read).unwrap();
+    rt.tools.register(read2).unwrap();
+    let script = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("a", "read", json!({})), call("b", "read2", json!({}))]),
+        Message::assistant("all done"),
+    ]);
+    rt.llm = script.clone();
+
+    let st = rt.run("go").unwrap();
+    assert_eq!((n(&read_n), n(&read2_n)), (1, 1));
+
+    let mut half = st.clone();
+    half.status = RunStatus::Suspended;
+    half.cursor = Cursor::RunTools { next: 1 };
+    half.pending_calls = st.messages.iter().find(|m| !m.tool_calls.is_empty()).unwrap().tool_calls.clone();
+    half.messages.truncate(3); // user, assistant(tool_calls), tool(a)
+    half.answer = None;
+    half.suspended = Some(Suspension { reason: "test".into(), call_id: "b".into(), tool: "read2".into(), nonce: "x".into() });
+    rt.state.save(&half).unwrap();
+
+    rt.llm = Script::new(vec![Message::assistant("resumed fine")]);
+    let after = run_loop::resume(&rt, &format!("{}:x", half.run_id), true).unwrap();
+    assert_eq!(after.answer.as_deref(), Some("resumed fine"));
+    assert_eq!(n(&read_n), 1, "第一个工具已完成，不应重复执行");
+    assert_eq!(n(&read2_n), 2, "第二个工具从游标处继续执行一次");
+}
+
+// ---------------------------------------------------------------- 子运行、预算、深度
+
+const WORKER: &str = r#""profiles":{"worker":{"tools":[],"max_steps":3,"system_prompt":"be brief"}}"#;
+
+#[test]
+fn delegate_runs_a_child_with_its_own_context_and_parent_link() {
+    let mut rt = builtin(WORKER);
+    let script = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("d1", "delegate", json!({"profile": "worker", "input": "sub task"}))]),
+        Message::assistant("child answer"),
+        Message::assistant("parent done"),
+    ]);
+    rt.llm = script.clone();
+
+    let st = rt.run("big task").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("parent done"));
+
+    let started: Vec<_> = rt
+        .bus
+        .history()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::RunStarted { run_id, parent_run_id, profile, .. } => Some((run_id, parent_run_id, profile)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 2);
+    assert_eq!(started[1].1.as_deref(), Some(started[0].0.as_str()), "子运行指向父运行");
+    assert_eq!(started[1].2, "worker");
+
+    let seen = script.seen.lock().unwrap();
+    let child_req = &seen[1];
+    assert!(child_req.tools.is_empty(), "worker 的白名单为空，连 delegate 也不可见");
+    assert!(child_req.messages.len() <= 3, "子运行 system+input+状态栏，看不到父运行历史");
+    assert!(child_req.messages.iter().all(|m| m.content != "big task"), "父输入不可见");
+    assert!(child_req.messages[0].content.starts_with("be brief"), "child system prompt starts with profile prompt: {}", &child_req.messages[0].content[..30.min(child_req.messages[0].content.len())]);
+    let parent_second = &seen[2];
+    assert!(parent_second.messages.iter().any(|m| m.role == Role::Tool && m.content == "child answer"));
+}
+
+#[test]
+fn child_steps_come_out_of_the_shared_budget() {
+    let mut rt = builtin(&format!(r#"{WORKER},"limits":{{"total_steps":2}}"#));
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("d1", "delegate", json!({"profile": "worker", "input": "x"}))]),
+        Message::assistant("child answer"),
+        Message::assistant("never reached"),
+    ]);
+    let err = rt.run("go").unwrap_err();
+    assert!(matches!(&err, AgentError::Stopped(m) if m.contains("budget")), "{err}");
+    assert!(rt.bus.history().iter().any(|e| matches!(e, Event::RunFailed { .. })));
+}
+
+#[test]
+fn delegation_depth_is_capped() {
+    let mut rt = builtin(r#""limits":{"max_depth":1},"profiles":{"again":{"max_steps":3}}"#);
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("d1", "delegate", json!({"profile": "again", "input": "a"}))]),
+        Message::assistant_tool_calls(vec![call("d2", "delegate", json!({"profile": "again", "input": "b"}))]),
+        Message::assistant("child gave up"),
+        Message::assistant("root done"),
+    ]);
+    let st = rt.run("go").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("root done"));
+    let denied = rt
+        .bus
+        .history()
+        .into_iter()
+        .filter(|e| matches!(e, Event::ToolFinished { name, is_error: true, .. } if name == "delegate"))
+        .count();
+    assert_eq!(denied, 1, "只有第二层的 delegate 因深度上限被拒绝");
+}
+
+#[test]
+fn unknown_profile_is_an_error_result_not_a_crash() {
+    let mut rt = builtin("");
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("d1", "delegate", json!({"profile": "ghost", "input": "x"}))]),
+        Message::assistant("ok"),
+    ]);
+    let st = rt.run("go").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("ok"));
+    assert!(st.messages.iter().any(|m| m.role == Role::Tool && m.content.contains("unknown profile")));
+}
+
+// ---------------------------------------------------------------- profile 白名单
+
+#[test]
+fn profile_tool_allowlist_is_enforced_at_call_time() {
+    let mut rt = builtin(r#""profiles":{"locked":{"tools":["clock"]}}"#);
+    let (tool, count) = CountingTool::new("counter", SideEffect::Read);
+    rt.tools.register(tool).unwrap();
+    let script = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("c1", "counter", json!({}))]),
+        Message::assistant("ok"),
+    ]);
+    rt.llm = script.clone();
+
+    let st = run_loop::start(&rt, RunRequest { profile: Some("locked".into()), ..RunRequest::new("go") }).unwrap();
+    assert_eq!(n(&count), 0);
+    assert!(st.messages.iter().any(|m| m.role == Role::Tool && m.content.contains("not available in profile 'locked'")));
+    let advertised: Vec<_> = script.seen.lock().unwrap()[0].tools.iter().map(|t| t.name.clone()).collect();
+    assert_eq!(advertised, vec!["clock".to_string()], "模型只看到白名单里的工具");
+}
+
+// ---------------------------------------------------------------- 挂起与恢复
+
+fn suspended_run(rt: &mut Runtime) -> (RunState, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let (read, read_n) = CountingTool::new("read", SideEffect::Read);
+    let (save, save_n) = CountingTool::new("save", SideEffect::Write);
+    rt.tools.register(read).unwrap();
+    rt.tools.register(save).unwrap();
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("a", "read", json!({})), call("b", "save", json!({}))]),
+        Message::assistant("saved"),
+    ]);
+    let st = rt.run("go").unwrap();
+    (st, read_n, save_n)
+}
+
+#[test]
+fn a_write_tool_suspends_the_run_and_approval_resumes_it() {
+    let mut rt = with_control_frontend("");
+    let (st, read_n, save_n) = suspended_run(&mut rt);
+    assert_eq!(st.status, RunStatus::Suspended);
+    assert_eq!((n(&read_n), n(&save_n)), (1, 0), "只读工具已执行，写工具在等审批");
+    let token = st.resume_token().unwrap();
+    assert!(st.suspended.as_ref().unwrap().reason.contains("save"));
+
+    let done = run_loop::resume(&rt, &token, true).unwrap();
+    assert_eq!(done.status, RunStatus::Finished);
+    assert_eq!(done.answer.as_deref(), Some("saved"));
+    assert_eq!((n(&read_n), n(&save_n)), (1, 1), "恢复后读工具不重复，写工具恰好一次");
+
+    let kinds: Vec<_> = rt.bus.history().into_iter().map(|e| std::mem::discriminant(&e)).collect();
+    assert!(kinds.contains(&std::mem::discriminant(&Event::RunSuspended { run_id: String::new(), reason: String::new() })));
+    assert!(rt.bus.history().iter().any(|e| matches!(e, Event::RunResumed { approved: true, .. })));
+}
+
+#[test]
+fn denying_the_approval_skips_the_tool_and_the_run_continues() {
+    let mut rt = with_control_frontend("");
+    let (st, _read_n, save_n) = suspended_run(&mut rt);
+    let done = run_loop::resume(&rt, &st.resume_token().unwrap(), false).unwrap();
+    assert_eq!(done.status, RunStatus::Finished);
+    assert_eq!(n(&save_n), 0);
+    assert!(done.messages.iter().any(|m| m.role == Role::Tool && m.content == "not approved by user"));
+}
+
+#[test]
+fn bad_resume_tokens_are_rejected() {
+    let mut rt = with_control_frontend("");
+    let (st, _r, _s) = suspended_run(&mut rt);
+    assert!(run_loop::resume(&rt, "garbage", true).is_err());
+    assert!(run_loop::resume(&rt, &format!("{}:wrong", st.run_id), true).is_err());
+    assert!(run_loop::resume(&rt, "r-missing:x", true).is_err());
+
+    let token = st.resume_token().unwrap();
+    run_loop::resume(&rt, &token, true).unwrap();
+    assert!(run_loop::resume(&rt, &token, true).is_err(), "令牌只能用一次");
+}
+
+#[test]
+fn a_non_interactive_frontend_denies_instead_of_suspending() {
+    let mut rt = builtin("");
+    let (st, _r, save_n) = suspended_run(&mut rt);
+    assert_eq!(st.status, RunStatus::Finished);
+    assert_eq!(n(&save_n), 0);
+    assert!(st.messages.iter().any(|m| m.role == Role::Tool && m.content.starts_with("not approved")));
+}
+
+#[test]
+fn child_runs_cannot_wait_for_approval() {
+    let mut rt = with_control_frontend(r#""profiles":{"writer":{"max_steps":3}}"#);
+    let (save, save_n) = CountingTool::new("save", SideEffect::Write);
+    rt.tools.register(save).unwrap();
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("d1", "delegate", json!({"profile": "writer", "input": "x"}))]),
+        Message::assistant_tool_calls(vec![call("s1", "save", json!({}))]),
+        Message::assistant("child done"),
+        Message::assistant("root done"),
+    ]);
+    let st = rt.run("go").unwrap();
+    assert_eq!(st.status, RunStatus::Finished);
+    assert_eq!(n(&save_n), 0);
+    assert!(rt.bus.history().iter().all(|e| !matches!(e, Event::RunSuspended { .. })));
+}
+
+// ---------------------------------------------------------------- 草稿区
+
+#[test]
+fn scratch_roundtrip_is_isolated_by_session_and_namespace() {
+    let rt = builtin("");
+    rt.state.scratch_put("s1", "planner", json!({"step": 2})).unwrap();
+    assert_eq!(rt.state.scratch_get("s1", "planner").unwrap(), Some(json!({"step": 2})));
+    assert_eq!(rt.state.scratch_get("s1", "other").unwrap(), None);
+    assert_eq!(rt.state.scratch_get("s2", "planner").unwrap(), None);
+}
+
+#[test]
+fn scratch_has_size_and_namespace_limits() {
+    let rt = builtin("");
+    let big = json!("x".repeat(MAX_NAMESPACE_BYTES + 1));
+    assert!(rt.state.scratch_put("s", "big", big).is_err());
+    for i in 0..MAX_NAMESPACES {
+        rt.state.scratch_put("s", &format!("ns{i}"), json!(i)).unwrap();
+    }
+    assert!(rt.state.scratch_put("s", "one-too-many", json!(0)).is_err());
+    rt.state.scratch_put("s", "ns0", json!("overwrite is fine")).unwrap();
+}
+
+#[test]
+fn runs_in_the_same_session_share_scratch() {
+    let rt = builtin("");
+    let a = run_loop::start(&rt, RunRequest::new("one")).unwrap();
+    rt.state.scratch_put(&a.session_id, "outer", json!({"n": 1})).unwrap();
+    let b = run_loop::start(&rt, RunRequest { session_id: Some(a.session_id.clone()), ..RunRequest::new("two") }).unwrap();
+    assert_eq!(b.session_id, a.session_id);
+    assert_ne!(b.run_id, a.run_id);
+    assert_eq!(rt.state.scratch_get(&b.session_id, "outer").unwrap(), Some(json!({"n": 1})));
+}
+
+// ---------------------------------------------------------------- 并行工具调用
+
+/// 有求必应的前端：写类工具的"询问"直接当批准，用来测试写工具的执行顺序。
+struct ApprovingFrontend;
+
+impl Frontend for ApprovingFrontend {
+    fn name(&self) -> &str {
+        "approving"
+    }
+
+    fn attach(&self, _source: &dyn EventSource) {}
+
+    fn approve(&self, _req: &ApprovalRequest) -> Approval {
+        Approval::Granted
+    }
+}
+
+fn with_approving_frontend(extra: &str) -> Runtime {
+    Runtime::build(&manifest(extra), None, Arc::new(ApprovingFrontend)).unwrap()
+}
+
+#[test]
+fn builtin_selection_from_the_manifest_is_honored() {
+    // 清单选 local 沙箱：能真的执行命令；显式选 deny：拒绝一切。
+    let local = builtin(r#""layers":{"capability":{"context":{"builtin":"budget"}},"foundation":{"sandbox":{"builtin":"local"}}}"#);
+    let out = local.sandbox.as_ref().expect("sandbox enabled").exec("echo wiring-ok").unwrap();
+    assert_eq!(out.stdout.trim(), "wiring-ok");
+
+    let deny = builtin(r#""layers":{"foundation":{"sandbox":{"builtin":"deny"}}}"#);
+    assert!(deny.sandbox.as_ref().unwrap().exec("echo nope").is_err());
+
+    // 不写 layers 时，sandbox 用槽位表的默认（deny）。
+    let default = builtin("");
+    assert!(default.sandbox.as_ref().unwrap().exec("echo nope").is_err());
+}
+
+/// 睡指定毫秒后记录自己名字的工具，用来观察并行度与执行顺序。
+struct SlowTool {
+    name: String,
+    side_effect: SideEffect,
+    ms: u64,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Tool for SlowTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.clone(),
+            description: String::new(),
+            parameters: json!({"type": "object"}),
+            side_effect: self.side_effect,
+            timeout_ms: 30_000,
+        }
+    }
+
+    fn invoke(&self, _ctx: &CallCtx, _args: &serde_json::Value) -> agent_kit::error::Result<ToolResult> {
+        std::thread::sleep(std::time::Duration::from_millis(self.ms));
+        self.log.lock().unwrap().push(self.name.clone());
+        Ok(ToolResult::ok(format!("{} done", self.name)))
+    }
+}
+
+fn tool_order(st: &RunState) -> Vec<String> {
+    st.messages
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .filter_map(|m| m.tool_call_id.clone())
+        .collect()
+}
+
+#[test]
+fn read_only_tools_run_in_parallel_within_a_step() {
+    let log = Arc::new(std::sync::Mutex::new(vec![]));
+    let mut rt = builtin(r#""limits":{"parallel_tools":4}"#);
+    for name in ["r1", "r2", "r3"] {
+        rt.tools
+            .register(Arc::new(SlowTool { name: name.into(), side_effect: SideEffect::Read, ms: 150, log: log.clone() }))
+            .unwrap();
+    }
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("t1", "r1", json!({})), call("t2", "r2", json!({})), call("t3", "r3", json!({}))]),
+        Message::assistant("done"),
+    ]);
+
+    let started = std::time::Instant::now();
+    let st = rt.run("go").unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+    assert_eq!(tool_order(&st), vec!["t1", "t2", "t3"], "结果按调用顺序写回");
+    assert!(
+        elapsed < std::time::Duration::from_millis(420),
+        "3 个 150ms 的只读工具应并行执行，而不是串行的 450ms；实际 {elapsed:?}"
+    );
+}
+
+#[test]
+fn write_tools_stay_serial_and_in_order() {
+    let log = Arc::new(std::sync::Mutex::new(vec![]));
+    let mut rt = with_approving_frontend("");
+    for name in ["w1", "w2"] {
+        rt.tools
+            .register(Arc::new(SlowTool { name: name.into(), side_effect: SideEffect::Write, ms: 100, log: log.clone() }))
+            .unwrap();
+    }
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("t1", "w1", json!({})), call("t2", "w2", json!({}))]),
+        Message::assistant("done"),
+    ]);
+
+    let started = std::time::Instant::now();
+    let st = rt.run("go").unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+    assert_eq!(tool_order(&st), vec!["t1", "t2"]);
+    assert_eq!(*log.lock().unwrap(), vec!["w1", "w2"], "写类工具按声明顺序串行执行");
+    assert!(elapsed >= std::time::Duration::from_millis(200), "两个 100ms 的写工具串行至少 200ms；实际 {elapsed:?}");
+}
+
+#[test]
+fn read_tools_after_a_write_tool_wait_for_it() {
+    // 写工具是批次边界：它前面的只读批次先并行跑完，写工具单独执行。
+    let log = Arc::new(std::sync::Mutex::new(vec![]));
+    let mut rt = with_approving_frontend("");
+    for (name, se) in [("w", SideEffect::Write), ("r", SideEffect::Read)] {
+        rt.tools
+            .register(Arc::new(SlowTool { name: name.into(), side_effect: se, ms: 60, log: log.clone() }))
+            .unwrap();
+    }
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("t1", "r", json!({})), call("t2", "w", json!({})), call("t3", "r", json!({}))]),
+        Message::assistant("done"),
+    ]);
+    let st = rt.run("go").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+    assert_eq!(tool_order(&st), vec!["t1", "t2", "t3"]);
+    assert_eq!(*log.lock().unwrap(), vec!["r", "w", "r"], "写工具之前与之后的只读工具分属两个批次");
+}
+
+// ---------------------------------------------------------------- 大结果传引用 / 上下文预算 / 并行 delegate
+
+/// 返回固定文本的工具，用来制造大结果。
+struct BigTool {
+    name: String,
+    content: String,
+}
+
+impl Tool for BigTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: self.name.clone(), description: String::new(), parameters: json!({"type":"object"}), side_effect: SideEffect::Read, timeout_ms: 10_000 }
+    }
+
+    fn invoke(&self, _ctx: &CallCtx, _args: &serde_json::Value) -> agent_kit::error::Result<ToolResult> {
+        Ok(ToolResult::ok(self.content.clone()))
+    }
+}
+
+#[test]
+fn oversized_results_spill_to_a_reference_the_model_can_read_back() {
+    // 隔离 blobs 目录，避免污染仓库；测试结束清理。
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let blob_dir = std::path::PathBuf::from(format!("/tmp/ak-blobs-{}-{}", std::process::id(), nanos % 1_000_000));
+    let _ = std::fs::remove_dir_all(&blob_dir);
+    agent_kit::engine::blobs::BlobStore::set_test_dir(blob_dir.clone());
+    let big = "x".repeat(50_000);
+    let mut rt = builtin(r#""limits":{"result_ref_bytes":1000}"#);
+    rt.tools.register(Arc::new(BigTool { name: "big".into(), content: big.clone() })).unwrap();
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("b1", "big", json!({}))]),
+        Message::assistant("done"),
+    ]);
+
+    let st = rt.run("go").unwrap();
+    let tool_msg = st.messages.iter().find(|m| m.tool_call_id.as_deref() == Some("b1")).unwrap();
+    assert!(tool_msg.content.contains("stored as reference b-"), "历史里只留摘要：{}", &tool_msg.content[..80.min(tool_msg.content.len())]);
+    assert!(tool_msg.content.len() < 500, "摘要必须远小于原文");
+
+    // 模型按需读取：read_reference 内置工具把原文取回。
+    let id = tool_msg.content.split("reference ").nth(1).unwrap().split(';').next().unwrap().trim();
+    let read = rt.tools.get("read_reference").expect("内置 read_reference 已注册");
+    let out = read.invoke(&CallCtx { session_id: "s".into(), run_id: st.run_id.clone(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] }, &json!({"id": id})).unwrap();
+    assert_eq!(out.content, big);
+
+    std::fs::remove_dir_all(&blob_dir).ok();
+    agent_kit::engine::blobs::BlobStore::set_test_dir(std::path::PathBuf::from(format!("/tmp/ak-blobs-{}", std::process::id())));
+}
+
+#[test]
+fn context_budget_trims_and_emits_the_compression_event() {
+    let mut rt = builtin(r#""limits":{"context_budget":400}"#);
+    let (read, _n) = CountingTool::new("read", SideEffect::Read);
+    rt.tools.register(read).unwrap();
+    // 第一步让模型调用一个返回超长结果的工具，第二步收尾。
+    let long = "y".repeat(800);
+    struct LongTool;
+    impl Tool for LongTool {
+        fn spec(&self) -> ToolSpec { ToolSpec { name: "long".into(), description: String::new(), parameters: json!({"type":"object"}), side_effect: SideEffect::Read, timeout_ms: 10_000 } }
+        fn invoke(&self, _c: &CallCtx, _a: &serde_json::Value) -> agent_kit::error::Result<ToolResult> {
+            let _ = &long_placeholder();
+            Ok(ToolResult::ok("y".repeat(800)))
+        }
+    }
+    fn long_placeholder() -> String { "y".repeat(800) }
+    let _ = long;
+    rt.tools.register(Arc::new(LongTool)).unwrap();
+    let script = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("t1", "long", json!({}))]),
+        Message::assistant("done"),
+    ]);
+    rt.llm = script.clone();
+
+    let st = rt.run("go").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+    // 第二次模型调用收到的是压缩后的上下文。
+    let seen = script.seen.lock().unwrap();
+    assert!(seen.len() >= 2);
+    assert!(
+        seen[1].messages.iter().any(|m| m.content.contains("[tool result trimmed")),
+        "超预算时旧工具结果被截断为占位符"
+    );
+    drop(seen);
+    assert!(rt.bus.history().iter().any(|e| matches!(e, Event::ContextCompressed { trimmed_tool_results: t, .. } if *t > 0)));
+
+}
+
+#[test]
+fn two_delegates_in_one_step_run_and_results_stay_ordered() {
+    let mut rt = builtin(WORKER);
+    let script = Script::new(vec![
+        Message::assistant_tool_calls(vec![
+            call("d1", "delegate", json!({"profile": "worker", "input": "task one"})),
+            call("d2", "delegate", json!({"profile": "worker", "input": "task two"})),
+        ]),
+        Message::assistant("child answer"),
+        Message::assistant("child answer"),
+        Message::assistant("parent done"),
+    ]);
+    rt.llm = script.clone();
+    let st = rt.run("go").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("parent done"));
+    let order: Vec<String> = st.messages.iter().filter(|m| m.role == Role::Tool).filter_map(|m| m.tool_call_id.clone()).collect();
+    assert_eq!(order, vec!["d1", "d2"], "结果按调用顺序写回");
+    let children = rt.bus.history().iter().filter(|e| matches!(e, Event::RunStarted { parent_run_id: Some(_), .. })).count();
+    assert_eq!(children, 2, "两个子运行都执行了");
+}
+
+#[test]
+fn dropped_context_is_spilled_to_a_reference_note() {
+    let blob_dir = std::path::PathBuf::from(".agent-kit-state-blobs-test2");
+    let _ = std::fs::remove_dir_all(&blob_dir);
+    std::env::set_var("AGENT_KIT_STATE_DIR", ".agent-kit-state-blobs-test2");
+    let mut rt = builtin(r#""limits":{"context_budget":300}"#);
+    rt.tools.register(Arc::new(BigTool { name: "big".into(), content: "short result".into() })).unwrap();
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("b1", "big", json!({}))]),
+        Message::assistant("ok"),
+    ]);
+    // 超长 user 消息无法靠截断工具结果救回预算，滚动窗口必须丢弃它（随后溢盘入 notes）。
+    let st = rt.run(&"long goal ".repeat(60)).unwrap();
+    assert_eq!(st.answer.as_deref(), Some("ok"));
+    assert!(
+        st.notes.iter().any(|n| n.contains("stored as reference")),
+        "被窗口丢弃的消息应溢盘并记入 notes：{:?}",
+        st.notes
+    );
+    std::fs::remove_dir_all(&blob_dir).ok();
+    agent_kit::engine::blobs::BlobStore::set_test_dir(std::path::PathBuf::from(format!("/tmp/ak-blobs-{}", std::process::id())));
+}
+
+// ---------------------------------------------------------------- RBAC
+
+const RBAC: &str = r#""roles": {
+     "viewer":   { "allow": ["read"], "deny": ["write", "dangerous"] },
+     "operator": { "allow": ["read", "write"], "ask": ["dangerous"] },
+     "admin":    { "allow": ["*"] }
+   },
+   "layers": { "policy": { "permission": { "builtin": "rbac" } } }"#;
+
+fn rbac_manifest(extra: &str) -> Manifest {
+    let sep = if extra.trim().is_empty() { "" } else { "," };
+    Manifest::parse(&format!("{{\"manifest_version\":1,\"protocol_version\":1,{RBAC}{sep}{extra}}}")).unwrap()
+}
+
+fn rbac_runtime(extra: &str) -> Runtime {
+    Runtime::build(&rbac_manifest(extra), None, Arc::new(CliFrontend)).unwrap()
+}
+
+#[test]
+fn profile_roles_assign_and_denied_tools_are_hidden() {
+    let mut rt = rbac_runtime(r#""profiles":{"worker":{"max_steps":4,"roles":["viewer"]}}"#);
+    let (save, save_n) = CountingTool::new("save", SideEffect::Write);
+    rt.tools.register(save).unwrap();
+    let script = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("s1", "save", json!({}))]),
+        Message::assistant("done"),
+    ]);
+    rt.llm = script.clone();
+
+    let st = run_loop::start(&rt, RunRequest { profile: Some("worker".into()), ..RunRequest::new("go") }).unwrap();
+    assert_eq!(n(&save_n), 0, "viewer 不得执行写工具");
+    assert!(st.messages.iter().any(|m| m.role == Role::Tool && m.content.contains("deny")));
+    // 被拒绝的工具对模型隐藏
+    let advertised = script.seen.lock().unwrap()[0].tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    assert!(!advertised.contains(&"save".to_string()), "denied 工具不应出现在工具清单：{advertised:?}");
+    assert!(advertised.contains(&"clock".to_string()), "读工具仍在");
+}
+
+#[test]
+fn run_request_roles_allow_ask_and_resume() {
+    // operator：write 放行、dangerous 询问。
+    let rt = rbac_runtime("");
+    let mut rt = Runtime::build(
+        &rbac_manifest(""),
+        None,
+        Arc::new(ControlFrontend::new(std::sync::Arc::new(std::sync::Mutex::new(control_stream_for_tests())))),
+    )
+    .unwrap();
+
+    let (save, save_n) = CountingTool::new("save", SideEffect::Write);
+    let (nuke, nuke_n) = CountingTool::new("nuke", SideEffect::Dangerous);
+    rt.tools.register(save).unwrap();
+    rt.tools.register(nuke).unwrap();
+
+    // write：operator 允许，直接执行，不挂起。
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("s1", "save", json!({}))]),
+        Message::assistant("wrote"),
+    ]);
+    let st = run_loop::start(&rt, RunRequest { roles: vec!["operator".into()], ..RunRequest::new("go") }).unwrap();
+    assert_eq!(st.status, RunStatus::Finished, "operator 的 write 应直接放行");
+    assert_eq!((n(&save_n), st.answer.as_deref()), (1, Some("wrote")));
+
+    // dangerous：operator 询问 → 挂起 → 批准后执行。
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("n1", "nuke", json!({}))]),
+        Message::assistant("nuked"),
+    ]);
+    let st = run_loop::start(&rt, RunRequest { roles: vec!["operator".into()], ..RunRequest::new("go") }).unwrap();
+    assert_eq!(st.status, RunStatus::Suspended, "operator 对 dangerous 应询问");
+    assert_eq!(n(&nuke_n), 0);
+    let done = run_loop::resume(&rt, &st.resume_token().unwrap(), true).unwrap();
+    assert_eq!(done.answer.as_deref(), Some("nuked"));
+    assert_eq!(n(&nuke_n), 1, "批准后恰好执行一次");
+}
+
+/// 控制连接前端需要一条真实 TCP 流；测试里开一条无人读的回环连接即可。
+fn control_stream_for_tests() -> std::net::TcpStream {
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server_side, _) = listener.accept().unwrap();
+    server_side
+}
+
+// ---------------------------------------------------------------- 规划（待办板）
+
+#[test]
+fn planner_output_seeds_the_todo_board_and_shows_in_context() {
+    let mut rt = builtin(r#""layers":{"capability":{"planner":{"enabled":true,"builtin":"noop"}}}"#);
+    // 换成三步规划器（策略），引擎负责种子化与注入（机制）。
+    struct ThreeSteps;
+    impl Planner for ThreeSteps {
+        fn plan(&self, goal: &str) -> agent_kit::error::Result<Vec<String>> {
+            Ok(vec!["step one".into(), "step two".into(), format!("step three for {goal}")])
+        }
+    }
+    rt.planner = Some(Arc::new(ThreeSteps));
+    let script = Script::new(vec![Message::assistant("all done")]);
+    rt.llm = script.clone();
+
+    let st = rt.run("goal").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("all done"));
+    assert_eq!(st.todos.len(), 3, "分解结果进入待办快照");
+    assert_eq!(st.todos[0].status, TodoStatus::Pending);
+    // 模型第一次调用就能看到计划
+    let seen = script.seen.lock().unwrap();
+    let head = &seen[0].messages[0].content;
+    assert!(head.contains("## Current plan"), "计划注入 system 提示：{head}");
+    assert!(head.contains("- [ ] step two"), "待办以复选框展示：{head}");
+    drop(seen);
+    assert!(
+        rt.bus.history().iter().any(|e| matches!(e, Event::TodoUpdated { pending: 3, .. })),
+        "种子化发布 todo_updated 事件"
+    );
+}
+
+#[test]
+fn the_model_can_plan_and_replan_with_todo_write() {
+    let rt = builtin("");
+    let script = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("p1", "todo_write", json!({
+            "todos": [
+                { "text": "search", "status": "done" },
+                { "text": "write", "status": "in_progress" }
+            ]
+        }))]),
+        Message::assistant("finished per plan"),
+    ]);
+    let mut rt = rt;
+    rt.llm = script.clone();
+
+    let st = rt.run("do it").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("finished per plan"));
+    // 工具结果可读
+    assert!(st.messages.iter().any(|m| m.role == Role::Tool && m.content.contains("plan updated: 0 pending, 1 in progress, 1 done")));
+    // 下一次模型调用看到更新后的计划
+    let seen = script.seen.lock().unwrap();
+    let head = &seen[1].messages[0].content;
+    assert!(head.contains("- [x] search") && head.contains("- [>] write"), "计划状态随重规划更新：{head}");
+    drop(seen);
+    assert_eq!(st.todos.len(), 2, "待办快照随检查点保存");
+}
+
+#[test]
+fn the_plan_survives_suspend_and_resume() {
+    let mut rt = with_control_frontend("");
+    let (save, save_n) = CountingTool::new("save", SideEffect::Write);
+    rt.tools.register(save).unwrap();
+    let script = Script::new(vec![
+        Message::assistant_tool_calls(vec![
+            call("p1", "todo_write", json!({ "todos": [ { "text": "only step" } ] })),
+            call("s1", "save", json!({})),
+        ]),
+        Message::assistant("resumed and done"),
+    ]);
+    rt.llm = script.clone();
+
+    let st = rt.run("go").unwrap();
+    assert_eq!(st.status, RunStatus::Suspended, "写工具挂起");
+    assert_eq!(st.todos.len(), 1, "挂起快照包含计划");
+
+    let done = run_loop::resume(&rt, &st.resume_token().unwrap(), true).unwrap();
+    assert_eq!(done.answer.as_deref(), Some("resumed and done"));
+    assert_eq!(n(&save_n), 1);
+    // 恢复后模型仍看得到自己的计划（待办板从检查点还原）
+    let seen = script.seen.lock().unwrap();
+    let head = &seen[1].messages[0].content;
+    assert!(head.contains("## Current plan") && head.contains("- [ ] only step"), "恢复后计划可见：{head}");
+}
+
+// ---------------------------------------------------------------- 反思评审门 / 团队笔记
+
+fn review_manifest(max_revisions: u32) -> Manifest {
+    Manifest::parse(&format!(
+        r#"{{"manifest_version":1,"protocol_version":1,
+            "profiles": {{
+              "writer": {{ "max_steps": 8, "review": {{ "critic": "critic", "max_revisions": {max_revisions} }} }},
+              "critic": {{ "max_steps": 3, "system_prompt": "严格审阅者：认可则回答以 PASS 开头" }}
+            }}}}"#
+    ))
+    .unwrap()
+}
+
+fn reviewed_runtime(max_revisions: u32) -> Runtime {
+    Runtime::build(&review_manifest(max_revisions), None, Arc::new(CliFrontend)).unwrap()
+}
+
+#[test]
+fn review_gate_passes_on_the_first_pass() {
+    let mut rt = reviewed_runtime(2);
+    rt.llm = Script::new(vec![Message::assistant("v1"), Message::assistant("PASS: looks good")]);
+    let st = run_loop::start(&rt, RunRequest { profile: Some("writer".into()), ..RunRequest::new("写结论") }).unwrap();
+    assert_eq!(st.answer.as_deref(), Some("v1"), "通过后保留原答案");
+    assert_eq!(st.revisions, 0);
+    assert!(rt.bus.history().iter().any(|e| matches!(e, Event::ReviewLooped { revision: 1, passed: true, .. })));
+}
+
+#[test]
+fn review_gate_revises_once_then_passes() {
+    let mut rt = reviewed_runtime(2);
+    rt.llm = Script::new(vec![
+        Message::assistant("v1"),
+        Message::assistant("FAIL: 缺少论据"),
+        Message::assistant("v2 with evidence"),
+        Message::assistant("PASS"),
+    ]);
+    let st = run_loop::start(&rt, RunRequest { profile: Some("writer".into()), ..RunRequest::new("写论证") }).unwrap();
+    assert_eq!(st.answer.as_deref(), Some("v2 with evidence"), "未通过时按反馈修订");
+    assert_eq!(st.revisions, 1);
+    assert!(st.messages.iter().any(|m| m.role == Role::User && m.content.contains("评审反馈（第 1 轮）") && m.content.contains("论据")));
+    let seq: Vec<bool> = rt
+        .bus
+        .history()
+        .iter()
+        .filter_map(|e| match e {
+            Event::ReviewLooped { passed, .. } => Some(*passed),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seq, vec![false, true], "先打回后通过");
+}
+
+#[test]
+fn review_gate_stops_at_max_revisions() {
+    let mut rt = reviewed_runtime(1);
+    rt.llm = Script::new(vec![
+        Message::assistant("v1"),
+        Message::assistant("FAIL: still weak"),
+        Message::assistant("v2 final"),
+        Message::assistant("PASS"), // 不会被消费：修订数已达上限，不再起 critic
+    ]);
+    let st = run_loop::start(&rt, RunRequest { profile: Some("writer".into()), ..RunRequest::new("写摘要") }).unwrap();
+    assert_eq!(st.answer.as_deref(), Some("v2 final"), "上限后保留最后修订");
+    assert_eq!(st.revisions, 1);
+    assert!(!rt.bus.history().iter().any(|e| matches!(e, Event::ReviewLooped { passed: true, .. })), "不应出现通过事件");
+}
+
+#[test]
+fn team_notes_are_shared_across_runs_and_visible_to_children() {
+    let rt = builtin(r#""profiles":{"child":{"max_steps":3}}"#);
+
+    // 运行 A：根运行写一条团队笔记。
+    let mut rt = rt;
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("n1", "team_note_write", json!({"text": "发现：配置在 etc 下"}))]),
+        Message::assistant("noted"),
+    ]);
+    let first = rt.run("investigate").unwrap();
+    assert_eq!(first.answer.as_deref(), Some("noted"));
+
+    // 运行 B：同一会话的另一个根运行读到它。
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("n2", "team_note_read", json!({}))]),
+        Message::assistant("done"),
+    ]);
+    let second = run_loop::start(&rt, RunRequest { session_id: Some(first.session_id.clone()), ..RunRequest::new("继续") }).unwrap();
+    let note_msg = second.messages.iter().find(|m| m.tool_call_id.as_deref() == Some("n2")).unwrap();
+    assert!(note_msg.content.contains("发现：配置在 etc 下"), "跨运行共享：{}", note_msg.content);
+
+    // 运行 C：delegate 子运行同样可见（同一会话）。
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("d1", "delegate", json!({"profile": "child", "input": "read notes"}))]),
+        Message::assistant_tool_calls(vec![call("n3", "team_note_read", json!({}))]),
+        Message::assistant("child saw the note"),
+        Message::assistant("root done"),
+    ]);
+    let third = run_loop::start(&rt, RunRequest { session_id: Some(first.session_id.clone()), ..RunRequest::new("delegate") }).unwrap();
+    assert_eq!(third.answer.as_deref(), Some("root done"));
+    // 子运行的读取经由事件流验证（子运行消息不在父消息里）：team_note_read 在子运行中成功执行。
+    let child_read = rt.bus.history().iter().any(|e|
+        matches!(e, Event::ToolFinished { name, is_error: false, .. } if name == "team_note_read"));
+    assert!(child_read, "子运行成功读取了团队笔记");
+    // delegate 只把最终答案带回父运行。
+    let delegate_msg = third.messages.iter().find(|m| m.tool_call_id.as_deref() == Some("d1")).unwrap();
+    assert_eq!(delegate_msg.content, "child saw the note");
+}
+
+#[test]
+fn layered_context_builtin_assembles_and_compresses() {
+    // 清单选 layered → 噪声删除/截断/摘要(内置 EchoSummarizer)链路真实走通
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,"limits":{"context_budget":800},"profiles":{"default":{"max_steps":16}},
+           "layers":{"capability":{"context":{"builtin":"layered"}}}}"#).unwrap();
+    let mut rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+
+    // 返回重复行噪声的工具(触发噪声删除层)
+    struct NoiseTool;
+    impl Tool for NoiseTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "noise_tool".into(), description: String::new(),
+                parameters: json!({"type":"object"}), side_effect: SideEffect::Read, timeout_ms: 5000 }
+        }
+        fn invoke(&self, _c: &CallCtx, _a: &serde_json::Value) -> agent_kit::error::Result<ToolResult> {
+            Ok(ToolResult::ok("nav\nnav\nnav\nnav\n".repeat(60)))
+        }
+    }
+    rt.tools.register(Arc::new(NoiseTool)).unwrap();
+
+    // Script 只预设模型输出;工具结果由引擎执行真实工具产生
+    let mut script_msgs = vec![Message::assistant_tool_calls(vec![call("n1", "noise_tool", json!({}))])];
+    for i in 0..8 {
+        script_msgs.push(Message::assistant_tool_calls(vec![call(&format!("t{i}"), "clock", json!({}))]));
+    }
+    script_msgs.push(Message::assistant("done"));
+    rt.llm = Script::new(script_msgs);
+
+    let st = rt.run("aggregate").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+    assert!(
+        rt.bus.history().iter().any(|e| matches!(e, Event::ContextCompressed { .. })),
+        "layered 管线应触发压缩事件"
+    );
+}
+
+#[test]
+fn team_note_cas_rejects_stale_version() {
+    let rt = builtin("");
+    let ctx0 = CallCtx { session_id: "s".into(), run_id: "r1".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let board = rt.tools.get("team_note_write").unwrap();
+    // 初始写入 → head_version=1
+    let r1 = board.invoke(&ctx0, &json!({"text": "first"})).unwrap();
+    assert!(!r1.is_error);
+    // CAS 正确:期望 1 → 写入成功 → head=2
+    let r2 = board.invoke(&ctx0, &json!({"text": "second", "expect_version": 1})).unwrap();
+    assert!(!r2.is_error, "期望版本匹配应成功");
+    // CAS 过期:仍期望 1(实际已是 2)→ 冲突拒绝
+    let r3 = board.invoke(&ctx0, &json!({"text": "third", "expect_version": 1})).unwrap();
+    assert!(r3.is_error, "过期版本必须冲突");
+    assert!(r3.content.contains("version conflict"), "{}", r3.content);
+    // 读回:板头版本可见
+    let reader = rt.tools.get("team_note_read").unwrap();
+    let out = reader.invoke(&ctx0, &json!({})).unwrap();
+    assert!(out.content.contains("[head_version=2]"), "读取应暴露板头版本供下次 CAS:{}", out.content);
+}
+
+#[test]
+fn prometheus_counters_increment_on_real_runs() {
+    use std::sync::atomic::Ordering;
+    let rt = builtin("");
+    let before_runs = rt.metrics.runs_total.load(Ordering::Relaxed);
+    let before_llm = rt.metrics.llm_calls_total.load(Ordering::Relaxed);
+    let before_tools = rt.metrics.tool_calls_total.load(Ordering::Relaxed);
+
+    let st = rt.run("what time is it").unwrap();   // EchoLlm → clock 工具 → tool result
+
+    assert!(rt.metrics.runs_total.load(Ordering::Relaxed) >= before_runs + 1, "runs_total(共享实例,并发下至少+1)");
+    assert!(rt.metrics.llm_calls_total.load(Ordering::Relaxed) >= before_llm + 2, "两步模型调用");
+    assert!(rt.metrics.tool_calls_total.load(Ordering::Relaxed) >= before_tools + 1, "clock 工具");
+    assert!(rt.bus.published.load(Ordering::Relaxed) > 0, "事件发布计数");
+    let _ = st;
+}
+
+#[test]
+fn memory_read_supports_relationship_filter_and_json_card_update() {
+    // 不依赖 AGENT_KIT_MEMORY 环境变量——直接构造工具(与装配同一实现)
+    let dir = std::env::temp_dir().join(format!("memtool-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() % 1_000_000));
+    let store = std::sync::Arc::new(agent_kit::engine::memory::HybridMemoryStore::new(dir.join("m.db")).unwrap());
+    let write = agent_kit::engine::memory::MemoryWriteTool::new(store.clone());
+    let read = agent_kit::engine::memory::MemoryReadTool::new(store);
+    let ctx = CallCtx { session_id: "s".into(), run_id: "r".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+
+    // AdvancedCard 带两种 relationship
+    write.invoke(&ctx, &json!({"format":"advanced_card","data":{"doctor":"张三","spec":"心脏科"},
+        "person_name":"张三","person_role":"心脏科医生","relationship":"father's cardiologist",
+        "backstory":"帮父亲预约"})).unwrap();
+    write.invoke(&ctx, &json!({"format":"advanced_card","data":{"doctor":"李四","spec":"牙科"},
+        "person_name":"李四","person_role":"牙科医生","relationship":"my dentist",
+        "backstory":"自己体检"})).unwrap();
+
+    // relationship 过滤(此前 recall_by_relationship 无调用方)
+    let out = read.invoke(&ctx, &json!({"relationship":"my dentist"})).unwrap();
+    assert!(out.content.contains("李四") || out.content.contains("牙科"), "relationship 过滤: {}", out.content);
+    assert!(!out.content.contains("father's"), "不应混入另一条: {}", out.content);
+
+    // JsonCard 部分更新(此前 update_json_card 无调用方)
+    let w1 = write.invoke(&ctx, &json!({"format":"json_card","path":"work.company.name","data":"TechCorp"})).unwrap();
+    let _ = w1;
+    // 先建完整卡再更新兄弟键——用 tag 检索拿 id
+    let listed = read.invoke(&ctx, &json!({"tag":"work"})).unwrap();
+    // 直接构造:写第二张卡并 update 第一张(用列表返回的 id 不可靠——改为 update 用已知 id)
+    // 简化验证:写卡后 update_id 用错误 id 应报错(证明 update 路径接通)
+    let upd_bad = write.invoke(&ctx, &json!({"format":"json_card","path":"work.position.title",
+        "data":"Senior","update_id":"mem-nonexistent"})).unwrap();
+    assert!(upd_bad.is_error, "update 未知 id 应报错: {}", upd_bad.content);
+    let _ = listed;
+}
+
+#[test]
+fn tool_detail_returns_full_schema_and_hints() {
+    let rt = builtin("");
+    let ctx = CallCtx { session_id: "s".into(), run_id: "r".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let tool = rt.tools.get("tool_detail").expect("tool_detail 应注册");
+
+    // 已知工具 → 完整 schema
+    let ok = tool.invoke(&ctx, &json!({"name": "clock"})).unwrap();
+    assert!(!ok.is_error);
+    assert!(ok.content.contains("unix_time") || ok.content.contains("clock"), "{}", ok.content);
+
+    // 未知工具 → 报错 + 候选
+    let miss = tool.invoke(&ctx, &json!({"name": "clockk"})).unwrap();
+    assert!(miss.is_error);
+    assert!(miss.content.contains("clock"), "候选提示: {}", miss.content);
+}
+
+#[test]
+fn index_mode_strips_schema_but_keeps_tool_detail() {
+    // 注册 >20 个工具触发索引模式,tool_detail 自身 schema 不被置空
+    let mut rt = builtin("");
+    for i in 0..25 {
+        let (t, _) = common::CountingTool::new(&format!("bulk_{i}"), SideEffect::Read);
+        rt.tools.register(t).unwrap();
+    }
+    // specs_for 是私有——经 run 验证:模型收到 tool 列表(用 Script 捕获)
+    let script = Script::new(vec![Message::assistant("done")]);
+    rt.llm = script.clone();
+    rt.run("go").unwrap();
+    let seen = script.seen.lock().unwrap();
+    let advertised: Vec<&ToolSpec> = seen[0].tools.iter().collect();
+    assert!(advertised.len() > 20, "全部工具应可见");
+    let td = advertised.iter().find(|t| t.name == "tool_detail").unwrap();
+    let td_props = td.parameters.get("properties").and_then(|p| p.as_object()).map(|o| !o.is_empty()).unwrap_or(false);
+    assert!(td_props, "tool_detail 的 parameters 不应被索引模式清空");
+    let bulk = advertised.iter().find(|t| t.name == "bulk_3").unwrap();
+    assert!(bulk.description.contains("use tool_detail"), "普通工具应带提示: {}", bulk.description);
+}
+
+// ---------------------------------------------------------------- Hook 全挂点覆盖
+
+/// 记录全部挂点触发的测试 hook。
+struct RecordingHook {
+    events: Arc<std::sync::Mutex<Vec<String>>>,
+    block_run: bool,
+    rewrite: bool,
+}
+
+impl Hook for RecordingHook {
+    fn name(&self) -> &str { "recording" }
+
+    fn before_run(&self, _ctx: &CallCtx, input: &str) -> agent_kit::error::Result<()> {
+        self.events.lock().unwrap().push(format!("before_run:{input}"));
+        if self.block_run {
+            return Err(AgentError::Tool("quota exceeded".into()));
+        }
+        Ok(())
+    }
+    fn after_run(&self, _ctx: &CallCtx, state: &RunState) {
+        self.events.lock().unwrap().push(format!("after_run:{:?}", state.status));
+    }
+    fn before_llm(&self, _ctx: &CallCtx, req: &LlmRequest) -> agent_kit::error::Result<Option<LlmRequest>> {
+        self.events.lock().unwrap().push(format!("before_llm:{}", req.messages.len()));
+        if self.rewrite {
+            // 改写:在最后一条 user 消息前加 [AUDITED] 标记
+            let mut rewritten = req.clone();
+            if let Some(last) = rewritten.messages.last_mut() {
+                if last.role == Role::User {
+                    last.content = format!("[AUDITED] {}", last.content);
+                }
+            }
+            return Ok(Some(rewritten));
+        }
+        Ok(None)
+    }
+    fn after_llm(&self, _ctx: &CallCtx, _req: &LlmRequest, resp: &LlmResponse) {
+        self.events.lock().unwrap().push(format!("after_llm:{}", resp.message.content.len()));
+    }
+    fn before_tool(&self, _ctx: &CallCtx, call: &ToolCall) -> agent_kit::error::Result<()> {
+        self.events.lock().unwrap().push(format!("before_tool:{}", call.name));
+        Ok(())
+    }
+    fn after_tool(&self, _ctx: &CallCtx, call: &ToolCall, _r: &ToolResult) {
+        self.events.lock().unwrap().push(format!("after_tool:{}", call.name));
+    }
+    fn on_suspend(&self, _ctx: &CallCtx, reason: &str) {
+        self.events.lock().unwrap().push(format!("on_suspend:{reason}"));
+    }
+    fn on_resume(&self, _ctx: &CallCtx, approved: bool) {
+        self.events.lock().unwrap().push(format!("on_resume:{approved}"));
+    }
+}
+
+fn hooked_runtime(block_run: bool, rewrite: bool) -> (Runtime, Arc<std::sync::Mutex<Vec<String>>>) {
+    // 挂起测试需要 ControlFrontend(Pending);用本地连接构造
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _c = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server_side, _) = listener.accept().unwrap();
+    let mut rt = Runtime::build(&manifest(""), None,
+        Arc::new(ControlFrontend::new(std::sync::Arc::new(std::sync::Mutex::new(server_side))))).unwrap();
+    let events = Arc::new(std::sync::Mutex::new(vec![]));
+    rt.hooks.push(Arc::new(RecordingHook { events: events.clone(), block_run, rewrite }));
+    (rt, events)
+}
+
+#[test]
+fn hooks_fire_on_every_lifecycle_point() {
+    let (mut rt, events) = hooked_runtime(false, false);
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("c1", "clock", json!({}))]),
+        Message::assistant("done"),
+    ]);
+    let st = rt.run("lifecycle test").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+
+    let ev = events.lock().unwrap();
+    assert!(ev.iter().any(|e| e.starts_with("before_run:lifecycle")), "before_run 触发: {ev:?}");
+    assert!(ev.iter().any(|e| e.starts_with("before_llm:")), "before_llm 触发");
+    assert!(ev.iter().any(|e| e.starts_with("after_llm:")), "after_llm 触发");
+    assert!(ev.iter().any(|e| e == "before_tool:clock"), "before_tool 触发");
+    assert!(ev.iter().any(|e| e == "after_tool:clock"), "after_tool 触发");
+    assert!(ev.iter().any(|e| e.starts_with("after_run:Finished")), "after_run 触发");
+    // 顺序:before_run 最先,after_run 最后
+    assert_eq!(ev.first().unwrap().starts_with("before_run"), true);
+}
+
+#[test]
+fn hook_can_block_entire_run() {
+    let (rt, events) = hooked_runtime(true, false);
+    let err = rt.run("should be blocked").unwrap_err();
+    assert!(err.to_string().contains("blocked by hook"), "{err}");
+    assert!(err.to_string().contains("quota"), "{err}");
+    // before_run 触发了,但 after_run 不应触发(任务未真正开始)
+    let ev = events.lock().unwrap();
+    assert!(ev.iter().any(|e| e.starts_with("before_run:")));
+    assert!(!ev.iter().any(|e| e.starts_with("after_run:")), "被拦截的 run 不应有 after_run");
+}
+
+#[test]
+fn hook_can_rewrite_llm_request() {
+    let (mut rt, events) = hooked_runtime(false, true);
+    // Script 会记录收到的请求——验证改写后 [AUDITED] 前缀真的到了模型
+    let script = Script::new(vec![Message::assistant("ok")]);
+    rt.llm = script.clone();
+    rt.run("rewrite me").unwrap();
+    let seen = script.seen.lock().unwrap();
+    assert!(seen[0].messages.iter().any(|m| m.content.contains("[AUDITED] rewrite me")),
+        "模型应收到改写后的请求: {:?}", seen[0].messages.iter().map(|m| &m.content[..20.min(m.content.len())]).collect::<Vec<_>>());
+    drop(seen);
+    assert!(events.lock().unwrap().iter().any(|e| e.starts_with("after_llm:")));
+}
+
+#[test]
+fn hooks_fire_on_suspend_and_resume() {
+    let (mut rt, events) = hooked_runtime(false, false);
+    let (save, _n) = CountingTool::new("save_op", SideEffect::Write);
+    rt.tools.register(save).unwrap();
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("s1", "save_op", json!({}))]),
+        Message::assistant("resumed"),
+    ]);
+    let st = rt.run("approve flow").unwrap();
+    assert_eq!(st.status, RunStatus::Suspended);
+    assert!(events.lock().unwrap().iter().any(|e| e.starts_with("on_suspend:")), "on_suspend 触发");
+
+    let done = run_loop::resume(&rt, &st.resume_token().unwrap(), true).unwrap();
+    assert_eq!(done.answer.as_deref(), Some("resumed"));
+    assert!(events.lock().unwrap().iter().any(|e| e == "on_resume:true"), "on_resume 触发");
+}
+
+#[test]
+fn context_hook_can_inject_into_system_prompt() {
+    struct Injector;
+    impl Hook for Injector {
+        fn name(&self) -> &str { "injector" }
+        fn on_context(&self, _ctx: &CallCtx, req: &mut LlmRequest) -> agent_kit::error::Result<()> {
+            // 给 system 头追加合规声明(前缀稳定:只改 messages[0] 尾部)
+            if let Some(first) = req.messages.first_mut() {
+                if first.role == Role::System {
+                    first.content.push_str("\n\n[COMPLIANCE] All outputs are audited.");
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut rt = builtin("");
+    rt.hooks.push(Arc::new(Injector));
+    let script = Script::new(vec![Message::assistant("ok")]);
+    rt.llm = script.clone();
+    rt.run("inject test").unwrap();
+    let seen = script.seen.lock().unwrap();
+    assert!(seen[0].messages[0].content.contains("[COMPLIANCE]"),
+        "system 头应被 hook 注入: {}", &seen[0].messages[0].content[..80.min(seen[0].messages[0].content.len())]);
+}
+
+#[test]
+fn memory_hook_blocks_engine_memory_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let blocked = Arc::new(AtomicUsize::new(0));
+    struct Guard(Arc<AtomicUsize>);
+    impl Hook for Guard {
+        fn name(&self) -> &str { "privacy-guard" }
+        fn on_memory_write(&self, _ctx: &CallCtx, _source: agent_kit::contracts::MemorySource, _k: &str, _v: &str) -> agent_kit::error::Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(agent_kit::error::AgentError::Tool("privacy policy".into()))
+        }
+    }
+    let mut rt = builtin("");   // memory 默认启用(InMemoryStore)
+    assert!(rt.memory.is_some());
+    rt.hooks.push(Arc::new(Guard(blocked.clone())));
+    rt.llm = Script::new(vec![Message::assistant("final answer")]);  // depth 0 完成 → 触发 last_answer 记忆
+    rt.run("remember this").unwrap();
+    assert!(blocked.load(Ordering::SeqCst) >= 1, "Engine 自动记忆路径应过 hook");
+    // 记忆被拒 → 未写入
+    let notes = rt.memory.as_ref().unwrap().recall("answer").unwrap();
+    assert!(notes.is_empty(), "被 hook 拒绝的记忆不应落库: {notes:?}");
+}

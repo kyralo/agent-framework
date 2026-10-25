@@ -1,0 +1,252 @@
+# 契约与接口汇总
+
+`core/src/contracts/` 是协议的类型来源：每个功能模块（槽位）一个 trait，加上跨层共享的数据模型。
+引擎依赖契约，内置实例（`core/src/defaults/`）只依赖契约，Java SDK 的 `spi` 包与之一一对应。
+本文按槽位汇总全部接口：签名、语义、内置实现与降级策略。协议帧格式见 [protocol.md](protocol.md)。
+
+## 总览
+
+| 层 | 槽位 | trait | 基数 | 扩展模式 | 内置实现 | 管线 |
+| --- | --- | --- | --- | --- | --- | --- |
+| capability | `llm` | `LlmProvider` | 单实现 | replace | `echo` | ✅ 已接通 |
+| capability | `tools` | `Tool` | 多实现 | add | `clock` | ✅ 已接通 |
+| capability | `context` | `ContextAssembler` | 单实现 | replace | `simple`、`budget` | 未接通 |
+| capability | `memory` | `MemoryStore` | 单实现 | replace | `in_memory` | 未接通 |
+| capability | `planner` | `Planner` | 单实现 | replace | `noop` | 未接通 |
+| policy | `permission` | `PermissionPolicy` | 单实现 | replace | `read_only` | 未接通 |
+| policy | `hooks` | `Hook` | 多实现 | intercept | `logging` | 未接通 |
+| policy | `tracer` | `Tracer` | 单实现 | replace | `stderr` | 未接通 |
+| policy | `evals` | `Evaluator` | 单实现 | replace | `contains` | 未接通 |
+| foundation | `state_store` | `StateStore` | 单实现 | replace | `in_memory`、`file` | 未接通 |
+| foundation | `sandbox` | `Sandbox` | 单实现 | replace | `deny`、`local` | 未接通 |
+
+引擎自身（transport、supervisor、registry、guard、loop、state）不是槽位；接入层 `Frontend` 由运行环境选择（CLI / 控制连接），也不是槽位。
+
+所有 trait 的共同约束：`Send + Sync`（引擎在多线程中持有它们；并行工具调用会并发调用 `Tool`）。
+方法均为同步签名；可取消性通过管线帧表达（见 protocol.md），不进 trait。
+
+## 共享数据模型（`contracts/model.rs`）
+
+字段名即线上协议字段名（snake_case JSON），Java SDK `model` 包一一对应。
+
+| 类型 | 字段 | 说明 |
+| --- | --- | --- |
+| `Role` | `system` / `user` / `assistant` / `tool` | 消息角色 |
+| `Message` | `role, content, tool_calls[], tool_call_id?` | 一条消息；assistant 消息可带工具调用，tool 消息带对应调用 id |
+| `ToolCall` | `id, name, arguments` | 一次工具调用；`id` 与 `run_id` 组成幂等键 |
+| `ToolSpec` | `name, description, parameters, side_effect, timeout_ms` | 工具自描述；`side_effect ∈ read/write/dangerous` 决定权限走向；`timeout_ms` 由引擎强制执行 |
+| `ToolResult` | `content, is_error` | 错误也以模型可读的文本回传，让模型自我修正 |
+| `LlmRequest` | `messages[], tools[]` | 一次模型调用：组装后的上下文 + 可见工具 |
+| `LlmResponse` | `message` | 模型返回的一条 assistant 消息 |
+| `CallCtx` | `session_id, run_id, call_id, trace_id` | 贯穿每次调用的上下文；`idempotency_key() = run_id:call_id` |
+| `ToolResult` | `content, is_error, reference?` | `reference`（id/size/checksum/kind）在结果超过 `limits.result_ref_bytes` 溢盘时由内核填写，历史留摘要，模型用内置 `read_reference` 工具按需读取 |
+| `RunState` | 见下 | 一次运行的完整状态，同时是检查点内容 |
+| `Cursor` | `await_model / run_tools{next} / done` | 内循环状态机游标，每次迁移存一次检查点 |
+| `Suspension` | `reason, call_id, tool, nonce` | 挂起信息；`run_id:nonce` 组成一次性恢复令牌 |
+
+`RunState`：`run_id, parent_run_id, session_id, profile, depth, input, messages, notes, steps, cursor, status, pending_calls, answer, suspended, approved_call, failure`。
+
+## capability.llm — `LlmProvider`
+
+```rust
+pub trait LlmProvider: Send + Sync {
+    fn name(&self) -> &str;
+    fn complete(&self, ctx: &CallCtx, req: &LlmRequest) -> Result<LlmResponse>;
+    /// 是否提供真正的流式增量。
+    fn streams(&self) -> bool { false }
+    /// 流式调用：增量经 on_delta 发出；默认退化为非流式并一次性发出全部文本。
+    fn complete_stream(&self, ctx: &CallCtx, req: &LlmRequest,
+                       on_delta: &mut dyn FnMut(&str) -> Result<()>) -> Result<LlmResponse>;
+}
+```
+
+- **语义**：输入组装好的消息与可见工具，返回一条 assistant 消息（纯文本或工具调用）。失败返回 `Err`，引擎按清单 fallback 处理。
+- **内置 `echo`**：确定性回显——最后一条是工具结果则复述；输入含 "time" 且有 `clock` 工具则调它；否则回显。用于测试与降级。
+- **降级**：插件实现超时/失败且 `fallback: builtin` 时回退到 `echo`；`fallback: fail` 直接报错。
+- **Java**：`spi/LlmProvider`（`complete` 两个重载 + `streaming()`，流式经 `DeltaEmitter`）。
+
+## capability.tools — `Tool`
+
+```rust
+pub trait Tool: Send + Sync {
+    fn spec(&self) -> ToolSpec;
+    fn invoke(&self, ctx: &CallCtx, args: &Value) -> Result<ToolResult>;
+}
+```
+
+- **语义**：多实现槽位，内置与各插件的工具并存，名字不能冲突（`delegate` 为引擎保留）。`invoke` 可能被并发调用（同一步的只读工具并行）；错误应转成 `ToolResult::error` 而不是中断运行。
+- **内置 `clock`**：返回当前 Unix 时间（秒），只读。
+- **Java**：`spi/Tool`；握手时按 `spec()` 生成工具清单。
+
+## capability.context — `ContextAssembler`
+
+```rust
+pub struct Assembled { pub messages: Vec<Message>,
+                       pub trimmed_tool_results: usize, pub dropped_messages: usize }
+
+pub trait ContextAssembler: Send + Sync {
+    fn assemble(&self, system: Option<&str>, history: &[Message],
+                memory_notes: &[String], budget_chars: usize) -> Assembled;
+}
+```
+
+- **语义**：把 profile 的 system prompt（可空）、消息历史与记忆笔记组装成发给模型的消息序列。第一条必须是 system 消息。`budget_chars` 由引擎按 `limits.context_budget` 每次传入（0 = `usize::MAX`）；触发压缩时引擎发布 `context_compressed` 事件。
+- **内置 `budget`（默认）**：两级压缩——先截断最旧的工具结果为占位符，仍超再用滚动窗口丢弃最旧消息（窗口起点永远落在 user/assistant 上，工具结果不悬空）；system 与最新消息优先保留，前缀稳定利于提示缓存。
+- **内置 `simple`**：不看预算，全量组装。
+- **Java**：`spi/ContextAssembler`（未接通管线，仅契约）。
+
+## capability.memory — `MemoryStore`
+
+```rust
+pub trait MemoryStore: Send + Sync {
+    fn remember(&self, key: &str, value: &str) -> Result<()>;
+    fn recall(&self, query: &str) -> Result<Vec<String>>;
+}
+```
+
+- **语义**：长期记忆存取。更新策略（同 key 覆盖）与遗忘策略由实现负责，否则记忆变成噪声。
+- **内置 `in_memory`**：进程内列表；同 key 覆盖，最多 128 条（FIFO 遗忘）；按子串匹配召回，最多 8 条，空查询返回最近 8 条。
+
+## capability.planner — `Planner`
+
+```rust
+pub trait Planner: Send + Sync {
+    fn plan(&self, goal: &str) -> Result<Vec<String>>;
+}
+```
+
+- **语义**：把目标拆成步骤清单（策略）。反思评审门：profile 的 `review` 配置（critic profile + max_revisions）让引擎在答案产出后自动起 critic 子运行审查、按反馈修订（详见 protocol.md）。引擎负责机制：返回**多于一步**时作为初始待办种子化到待办板（plan-then-execute），单步（如 noop）不产生噪声；之后模型经内置 `todo_write` 工具自我维护/重规划——当前计划每次模型调用前注入 system 提示，随检查点保存（挂起/恢复不丢），变更发布 `todo_updated` 事件。
+- **内置 `noop`**：目标即唯一一步（不种子化）。
+
+## policy.permission — `PermissionPolicy`
+
+```rust
+pub trait PermissionPolicy: Send + Sync {
+    fn check(&self, ctx: &CallCtx, spec: &ToolSpec, args: &Value) -> Decision; // Allow | Ask | Deny
+}
+```
+
+- **语义**：规则的内容由实现决定；执行点在引擎的 guard——调用前必须检查、拒绝必须生效、`Ask` 在根运行上挂起等审批（子运行按拒绝处理）。引擎的 guard 是第一道闸，不是唯一一道。
+- **RBAC**：主体角色经 `CallCtx.roles` 携带（profile 指派 ∪ run 请求声明，随检查点保存并沿 delegate 运行树传播）。
+- **内置 `read_only`**：读放行、写询问、危险拒绝（与角色无关的兜底）。
+- **内置 `rbac`**：按清单顶层 `roles` 角色表裁决——条目为工具名、副作用等级（`read`/`write`/`dangerous`）或 `*`；特异性显式名 > 等级 > 通配，同级取最严（deny > ask > allow），无规则默认拒绝；被 Deny 的工具对模型隐藏。
+
+## policy.hooks — `Hook`
+
+```rust
+pub trait Hook: Send + Sync {
+    fn name(&self) -> &str;
+    fn before_tool(&self, ctx: &CallCtx, call: &ToolCall) -> Result<()>; // Err 即拦截
+    fn after_tool(&self, ctx: &CallCtx, call: &ToolCall, result: &ToolResult);
+}
+```
+
+- **语义**：多实现槽位。`before_tool` 在权限检查之后、执行之前按调用顺序同步执行（审批顺序确定）；`after_tool` 在结果写回前执行。
+- **内置 `logging`**：把每次调用前后写到 stderr。
+
+## policy.tracer — `Tracer`
+
+```rust
+pub trait Tracer: Send + Sync {
+    fn span(&self, ctx: &CallCtx, name: &str, detail: &str);
+}
+```
+
+- **内置 `stderr`**：`[trace <epoch_ms> <trace_id> run <run_id>] name: detail`。
+
+## policy.evals — `Evaluator`
+
+```rust
+pub trait Evaluator: Send + Sync {
+    fn evaluate(&self, expected: &str, actual: &str) -> EvalReport; // { passed, detail }
+}
+```
+
+- **内置 `contains`**：规则判分，期望值支持操作前缀——`文本`/`contains:文本`（包含）、`exact:文本`（相等，忽略首尾空白）、`starts:文本`、`ends:文本`；未知前缀按字面 contains 处理。CLI 的 `--expect` 用它判分。
+
+## foundation.state_store — `StateStore`
+
+```rust
+pub trait StateStore: Send + Sync {
+    fn save_run(&self, state: &RunState) -> Result<()>;
+    fn load_run(&self, run_id: &str) -> Result<Option<RunState>>;
+    fn save_scratch(&self, session_id: &str, scratch: &BTreeMap<String, Value>) -> Result<()>;
+    fn load_scratch(&self, session_id: &str) -> Result<BTreeMap<String, Value>>;
+}
+```
+
+- **语义**：状态归引擎，这里只管存取。草稿区受引擎限制（每命名空间 64 KiB、每会话 32 个）。
+- **内置 `in_memory`**：进程内，只保留每个运行的最新检查点；重启即丢失（默认）。
+- **内置 `file`**：**消息级增量追加**——消息按 (run, 下标) 在 `messages.jsonl` 只写一次，每次迁移在 `runs.jsonl` 追加一条轻量状态行（引用消息而非内联），每步写入量 O(新增消息) 而非 O(全部历史)；加载时重放日志重建。草稿区每会话一个 JSON 文件；基座重启后仍能 load/resume。
+
+## foundation.sandbox — `Sandbox`
+
+```rust
+pub trait Sandbox: Send + Sync {
+    fn exec(&self, command: &str) -> Result<ExecOutput>; // { stdout, stderr, exit_code }
+}
+```
+
+- **内置 `deny`**：拒绝一切执行（默认）。在接真正的容器沙箱前，这是唯一安全的默认值。
+- **内置 `local`**：`sh -c` 本机执行，带超时（`AGENT_KIT_SANDBOX_TIMEOUT_MS`，默认 10 秒，超时杀进程）与输出上限（64 KiB/流）。**不是隔离沙箱**——没有文件系统/网络隔离，仅限本机开发跑可信命令。
+
+## 接入层 — `Frontend`（非槽位）
+
+```rust
+pub trait Frontend: Send + Sync {
+    fn name(&self) -> &str;
+    fn attach(&self, source: &dyn EventSource);       // 订阅事件流
+    fn approve(&self, req: &ApprovalRequest) -> Approval; // Granted | Denied | Pending
+}
+```
+
+| 实现 | 用途 | 审批行为 |
+| --- | --- | --- |
+| `ControlFrontend` | 基座 serve 模式（控制连接） | 返回 Pending → 运行挂起，入口用恢复令牌回复 |
+| `PromptFrontend` | CLI `run` 命令（默认） | 终端上问 y/n；stdin 不是终端时拒绝 |
+| `CliFrontend` | 脚本与测试 | 一律拒绝（非交互） |
+
+事件流（`Event`）类型：`run_started`、`llm_delta`、`llm_responded`、`tool_started`、`tool_finished`、`run_suspended`、`run_resumed`、`run_finished`、`run_failed`；每个事件带 `run_id`。
+
+## 内置实例选择与降级策略
+
+- **选择**：manifest 的 `layers.<layer>.<module>.builtin` 指定内置实现名（如 `"context": {"builtin": "budget"}`），缺省取槽位表第一个。装配在 `engine/registry/assemble.rs`。
+- **降级**：扩展插件未连上时——`required: true` 或 `fallback: "fail"` → 启动失败；否则用该槽位的内置实现（默认 `fallback: "builtin"`）继续跑。llm 的降级发生在运行中：远程调用失败即回退，不中断任务。
+- **环境变量**：
+
+| 变量 | 作用 | 默认 |
+| --- | --- | --- |
+| `AGENT_KIT_CONTEXT_BUDGET` | `budget` 上下文组装器的字符预算 | 24000 |
+| `AGENT_KIT_STATE_DIR` | `file` 状态后端的目录 | `./.agent-kit-state` |
+| `AGENT_KIT_SANDBOX_TIMEOUT_MS` | `local` 沙箱的执行超时 | 10000 |
+| `AGENT_KIT_STATE_DIR` | `file` 状态后端与大结果 blobs 的根目录 | `./.agent-kit-state` |
+
+引擎侧新增的可配限制（manifest `limits`）：`context_budget`（字符，默认 24000，0 不限）、`result_ref_bytes`（默认 65536，0 关闭溢盘）、`parallel_tools`（默认 4，只读工具与 delegate 的并行上限）。管线能力 `incremental_history`：llm 请求按基准 id + 后缀增量发送，SDK 侧缓存透明重建（见 protocol.md）。事件总线为有界队列：慢订阅者满队丢新事件，发布永不阻塞；`mark()/since(seq)` 提供单调序号取增量事件，`oldest_seq()` 暴露环绕水位（控制连接在区间被环绕丢弃时打印告警）。
+
+## 各语言 SDK 对照
+
+| Rust 契约 | Java SPI | 管线 |
+| --- | --- | --- |
+| `LlmProvider` | `com.agentkit.sdk.spi.LlmProvider`（`@Slot(name="llm", mode=REPLACE)`） | ✅ |
+| `Tool` | `spi.Tool`（`@Slot(name="tools", mode=ADD)`） | ✅ |
+| `ContextAssembler` | `spi.ContextAssembler` | 未接通 |
+| `MemoryStore` | `spi.MemoryStore` | 未接通 |
+| `PermissionPolicy` | `spi.PermissionPolicy` | 未接通 |
+| `Hook` | `spi.Hook` | 未接通 |
+| `Tracer` | `spi.Tracer` | 未接通 |
+| `Evaluator` | `spi.Evaluator` | 未接通 |
+| `StateStore` | `spi.StateStore` | 未接通 |
+| `Sandbox` | `spi.Sandbox` | 未接通 |
+| — | `spi.Planner` | 未接通 |
+
+Python（`sdk-python/agentkit/`，仅标准库）与 TypeScript（`sdk-typescript/src/`，零运行时依赖）的 SDK 与 Java 侧一一对应：
+`protocol`（帧与 Envelope）、`models/model`（共享数据模型）、`spi`（抽象接口，含流式 DeltaEmitter 与取消状态 CallContext）、
+`runtime`（PluginRuntime：握手能力协商、多路复用、取消、流式）、`entry`（AgentKit 入口 + ControlClient）。
+三个语言的入口都能拉起基座、注册扩展、下发任务、处理挂起与草稿区（见 `scripts/e2e.sh` 的 9/10 两个场景）。
+
+共享模型在 `com.agentkit.sdk.model` 下逐类对应（`Message`、`ToolCall`、`ToolSpec`、`ToolResult`、`LlmRequest`、`LlmResponse`、`CallContext`、`Checkpoint`、`Role`、`SideEffect`）；`CallContext` 额外携带取消状态（`cancelled()` / `checkCancelled()`），对应内核超时后的 cancel 帧。
+
+## 版本与兼容
+
+- 契约可以独立版本化；以后从契约生成 Java SDK 接口，减少手写漂移。
+- 线上协议只做向后兼容的新增字段；接收方忽略未知字段。破坏性变更提升 `protocol_version`。

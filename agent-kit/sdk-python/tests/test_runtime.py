@@ -1,0 +1,350 @@
+"""PluginRuntime 的管线行为测试：握手能力上报、并发执行、取消传播、流式增量。"""
+from __future__ import annotations
+
+import socket
+import threading
+import time
+import unittest
+
+from agentkit.models import CallContext, LlmRequest, LlmResponse, Message, Role, ToolResult, ToolSpec
+from agentkit.protocol import Envelope, Kind, read_frame, write_frame
+from agentkit.runtime import PluginRuntime
+from agentkit.spi import DeltaEmitter, LlmProvider, Tool
+
+
+class FakeBase:
+    """进程内假基座：接受一条连接，完成 hello/ack（全部接受），把 socket 交给测试逻辑。"""
+
+    def __init__(self):
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(1)
+        self.port = self.listener.getsockname()[1]
+        self.hello = {}
+        self.done = threading.Event()
+        self.failure = None
+        self._thread = None
+
+    def start(self, body):
+        def run():
+            try:
+                conn, _ = self.listener.accept()
+                conn.settimeout(15)
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                hs = read_frame(conn)
+                self.hello.update(hs.payload or {})
+                ack = Envelope.hello_ack(hs.id, {
+                    "accepted": [{"slot": "*", "mode": "add"}],
+                    "rejected": [],
+                    "capabilities": {"multiplex": True, "cancel": True, "streaming": True},
+                    "max_in_flight": 16,
+                })
+                write_frame(conn, ack)
+                body(conn)
+            except Exception as e:  # noqa: BLE001
+                self.failure = e
+            finally:
+                self.done.set()
+
+        self._thread = threading.Thread(target=run, daemon=True)
+        self._thread.start()
+
+    def join(self, timeout=6.0):
+        ok = self.done.wait(timeout)
+        if self.failure is not None:
+            raise self.failure
+        return ok
+
+
+def spec(name):
+    return ToolSpec(name=name, parameters={"type": "object"}, timeout_ms=30000)
+
+
+def request_frame(id_, slot, method, payload):
+    return Envelope(id=id_, kind=Kind.REQUEST, slot=slot, method=method, trace_id="t", payload=payload)
+
+
+class HandshakeTest(unittest.TestCase):
+    def test_declares_capabilities_and_implements(self):
+        base = FakeBase()
+        base.start(lambda conn: None)
+        llm = DemoLlmStreaming()
+        plugin = PluginRuntime("t", llm=llm, tools=[FakeTool("x")], max_in_flight=16)
+        plugin.connect("127.0.0.1", base.port, None, 3.0)
+        try:
+            self.assertTrue(base.hello["capabilities"]["multiplex"])
+            self.assertTrue(base.hello["capabilities"]["cancel"])
+            self.assertTrue(base.hello["capabilities"]["streaming"])
+            self.assertEqual(base.hello["max_in_flight"], 16)
+            self.assertEqual(base.hello["plugin"], "t")
+            slots = [i["slot"] for i in base.hello["implements"]]
+            self.assertEqual(slots, ["llm", "tools"])
+            tool_names = [t["name"] for i in base.hello["implements"] if i["slot"] == "tools" for t in i["tools"]]
+            self.assertEqual(tool_names, ["x"])
+        finally:
+            plugin.close()
+            base.join()
+
+
+class ConcurrencyTest(unittest.TestCase):
+    def test_requests_execute_concurrently(self):
+        lock = threading.Lock()
+        state = {"in_flight": 0, "peak": 0}
+
+        class Slow(Tool):
+            def spec(self):
+                return spec("slow")
+
+            def invoke(self, ctx, args):
+                with lock:
+                    state["in_flight"] += 1
+                    state["peak"] = max(state["peak"], state["in_flight"])
+                time.sleep(0.3)
+                with lock:
+                    state["in_flight"] -= 1
+                return ToolResult.ok("done")
+
+        base = FakeBase()
+
+        def body(conn):
+            write_frame(conn, request_frame("q1", "tools", "invoke", {"name": "slow"}))
+            write_frame(conn, request_frame("q2", "tools", "invoke", {"name": "slow"}))
+            replies = {}
+            while len(replies) < 2:
+                env = read_frame(conn)
+                if env.kind is Kind.RESPONSE:
+                    replies[env.id] = env
+            base.join_ok = len(replies) == 2
+
+        base.start(body)
+        plugin = PluginRuntime("t", tools=[Slow()])
+        plugin.connect("127.0.0.1", base.port, None, 3.0)
+        t = threading.Thread(target=plugin.serve, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(base.join(), "两个请求都应有响应")
+            self.assertEqual(state["peak"], 2, "300ms 的慢工具应并发执行，而不是排队")
+        finally:
+            plugin.close()
+
+
+class CancelTest(unittest.TestCase):
+    def test_cancel_frame_marks_the_call_context(self):
+        observed = []
+
+        class Polling(Tool):
+            def spec(self):
+                return spec("poll")
+
+            def invoke(self, ctx, args):
+                deadline = time.monotonic() + 5
+                while not ctx.cancelled() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                observed.append(ctx.cancelled())
+                return ToolResult.ok("cancelled=%s" % ctx.cancelled())
+
+        base = FakeBase()
+
+        def body(conn):
+            write_frame(conn, request_frame("q1", "tools", "invoke", {"name": "poll"}))
+            time.sleep(0.15)
+            write_frame(conn, Envelope.cancel("q1"))
+            read_frame(conn)
+
+        base.start(body)
+        plugin = PluginRuntime("t", tools=[Polling()])
+        plugin.connect("127.0.0.1", base.port, None, 3.0)
+        t = threading.Thread(target=plugin.serve, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(base.join(), "应收到最终响应")
+            self.assertEqual(observed, [True], "工具应观察到取消标志")
+        finally:
+            plugin.close()
+
+
+class DemoLlmStreaming(LlmProvider):
+    def name(self):
+        return "t"
+
+    def streaming(self):
+        return True
+
+    def complete(self, ctx, request):
+        return LlmResponse(Message.assistant("final"))
+
+    def complete_stream(self, ctx, request, deltas: DeltaEmitter):
+        deltas.text("alpha")
+        deltas.text("beta")
+        return self.complete(ctx, request)
+
+
+class FakeTool(Tool):
+    def __init__(self, name):
+        self._name = name
+
+    def spec(self):
+        return spec(self._name)
+
+    def invoke(self, ctx, args):
+        return ToolResult.ok("x")
+
+
+class StreamingTest(unittest.TestCase):
+    def test_deltas_arrive_before_the_response(self):
+        base = FakeBase()
+        frames = []
+
+        def body(conn):
+            payload = {"messages": [{"role": "user", "content": "hi"}], "tools": []}
+            write_frame(conn, request_frame("q1", "llm", "complete", payload))
+            for _ in range(3):
+                frames.append(read_frame(conn))
+
+        base.start(body)
+        plugin = PluginRuntime("t", llm=DemoLlmStreaming())
+        plugin.connect("127.0.0.1", base.port, None, 3.0)
+        t = threading.Thread(target=plugin.serve, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(base.join())
+            self.assertEqual(len(frames), 3, "两条增量 + 一条响应")
+            self.assertIs(frames[0].kind, Kind.EVENT)
+            self.assertEqual(frames[0].method, "llm.delta")
+            self.assertEqual(frames[0].id, "q1")
+            self.assertEqual(frames[0].payload, {"seq": 0, "text": "alpha"})
+            self.assertEqual(frames[1].payload, {"seq": 1, "text": "beta"})
+            self.assertIs(frames[2].kind, Kind.RESPONSE)
+            self.assertEqual(frames[2].payload["message"]["content"], "final")
+        finally:
+            plugin.close()
+
+
+class UnknownToolTest(unittest.TestCase):
+    def test_unknown_tool_is_an_error_response(self):
+        base = FakeBase()
+        reply = {}
+
+        def body(conn):
+            write_frame(conn, request_frame("q1", "tools", "invoke", {"name": "ghost"}))
+            env = read_frame(conn)
+            reply["code"] = env.error.code if env.error else None
+
+        base.start(body)
+        plugin = PluginRuntime("t", tools=[FakeTool("real")])
+        plugin.connect("127.0.0.1", base.port, None, 3.0)
+        t = threading.Thread(target=plugin.serve, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(base.join())
+            self.assertEqual(reply["code"], "unknown_tool")
+        finally:
+            plugin.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class IncrementalHistoryTest(unittest.TestCase):
+    def test_rebuilds_suffix_on_top_of_the_base_and_reports_misses(self):
+        provider_saw = []
+
+        class Recorder(LlmProvider):
+            def name(self):
+                return "t"
+
+            def complete(self, ctx, request):
+                provider_saw.append(list(request.messages))
+                return LlmResponse(Message.assistant("ok"))
+
+        base = FakeBase()
+
+        def body(conn):
+            full = {
+                "history_base": {"id": "h1", "count": 3, "defining": True},
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "go"},
+                    {"role": "assistant", "content": "hi"},
+                ],
+                "tools": [],
+            }
+            write_frame(conn, request_frame("q1", "llm", "complete", full))
+            read_frame(conn)  # 内核对 llm 是串行调用：逐个请求-响应
+            incr = {
+                "history_base": {"id": "h1", "count": 3},
+                "messages": [{"role": "tool", "content": "tool said", "tool_call_id": "c1"}],
+                "tools": [],
+            }
+            write_frame(conn, request_frame("q2", "llm", "complete", incr))
+            read_frame(conn)
+            miss = {
+                "history_base": {"id": "hX", "count": 3},
+                "messages": [{"role": "user", "content": "new"}],
+                "tools": [],
+            }
+            write_frame(conn, request_frame("q3", "llm", "complete", miss))
+            read_frame(conn)
+
+        base.start(body)
+        plugin = PluginRuntime("t", llm=Recorder())
+        plugin.connect("127.0.0.1", base.port, None, 3.0)
+        t = threading.Thread(target=plugin.serve, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(base.join(), "三次调用都应有响应")
+            self.assertEqual(len(provider_saw), 2, "history_miss 不应到达模型层")
+            self.assertEqual(len(provider_saw[0]), 3, "定义性全量原样到达")
+            self.assertEqual(len(provider_saw[1]), 4, "增量后缀拼在缓存基准之后")
+            self.assertIs(provider_saw[1][3].role, Role.TOOL)
+        finally:
+            plugin.close()
+
+
+class PermissionHookPipelineTest(unittest.TestCase):
+    """permission/hooks 经管线接通:dispatch 分支的线上形状。"""
+
+    def test_permission_check_dispatch(self):
+        from agentkit.spi import PermissionPolicy, Verdict
+
+        class DenyDangerous(PermissionPolicy):
+            def check(self, ctx, tool, side_effect, arguments):
+                if side_effect == "dangerous":
+                    return Verdict.deny("too risky")
+                return Verdict.allow()
+
+        policy = DenyDangerous()
+        plugin = PluginRuntime("t", permission=policy)
+        # 直接调 dispatch 验证线上形状(不经 socket)
+        from agentkit.protocol import Envelope
+        env = request_frame("q1", "permission", "check",
+            {"tool": "nuke", "side_effect": "dangerous", "args": {}})
+        reply = plugin._dispatch(env, CallContext("t", "r", ""))
+        self.assertEqual(reply.payload["decision"], "deny")
+        self.assertEqual(reply.payload["reason"], "too risky")
+
+    def test_hook_before_intercept_and_after_pass(self):
+        from agentkit.spi import Hook
+
+        seen = []
+
+        class Auditor(Hook):
+            def on_tool(self, ctx, phase, tool, call_id, arguments=None, result_preview="", is_error=False):
+                seen.append((phase, tool))
+                if phase == "before" and tool == "forbidden":
+                    return "blocked by auditor"
+                return None
+
+        plugin = PluginRuntime("t", hooks=[Auditor()])
+        # before 拦截
+        env = request_frame("q1", "hooks", "on_tool",
+            {"phase": "before", "tool": "forbidden", "call_id": "c1"})
+        reply = plugin._dispatch(env, CallContext("t", "r", ""))
+        self.assertEqual(reply.payload.get("intercept"), "blocked by auditor")
+        # after 放行
+        env2 = request_frame("q2", "hooks", "on_tool",
+            {"phase": "after", "tool": "ok_tool", "call_id": "c2", "is_error": False})
+        reply2 = plugin._dispatch(env2, CallContext("t", "r", ""))
+        self.assertEqual(reply2.payload.get("ok"), True)
+        self.assertEqual(seen, [("before", "forbidden"), ("after", "ok_tool")])

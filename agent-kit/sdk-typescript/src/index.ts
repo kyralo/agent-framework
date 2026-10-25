@@ -1,0 +1,16 @@
+/** Agent Kit 的 TypeScript 对外扩展层。 */
+
+export {
+  Envelope, ErrorBody, Kind, FrameReader,
+  encodeFrame, helloEnvelope, helloAck, requestEnvelope, responseEnvelope,
+  failureEnvelope, cancelEnvelope, eventEnvelope, VERSION, MAX_FRAME,
+} from "./protocol";
+export {
+  Role, SideEffect, ToolCall, Message, ToolSpec, ToolResult, LlmRequest, LlmResponse,
+  CallContext, CallCancelledError,
+  assistant, assistantToolCalls, toolResultMessage, parseMessage, parseLlmRequest,
+  normalizeSpec, toolOk, toolError,
+} from "./model";
+export { DeltaEmitter, LlmProvider, Tool, supportsStreaming, completeWith } from "./spi";
+export { PluginRuntime, PluginOptions } from "./runtime";
+export { AgentKit, AgentKitOptions, AgentException, ControlClient, RunResult, RunOptions } from "./entry";

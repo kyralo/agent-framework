@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 648" width="760" height="648" role="img" aria-label="Java 入口拉起 Rust 引擎：引擎只管机制，策略与能力由扩展提供" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Helvetica, Arial, sans-serif" font-size="13">
+<defs><marker id="g-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9CA3AF"/></marker></defs>
+<rect width="760" height="648" fill="#FFFFFF"/>
+<text x="24" y="28" font-weight="600" font-size="15" fill="#1F2937">Java 入口拉起 Rust 引擎：引擎只管机制，策略与能力由扩展提供</text>
+<g id="lane-entry">
+<rect x="24" y="48" width="712" height="102" rx="8" fill="none" stroke="#D1D5DB" stroke-width="1.25"/>
+<rect x="40" y="61" width="10" height="10" rx="2" fill="#2F6FEB"/>
+<text x="58" y="70" font-weight="600" font-size="13" fill="#1F2937">入口与对外扩展层（Java SDK）</text>
+<text x="320" y="70" font-size="11.5" fill="#6B7280">应用的启动入口，提供全部能力与策略实现</text>
+</g>
+<g id="box-agentkit">
+<rect x="40.0" y="82" width="161.0" height="56" rx="8" fill="#2F6FEB" fill-opacity="0.12" stroke="#2F6FEB" stroke-width="1.25"/>
+<text x="120.5" y="104" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">AgentKit 入口</text>
+<text x="120.5" y="122" text-anchor="middle" font-size="11.5" fill="#6B7280">拉起基座·下发任务·回收</text>
+</g>
+<g id="box-capabilities">
+<rect x="213.0" y="82" width="161.0" height="56" rx="8" fill="#2F6FEB" fill-opacity="0.12" stroke="#2F6FEB" stroke-width="1.25"/>
+<text x="293.5" y="104" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">能力实现</text>
+<text x="293.5" y="122" text-anchor="middle" font-size="11.5" fill="#6B7280">模型·工具·上下文·记忆</text>
+</g>
+<g id="box-orchestration">
+<rect x="386.0" y="82" width="161.0" height="56" rx="8" fill="#2F6FEB" fill-opacity="0.12" stroke="#2F6FEB" stroke-width="1.25"/>
+<text x="466.5" y="104" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">编排扩展</text>
+<text x="466.5" y="122" text-anchor="middle" font-size="11.5" fill="#6B7280">外循环·规划·子 Agent</text>
+</g>
+<g id="box-policies">
+<rect x="559.0" y="82" width="161.0" height="56" rx="8" fill="#2F6FEB" fill-opacity="0.12" stroke="#2F6FEB" stroke-width="1.25"/>
+<text x="639.5" y="104" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">策略扩展</text>
+<text x="639.5" y="122" text-anchor="middle" font-size="11.5" fill="#6B7280">权限规则·hooks·评测</text>
+</g>
+<g id="lane-pipeline">
+<rect x="24" y="178" width="712" height="120" rx="8" fill="none" stroke="#D1D5DB" stroke-width="1.25"/>
+<rect x="40" y="191" width="10" height="10" rx="2" fill="#274472"/>
+<text x="58" y="200" font-weight="600" font-size="13" fill="#1F2937">消息管线（私有协议）</text>
+<text x="320" y="200" font-size="11.5" fill="#6B7280">入口与引擎之间唯一的通信通道</text>
+</g>
+<g id="box-plugin-conn">
+<rect x="40.0" y="212" width="216.0" height="56" rx="8" fill="#274472" fill-opacity="0.12" stroke="#274472" stroke-width="1.25"/>
+<text x="148.0" y="234" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">插件连接</text>
+<text x="148.0" y="252" text-anchor="middle" font-size="11.5" fill="#6B7280">引擎调用入口里的扩展实现</text>
+</g>
+<g id="box-control-conn">
+<rect x="272.0" y="212" width="216.0" height="56" rx="8" fill="#274472" fill-opacity="0.12" stroke="#274472" stroke-width="1.25"/>
+<text x="380.0" y="234" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">控制连接</text>
+<text x="380.0" y="252" text-anchor="middle" font-size="11.5" fill="#6B7280">入口下发任务·恢复·回传事件</text>
+</g>
+<g id="box-protocol">
+<rect x="504.0" y="212" width="216.0" height="72" rx="8" fill="#274472" fill-opacity="0.12" stroke="#274472" stroke-width="1.25"/>
+<text x="612.0" y="234" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">协议能力</text>
+<text x="612.0" y="252" text-anchor="middle" font-size="11.5" fill="#6B7280">握手协商·超时与取消</text>
+<text x="612.0" y="268" text-anchor="middle" font-size="11.5" fill="#6B7280">多路复用（规划中）</text>
+</g>
+<g id="lane-engine">
+<rect x="24" y="326" width="712" height="120" rx="8" fill="none" stroke="#D1D5DB" stroke-width="1.25"/>
+<rect x="40" y="339" width="10" height="10" rx="2" fill="#E8590C"/>
+<text x="58" y="348" font-weight="600" font-size="13" fill="#1F2937">Agent Engine · Rust 基座（只含机制）</text>
+<text x="320" y="348" font-size="11.5" fill="#6B7280">内循环由引擎持有，外循环的执行机制在引擎</text>
+</g>
+<g id="box-transport">
+<rect x="40.0" y="360" width="105.0" height="56" rx="8" fill="#E8590C" fill-opacity="0.12" stroke="#E8590C" stroke-width="1.25"/>
+<text x="92.5" y="382" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">transport</text>
+<text x="92.5" y="400" text-anchor="middle" font-size="11.5" fill="#6B7280">帧·握手·路由</text>
+</g>
+<g id="box-supervisor">
+<rect x="155.0" y="360" width="105.0" height="72" rx="8" fill="#E8590C" fill-opacity="0.12" stroke="#E8590C" stroke-width="1.25"/>
+<text x="207.5" y="382" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">supervisor</text>
+<text x="207.5" y="400" text-anchor="middle" font-size="11.5" fill="#6B7280">启停·口令</text>
+<text x="207.5" y="416" text-anchor="middle" font-size="11.5" fill="#6B7280">防孤儿进程</text>
+</g>
+<g id="box-registry">
+<rect x="270.0" y="360" width="105.0" height="72" rx="8" fill="#E8590C" fill-opacity="0.12" stroke="#E8590C" stroke-width="1.25"/>
+<text x="322.5" y="382" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">registry</text>
+<text x="322.5" y="400" text-anchor="middle" font-size="11.5" fill="#6B7280">清单校验</text>
+<text x="322.5" y="416" text-anchor="middle" font-size="11.5" fill="#6B7280">装配·降级</text>
+</g>
+<g id="box-guard">
+<rect x="385.0" y="360" width="105.0" height="72" rx="8" fill="#E8590C" fill-opacity="0.12" stroke="#E8590C" stroke-width="1.25"/>
+<text x="437.5" y="382" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">guard</text>
+<text x="437.5" y="400" text-anchor="middle" font-size="11.5" fill="#6B7280">权限执行</text>
+<text x="437.5" y="416" text-anchor="middle" font-size="11.5" fill="#6B7280">超时·预算</text>
+</g>
+<g id="box-loop">
+<rect x="500.0" y="360" width="105.0" height="72" rx="8" fill="#E8590C" fill-opacity="0.2" stroke="#E8590C" stroke-width="2"/>
+<text x="552.5" y="382" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">loop</text>
+<text x="552.5" y="400" text-anchor="middle" font-size="11.5" fill="#6B7280">ReAct</text>
+<text x="552.5" y="416" text-anchor="middle" font-size="11.5" fill="#6B7280">状态机</text>
+</g>
+<g id="box-state">
+<rect x="615.0" y="360" width="105.0" height="72" rx="8" fill="#E8590C" fill-opacity="0.12" stroke="#E8590C" stroke-width="1.25"/>
+<text x="667.5" y="382" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">state</text>
+<text x="667.5" y="400" text-anchor="middle" font-size="11.5" fill="#6B7280">会话·检查点</text>
+<text x="667.5" y="416" text-anchor="middle" font-size="11.5" fill="#6B7280">草稿区</text>
+</g>
+<g id="lane-contracts">
+<rect x="24" y="474" width="712" height="120" rx="8" fill="none" stroke="#D1D5DB" stroke-width="1.25"/>
+<rect x="40" y="487" width="10" height="10" rx="2" fill="#12A06B"/>
+<text x="58" y="496" font-weight="600" font-size="13" fill="#1F2937">契约、内置实例与清单</text>
+<text x="320" y="496" font-size="11.5" fill="#6B7280">契约是协议的类型来源；内置实例仅用于测试与降级</text>
+</g>
+<g id="box-contracts">
+<rect x="40.0" y="508" width="216.0" height="72" rx="8" fill="#12A06B" fill-opacity="0.12" stroke="#12A06B" stroke-width="1.25"/>
+<text x="148.0" y="530" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">contracts</text>
+<text x="148.0" y="548" text-anchor="middle" font-size="11.5" fill="#6B7280">各槽位 trait</text>
+<text x="148.0" y="564" text-anchor="middle" font-size="11.5" fill="#6B7280">线上数据模型</text>
+</g>
+<g id="box-defaults">
+<rect x="272.0" y="508" width="216.0" height="72" rx="8" fill="#12A06B" fill-opacity="0.12" stroke="#12A06B" stroke-width="1.25"/>
+<text x="380.0" y="530" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">defaults</text>
+<text x="380.0" y="548" text-anchor="middle" font-size="11.5" fill="#6B7280">回显模型·时钟工具</text>
+<text x="380.0" y="564" text-anchor="middle" font-size="11.5" fill="#6B7280">内存存储（测试与降级）</text>
+</g>
+<g id="box-manifest">
+<rect x="504.0" y="508" width="216.0" height="72" rx="8" fill="#12A06B" fill-opacity="0.12" stroke="#12A06B" stroke-width="1.25"/>
+<text x="612.0" y="530" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">manifest.json</text>
+<text x="612.0" y="548" text-anchor="middle" font-size="11.5" fill="#6B7280">启用模块·注册扩展</text>
+<text x="612.0" y="564" text-anchor="middle" font-size="11.5" fill="#6B7280">profiles·limits</text>
+</g>
+<g id="flows">
+<path d="M380 150L380 178" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-start="url(#g-arrow)" marker-end="url(#g-arrow)"/>
+<path d="M380 298L380 326" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-start="url(#g-arrow)" marker-end="url(#g-arrow)"/>
+<path d="M380 446L380 474" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-start="url(#g-arrow)" marker-end="url(#g-arrow)"/>
+</g>
+<text x="394" y="168.0" font-size="11.5" fill="#6B7280">扩展实现与任务经管线进出</text>
+<text x="394" y="316.0" font-size="11.5" fill="#6B7280">请求 / 响应 / 事件</text>
+<text x="394" y="464.0" font-size="11.5" fill="#6B7280">按契约装配·清单驱动</text>
+<text x="24" y="622" font-size="11.5" fill="#6B7280">粗框是引擎的内循环驱动。引擎只含机制，不含针对具体模型、工具、业务的分支。</text>
+</svg>

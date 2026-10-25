@@ -1,0 +1,62 @@
+<svg id="fig-ak-arch" viewBox="0 0 1160 540" width="1160" role="img" aria-label="Agent Kit 架构:应用拉起基座">
+  <defs>
+    <marker id="fak2-ar" markerWidth="9" markerHeight="8" refX="7" refY="4" orient="auto"><polygon points="0 0, 9 4, 0 8" fill="#94a3b8"></polygon></marker>
+    <marker id="fak2-blue" markerWidth="9" markerHeight="8" refX="7" refY="4" orient="auto"><polygon points="0 0, 9 4, 0 8" fill="#2563eb"></polygon></marker>
+    <filter id="fak2-shadow" x="-20%" y="-20%" width="140%" height="160%">
+      <feDropShadow dx="0" dy="3" stdDeviation="6" flood-color="#0f172a" flood-opacity="0.12"></feDropShadow>
+    </filter>
+    <style>
+      #fig-ak-arch text{font-family:"PingFang SC","HarmonyOS Sans SC","Microsoft YaHei",-apple-system,"Segoe UI",Arial,sans-serif}
+      #fig-ak-arch .fk-title{font-size:30px;font-weight:700;fill:#0f172a}
+      #fig-ak-arch .fk-subtitle{font-size:14px;font-weight:500;fill:#64748b}
+      #fig-ak-arch .fk-band{font-size:12px;font-weight:700;fill:#2563eb;letter-spacing:1.2px}
+      #fig-ak-arch .fk-nt{font-size:18px;font-weight:700;fill:#1e293b}
+      #fig-ak-arch .fk-ns{font-size:12.5px;font-weight:500;fill:#64748b}
+      #fig-ak-arch .fk-al{font-size:12px;font-weight:600;fill:#64748b}
+    </style>
+  </defs>
+  <rect width="1160" height="540" fill="#ffffff"></rect>
+  <text x="580" y="44" text-anchor="middle" class="fk-title">Agent Kit · 分层架构</text>
+  <text x="580" y="72" text-anchor="middle" class="fk-subtitle">机制归引擎 · 策略归扩展 · 基座是应用拉起的子进程(应用退出它自动退出)</text>
+
+  <!-- 你的应用层 -->
+  <g filter="url(#fak2-shadow)">
+    <rect x="120" y="100" width="920" height="104" rx="10" fill="#f8fafc" stroke="#334155" stroke-width="1.8"></rect>
+    <text x="152" y="130" class="fk-band">YOUR APP · 你的应用(Java / Python / TypeScript)</text>
+    <text x="152" y="158" class="fk-nt">注册:模型适配器 + 业务工具 + 策略(权限/Hook)</text>
+    <text x="152" y="184" class="fk-ns">业务开发者只写这三样;循环/审批/恢复/持久化全部不用写</text>
+  </g>
+
+  <!-- 双连接箭头 -->
+  <path d="M 470,204 L 470,242" fill="none" stroke="#2563eb" stroke-width="2.4" marker-end="url(#fak2-blue)"></path>
+  <path d="M 690,204 L 690,242" fill="none" stroke="#2563eb" stroke-width="2.4" marker-end="url(#fak2-blue)"></path>
+  <text x="380" y="228" class="fk-al">插件连接(引擎调用扩展)</text>
+  <text x="712" y="228" class="fk-al">控制连接(任务/审批/事件流)</text>
+
+  <!-- 引擎层 -->
+  <g filter="url(#fak2-shadow)">
+    <rect x="120" y="242" width="920" height="118" rx="10" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.8"></rect>
+    <text x="152" y="272" class="fk-band">AGENT ENGINE · Rust 基座(引擎自管,业务零编码)</text>
+    <text x="152" y="300" class="fk-nt">任务循环 · 权限/审批 · 预算/断路器/降级链</text>
+    <text x="152" y="326" class="fk-ns">上下文压缩 · 结果溢盘 · 检查点/恢复 · 事件流 · 状态栏</text>
+    <text x="152" y="350" class="fk-ns">实测:引擎开销 ~30µs/次调用,比一次 LLM 调用低四个数量级</text>
+  </g>
+
+  <!-- 内置工具带 -->
+  <path d="M 580,360 L 580,392" fill="none" stroke="#94a3b8" stroke-width="2.4" marker-end="url(#fak2-ar)"></path>
+  <g filter="url(#fak2-shadow)">
+    <rect x="120" y="392" width="920" height="70" rx="10" fill="#e6f6f3" stroke="#0d9488" stroke-width="1.8"></rect>
+    <text x="152" y="420" class="fk-nt" font-size="16">内置工具(开箱即用,模型自动获得)</text>
+    <text x="152" y="446" class="fk-ns">文件读写/编辑 · RAG 检索(中文 2-gram) · 用户记忆(四格式) · 规划待办板 · 团队笔记 · git 三件套 + 代码搜索 · 评审门/子运行</text>
+  </g>
+
+  <!-- 生命周期条 -->
+  <g filter="url(#fak2-shadow)">
+    <rect x="120" y="482" width="920" height="40" rx="10" fill="#f5f6fd" stroke="#a5b4fc" stroke-width="1.8"></rect>
+    <text x="152" y="508" class="fk-ns">生命周期:应用拉起基座(随机口令)→ 插件+控制双连接 → 应用退出/强杀 → 基座自动退出(无孤儿)</text>
+  </g>
+
+  <!-- 图例 -->
+  <line x1="120" y1="442" x2="120" y2="442" stroke="#94a3b8"></line>
+  <text x="1040" y="446" text-anchor="end" class="fk-al">图例: 蓝箭头=双连接管线 · 灰绿带=内置能力</text>
+</svg>

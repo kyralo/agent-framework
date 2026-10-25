@@ -1,0 +1,485 @@
+//! manifest.json 能力清单：控制每一层启用哪些功能模块，以及哪些扩展实现注册到哪个槽位。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::contracts::RoleTable;
+use crate::error::{AgentError, Result};
+use super::slots::{self, Cardinality};
+
+pub const MANIFEST_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// 扩展语义：替换槽位 / 新增实现 / 拦截。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Replace,
+    Add,
+    Intercept,
+}
+
+/// 扩展不可用时的行为。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fallback {
+    /// 回退到内置实现。
+    #[default]
+    Builtin,
+    /// 直接失败。
+    Fail,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionConfig {
+    pub plugin: String,
+    pub mode: Mode,
+    /// 启动时必须连上，否则启动失败。
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub fallback: Fallback,
+    /// 降级链(llm 槽位):失败后按序尝试这些插件名的 llm 实现。
+    /// 例: ["backup-openai", "local-ollama"];链尾自动追加 builtin(fallback=builtin 时)。
+    #[serde(default)]
+    pub fallback_to: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleConfig {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub builtin: Option<String>,
+    #[serde(default)]
+    pub extensions: Vec<ExtensionConfig>,
+}
+
+impl Default for ModuleConfig {
+    fn default() -> Self {
+        ModuleConfig { enabled: true, builtin: None, extensions: vec![] }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineConfig {
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+}
+
+fn default_listen() -> String {
+    "127.0.0.1:7878".to_string()
+}
+fn default_connect_timeout_ms() -> u64 {
+    5000
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        PipelineConfig { listen: default_listen(), connect_timeout_ms: default_connect_timeout_ms() }
+    }
+}
+
+/// 引擎的硬限制，整棵运行树共享。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// 整棵运行树（含所有子运行）最多调用模型多少次。
+    #[serde(default = "default_total_steps")]
+    pub total_steps: u32,
+    /// 子运行最大嵌套深度，根运行深度为 0。
+    #[serde(default = "default_max_depth")]
+    pub max_depth: u32,
+    /// 一次运行的总时限；0 表示不限。
+    #[serde(default)]
+    pub run_timeout_ms: u64,
+    /// 远程模型层单次调用的超时。
+    #[serde(default = "default_llm_timeout_ms")]
+    pub llm_timeout_ms: u64,
+    /// 同一步内只读工具的并行度上限；1 表示串行。写类工具始终串行。
+    #[serde(default = "default_parallel_tools")]
+    pub parallel_tools: u32,
+    /// 远程模型层失败后的重试次数（指数退避；0 不重试）。
+    #[serde(default)]
+    pub llm_retries: u32,
+    /// 上下文组装的字符预算（约 4 字符 ≈ 1 token）；0 表示不限。
+    #[serde(default = "default_context_budget")]
+    pub context_budget: u64,
+    /// 工具结果超过这么多字节即溢盘为引用，历史只留摘要；0 表示关闭。
+    #[serde(default = "default_result_ref_bytes")]
+    pub result_ref_bytes: u64,
+}
+
+fn default_total_steps() -> u32 {
+    32
+}
+fn default_max_depth() -> u32 {
+    3
+}
+fn default_llm_timeout_ms() -> u64 {
+    120_000
+}
+fn default_parallel_tools() -> u32 {
+    4
+}
+fn default_context_budget() -> u64 {
+    24_000
+}
+fn default_result_ref_bytes() -> u64 {
+    65_536
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            total_steps: 32,
+            max_depth: 3,
+            run_timeout_ms: 0,
+            llm_timeout_ms: 120_000,
+            parallel_tools: 4,
+            llm_retries: 0,
+            context_budget: 24_000,
+            result_ref_bytes: 65_536,
+        }
+    }
+}
+
+/// 运行描述：子智能体靠配置而不是写代码。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    /// 工具白名单；不写表示全部可用（包括 `delegate`）。
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    /// 这个 profile 的单次运行最多调用模型多少次。
+    #[serde(default = "default_profile_steps")]
+    pub max_steps: u32,
+    /// 该 profile 指派的角色（RBAC），与运行请求声明的角色取并集。
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// 反思评审门：答案先经 critic profile 的子运行审查，未通过则带反馈修订。
+    #[serde(default)]
+    pub review: Option<ReviewCfg>,
+    /// 压缩策略的任务相关性（§2.7.5）。
+    #[serde(default)]
+    pub compression: Option<CompressionMode>,
+}
+
+/// 压缩任务相关性策略：不同任务类型应保留不同维度的信息。
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompressionMode {
+    /// 检索类任务保留广度（多个来源的关键信息都保留）。
+    #[default]
+    Breadth,
+    /// 分析类任务保留深度（核心逻辑链和证据链完整保留）。
+    Depth,
+    /// 创作类任务保留灵感触发点（新颖的观点和表述保留）。
+    Inspiration,
+}
+
+/// 评审门配置：critic 是 profile 名（其系统提示定义批评标准——策略），
+/// 循环与次数硬顶是机制。critic 回答以 PASS 开头即通过。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewCfg {
+    pub critic: String,
+    #[serde(default = "default_max_revisions")]
+    pub max_revisions: u32,
+}
+
+fn default_max_revisions() -> u32 {
+    2
+}
+
+fn default_profile_steps() -> u32 {
+    8
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Profile { system_prompt: None, tools: None, max_steps: 8, roles: vec![], review: None, compression: None }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub manifest_version: u32,
+    pub protocol_version: u32,
+    #[serde(default)]
+    pub pipeline: PipelineConfig,
+    #[serde(default)]
+    pub limits: Limits,
+    /// 名为 `default` 的 profile 可省略，缺省为"全部工具、8 步"。
+    #[serde(default)]
+    pub profiles: BTreeMap<String, Profile>,
+    /// RBAC 角色表：角色名 -> allow/ask/deny 规则。
+    #[serde(default)]
+    pub roles: RoleTable,
+    /// layer -> module -> 配置。没写的模块按"启用 + 默认内置实现"处理。
+    #[serde(default)]
+    pub layers: BTreeMap<String, BTreeMap<String, ModuleConfig>>,
+}
+
+/// 补全默认值后的单个槽位配置。
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    pub enabled: bool,
+    pub builtin: String,
+    pub extensions: Vec<ExtensionConfig>,
+}
+
+impl Manifest {
+    pub fn load(path: impl AsRef<Path>) -> Result<Manifest> {
+        let path = path.as_ref();
+        let text = fs::read_to_string(path)
+            .map_err(|e| AgentError::Manifest(format!("cannot read {}: {e}", path.display())))?;
+        Self::parse(&text)
+    }
+
+    pub fn parse(text: &str) -> Result<Manifest> {
+        serde_json::from_str(text).map_err(|e| AgentError::Manifest(format!("invalid manifest.json: {e}")))
+    }
+
+    /// 取一个 profile；`default` 未声明时用缺省值，其他名字不存在则返回 `None`。
+    pub fn profile(&self, name: &str) -> Option<Profile> {
+        match self.profiles.get(name) {
+            Some(p) => Some(p.clone()),
+            None if name == "default" => Some(Profile::default()),
+            None => None,
+        }
+    }
+
+    /// 取某个槽位补全默认值后的配置。`slot` 必须是 [`slots::SLOTS`] 中存在的名字。
+    pub fn resolve(&self, slot: &str) -> Resolved {
+        let def = slots::find(slot).unwrap_or_else(|| panic!("unknown slot '{slot}'"));
+        let cfg = self
+            .layers
+            .get(def.layer)
+            .and_then(|modules| modules.get(slot))
+            .cloned()
+            .unwrap_or_default();
+        Resolved {
+            enabled: cfg.enabled,
+            builtin: cfg.builtin.unwrap_or_else(|| def.builtins[0].to_string()),
+            extensions: cfg.extensions,
+        }
+    }
+
+    /// 清单中声明的所有插件 -> 是否 required。
+    pub fn declared_plugins(&self) -> BTreeMap<String, bool> {
+        let mut out: BTreeMap<String, bool> = BTreeMap::new();
+        for modules in self.layers.values() {
+            for cfg in modules.values() {
+                if !cfg.enabled {
+                    continue;
+                }
+                for ext in &cfg.extensions {
+                    let e = out.entry(ext.plugin.clone()).or_insert(false);
+                    *e = *e || ext.required;
+                }
+            }
+        }
+        out
+    }
+
+    /// 启动期校验：把所有问题一次性报出来，而不是改一个报一个。
+    pub fn validate(&self) -> Result<()> {
+        let mut errs: Vec<String> = vec![];
+        if self.manifest_version != MANIFEST_VERSION {
+            errs.push(format!("manifest_version must be {MANIFEST_VERSION}, got {}", self.manifest_version));
+        }
+        if self.protocol_version != PROTOCOL_VERSION {
+            errs.push(format!("protocol_version must be {PROTOCOL_VERSION}, got {}", self.protocol_version));
+        }
+        if self.limits.total_steps == 0 {
+            errs.push("limits.total_steps must be at least 1".to_string());
+        }
+        if self.limits.parallel_tools == 0 {
+            errs.push("limits.parallel_tools must be at least 1".to_string());
+        }
+        for (name, p) in &self.profiles {
+            if name.trim().is_empty() {
+                errs.push("profile name must not be empty".to_string());
+            }
+            if p.max_steps == 0 {
+                errs.push(format!("profiles.{name}.max_steps must be at least 1"));
+            }
+            for r in &p.roles {
+                if !self.roles.contains_key(r) {
+                    errs.push(format!("profiles.{name} references unknown role '{r}'"));
+                }
+            }
+            if let Some(review) = &p.review {
+                if self.profile(&review.critic).is_none() {
+                    errs.push(format!("profiles.{name}.review.critic references unknown profile '{}'", review.critic));
+                }
+                if review.max_revisions == 0 {
+                    errs.push(format!("profiles.{name}.review.max_revisions must be at least 1"));
+                }
+            }
+        }
+        for (name, def) in &self.roles {
+            for (verb, list) in [("allow", &def.allow), ("ask", &def.ask), ("deny", &def.deny)] {
+                for entry in list {
+                    if entry.trim().is_empty() {
+                        errs.push(format!("roles.{name}.{verb} contains an empty entry"));
+                    }
+                }
+            }
+        }
+        for (layer, modules) in &self.layers {
+            if !slots::LAYERS.contains(&layer.as_str()) {
+                errs.push(format!("unknown layer '{layer}' (known: {})", slots::LAYERS.join(", ")));
+                continue;
+            }
+            for (name, cfg) in modules {
+                let Some(def) = slots::find(name).filter(|d| d.layer == layer.as_str()) else {
+                    errs.push(format!("unknown module '{layer}.{name}'"));
+                    continue;
+                };
+                if let Some(b) = &cfg.builtin {
+                    if !def.builtins.contains(&b.as_str()) {
+                        errs.push(format!(
+                            "{layer}.{name}: unknown builtin '{b}' (available: {})",
+                            def.builtins.join(", ")
+                        ));
+                    }
+                }
+                if !cfg.enabled && !def.optional {
+                    errs.push(format!("{layer}.{name} is required and cannot be disabled"));
+                }
+                if cfg.extensions.is_empty() {
+                    continue;
+                }
+                if !cfg.enabled {
+                    errs.push(format!("{layer}.{name} has extensions but is disabled"));
+                }
+                if !def.wired {
+                    errs.push(format!("{layer}.{name}: the pipeline does not support extensions for this module yet"));
+                }
+                if def.cardinality == Cardinality::Single && cfg.extensions.len() > 1 {
+                    errs.push(format!("{layer}.{name} is a single-implementation slot, got {} extensions", cfg.extensions.len()));
+                }
+                let mut seen = BTreeSet::new();
+                for ext in &cfg.extensions {
+                    if ext.plugin.trim().is_empty() {
+                        errs.push(format!("{layer}.{name}: plugin name must not be empty"));
+                    }
+                    if !def.modes.contains(&ext.mode) {
+                        errs.push(format!("{layer}.{name}: mode {:?} is not allowed (allowed: {:?})", ext.mode, def.modes));
+                    }
+                    if !seen.insert(ext.plugin.clone()) {
+                        errs.push(format!("{layer}.{name}: plugin '{}' registered twice", ext.plugin));
+                        // fallback_to 的插件不占 llm 槽位(单实现基数)——但必须能被管线握手,
+                        // 即出现在任一槽位的 extensions 中(通常就是本槽的后续声明)或即为本插件自身。
+                        for fb in &ext.fallback_to {
+                            let declared = self.layers.values()
+                                .any(|mods| mods.values().any(|m| m.extensions.iter().any(|e| &e.plugin == fb)));
+                            if !declared && fb != &ext.plugin {
+                                errs.push(format!("{layer}.{name}: fallback_to '{}' is not declared in any slot's extensions", fb));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(AgentError::Manifest(errs.join("\n  - ")))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"{"manifest_version":1,"protocol_version":1,"layers":{LAYERS}}"#;
+
+    fn with(layers: &str) -> Result<()> {
+        Manifest::parse(&BASE.replace("{LAYERS}", layers))?.validate()
+    }
+
+    #[test]
+    fn empty_layers_is_valid() {
+        assert!(with("{}").is_ok());
+    }
+
+    #[test]
+    fn replace_on_llm_is_valid() {
+        let l = r#"{"capability":{"llm":{"extensions":[{"plugin":"p","mode":"replace"}]}}}"#;
+        assert!(with(l).is_ok());
+    }
+
+    #[test]
+    fn replace_on_multi_slot_is_rejected() {
+        let l = r#"{"capability":{"tools":{"extensions":[{"plugin":"p","mode":"replace"}]}}}"#;
+        assert!(with(l).unwrap_err().to_string().contains("not allowed"));
+    }
+
+    #[test]
+    fn two_extensions_on_single_slot_is_rejected() {
+        let l = r#"{"capability":{"llm":{"extensions":[{"plugin":"a","mode":"replace"},{"plugin":"b","mode":"replace"}]}}}"#;
+        assert!(with(l).unwrap_err().to_string().contains("single-implementation"));
+    }
+
+    #[test]
+    fn unwired_slot_extension_is_rejected() {
+        let l = r#"{"capability":{"memory":{"extensions":[{"plugin":"p","mode":"replace"}]}}}"#;
+        assert!(with(l).unwrap_err().to_string().contains("does not support extensions"));
+    }
+
+    #[test]
+    fn unknown_module_and_required_disable_are_reported_together() {
+        let l = r#"{"capability":{"nope":{},"llm":{"enabled":false}}}"#;
+        let msg = with(l).unwrap_err().to_string();
+        assert!(msg.contains("unknown module"));
+        assert!(msg.contains("cannot be disabled"));
+    }
+
+    #[test]
+    fn old_layer_names_are_rejected() {
+        let msg = with(r#"{"cross_cutting":{"hooks":{}}}"#).unwrap_err().to_string();
+        assert!(msg.contains("unknown layer"), "{msg}");
+    }
+
+    #[test]
+    fn profiles_and_limits_are_parsed_and_checked() {
+        let m = Manifest::parse(
+            r#"{"manifest_version":1,"protocol_version":1,
+                "limits":{"total_steps":5,"max_depth":2},
+                "profiles":{"worker":{"tools":[],"max_steps":3,"system_prompt":"be brief"}}}"#,
+        )
+        .unwrap();
+        m.validate().unwrap();
+        assert_eq!(m.limits.total_steps, 5);
+        assert_eq!(m.profile("worker").unwrap().tools, Some(vec![]));
+        assert_eq!(m.profile("default").unwrap().max_steps, 8);
+        assert!(m.profile("nope").is_none());
+
+        let bad = Manifest::parse(r#"{"manifest_version":1,"protocol_version":1,"profiles":{"p":{"max_steps":0}}}"#).unwrap();
+        assert!(bad.validate().unwrap_err().to_string().contains("max_steps"));
+    }
+
+    #[test]
+    fn unknown_field_is_rejected() {
+        assert!(Manifest::parse(r#"{"manifest_version":1,"protocol_version":1,"oops":1}"#).is_err());
+    }
+}

@@ -1,0 +1,156 @@
+# agent-kit
+
+Agent 骨架：**Rust 基座（各层 trait + 单个简单实例）** + **消息管线（私有协议）** + **Java 对外扩展层（SDK，同时是启动入口）**，由 `manifest.json` 能力清单把它们串起来。
+
+## 进程模型：Java 是入口，Rust 是基座
+
+```
+ Java 进程（应用入口）                          Rust 基座（子进程）
+ ┌──────────────────────────┐                  ┌──────────────────────────┐
+ │ AgentKit.start()         │── 拉起 serve ───▶│ agent-kit serve          │
+ │   读 AGENT_KIT_READY 端口 │◀─ stdout 一行 ───│   监听 127.0.0.1:随机端口 │
+ │ PluginRuntime  (连接 1)  │◀═ 扩展调用 ═════▶│ llm / tools 槽位的代理    │
+ │ ControlClient  (连接 2)  │── run / shutdown▶│ Agent Loop               │
+ └──────────────────────────┘                  └──────────────────────────┘
+        启动口令：随机，经环境变量交给基座，所有连接的 hello 必须携带
+        生命周期：控制连接断开 / stdin 关闭（Java 被强杀）→ 基座自行退出
+```
+
+- **连接 1（plugin）**：基座把模型层、工具等槽位的调用转发给 Java 的实现。
+- **连接 2（control）**：Java 入口下发任务（`agent.run`）、请求退出（`agent.shutdown`）。
+- 基座不再主动等插件；它由入口拉起，生命周期跟随入口。纯 Rust 的 `run` 命令仍保留，用于不带 Java 的开发与测试。
+
+当前阶段只做"接口 + 一个最简实例"，不含复杂流程：没有真实模型、没有上下文压缩、没有真实沙箱。
+
+```
+agent-kit/
+├── manifest.json            # 能力清单（示例：Java 替换 llm、新增 tools）
+├── manifest.minimal.json    # 纯内置，无插件
+├── manifest.py.json / manifest.ts.json   # Python / TypeScript 演示的清单
+├── core/                    # Rust 基座
+│   ├── src/contracts/       # 契约      各槽位 trait + 线上数据模型（协议的类型来源）
+│   ├── src/engine/          # 引擎      transport · supervisor · registry · guard · run_loop · state
+│   ├── src/defaults/        # 内置实例  最简实现，仅用于测试与降级
+│   └── tests/               # 纯 Rust 假插件 + 假入口的集成测试
+├── sdk-java/                # 对外扩展层（Java，Maven 构建，JUnit 测试）
+│   ├── .../spi/             # 每个功能模块的抽象接口（@Slot 标注槽位与模式）
+│   ├── .../protocol/        # Envelope、帧编解码
+│   ├── .../runtime/         # AgentKit（启动入口）、PluginRuntime（扩展连接）、ControlClient（控制连接）
+│   └── .../demo/            # DemoApp：Java 入口，替换模型层 + 新增 greet 工具
+├── sdk-python/              # 对外扩展层（Python 3.8+，仅标准库，unittest）
+│   ├── agentkit/            # protocol / models / spi / runtime / entry（与 Java 侧一一对应）
+│   ├── demo/                # demo_app.py：Python 入口（流式模型层 + greet/save 工具）
+│   └── tests/               # 16 个单元测试
+├── sdk-typescript/          # 对外扩展层（TypeScript，零运行时依赖，tsc + node:test）
+│   ├── src/                 # protocol / model / spi / runtime / entry
+│   ├── demo/                # demo-app.ts：Node 入口（流式模型层 + greet/save 工具）
+│   └── test/                # 14 个单元测试
+├── docs/                     # 系统化文档（正本）
+│   ├── INDEX.md                # 文档索引（按读者意图导航）
+│   ├── getting-started/        # quickstart + integration
+│   ├── architecture/           # 分层架构 + 引擎内部机制 + 图
+│   ├── guides/                 # 上下文/安全/工具/记忆/SDK 五大主题
+│   ├── reference/              # protocol + interfaces + configuration + benchmarks
+│   └── operations/             # runbook（部署/监控/排障）
+└── scripts/e2e.sh           # Rust + Java 端到端联调
+```
+
+## 运行
+
+```bash
+# 基座的单元与集成测试（含纯 Rust 假入口 + 假插件走完整管线与控制连接）
+cd core && cargo test
+
+# 纯内置，不需要 Java
+cargo run -- run "what time is it" --manifest ../manifest.minimal.json
+
+# 校验清单
+cargo run -- validate --manifest ../manifest.json
+
+# Java SDK 的单元与集成测试（JUnit 5，覆盖协议编解码、多路复用、取消、流式、控制连接）
+cd sdk-java && mvn test
+
+# Python SDK 测试（仅标准库）
+(cd sdk-python && python3 -m unittest discover -s tests)
+
+# TypeScript SDK 测试（npm 安装依赖后）
+(cd sdk-typescript && npm install && npm run build && node --test dist/test/*.test.js)
+
+# 回归基准（增量历史线上字节、溢盘收益、压缩触发、事件丢弃、管线往返）
+(cd core && cargo test --release --test bench -- --ignored --nocapture)
+
+# Java 入口 + Rust 基座端到端（需要 JDK 17+；有 Maven 用 Maven，否则读 JACKSON_DIR）
+./scripts/e2e.sh
+```
+
+`e2e.sh` 覆盖 12 个场景（含四范式流水线：Planning → Tool Use → Multi-agent → Reflection 一条编排链，不是四个并列 demo）：Java/Python/TypeScript 各自作为入口拉起基座并完成任务（含挂起批准与流式增量）；正常退出后子进程被回收；delegate 子运行；批准与拒绝两条路径；同会话共享草稿区；Java 被 `kill -9` 后基座自行退出；没有入口时纯 Rust 仍可运行。
+
+## 用 Java 扩展：三步
+
+
+
+1. **实现抽象接口**（`com.agentkit.sdk.spi`）
+
+   ```java
+   public final class MyLlm implements LlmProvider {
+       public String name() { return "my-llm"; }
+       public LlmResponse complete(CallContext ctx, LlmRequest req) { /* 调你自己的模型 */ }
+   }
+   ```
+
+2. **在 manifest.json 注册**
+
+   ```json
+   "capability": {
+     "llm": { "extensions": [ { "plugin": "my-plugin", "mode": "replace", "required": true, "fallback": "builtin" } ] }
+   }
+   ```
+
+3. **从 Java 入口启动**：`AgentKit` 拉起基座、接入扩展、下发任务
+
+   ```java
+   PluginRuntime plugin = PluginRuntime.builder("my-plugin").llm(new MyLlm()).tool(new MyTool()).build();
+   try (AgentKit kit = AgentKit.builder().manifest(Path.of("manifest.json")).plugin(plugin).start()) {
+       RunResult r = kit.run("hello");
+       System.out.println(r.answer());
+   }
+   ```
+
+   基座可执行文件用 `.base(path)`、`-Dagentkit.base=...` 或环境变量 `AGENT_KIT_BASE` 指定。
+
+## 清单规则（`manifest.json`）
+
+| 规则 | 说明 |
+| --- | --- |
+| 分层与模块 | `layers.<layer>.<module>`，层名与模块名见 `core/src/slots.rs` |
+| 启用 | `enabled` 默认 `true`；只有可选模块（memory、planner、sandbox、tracer、hooks、evals）可关闭 |
+| 内置实例 | `builtin` 选内置实现（如 context 的 `simple`/`budget`、state_store 的 `in_memory`/`file`、sandbox 的 `deny`/`local`），缺省取槽位表第一个；全部接口与内置实现见 [docs/interfaces.md](docs/interfaces.md) |
+| 扩展模式 | `replace`（单实现槽位）、`add`（多实现槽位，如 tools）、`intercept`（hooks） |
+| 冲突 | 单实现槽位注册多个扩展 → 启动校验报错；多实现槽位工具重名 → 装配报错 |
+| 降级 | `fallback: builtin`（默认）或 `fail`；`required: true` 表示插件必须在入口接入时已连上，否则控制连接握手失败 |
+| 角色（RBAC） | 顶层 `roles` 声明角色表（allow/ask/deny，条目为工具名、副作用等级或 `*`）；`profiles.*.roles` 指派，`run` 请求 `roles` 声明主体角色；`policy.permission` 选内置 `rbac` 启用；被拒工具对模型隐藏 |
+| 未接通的槽位 | 注册扩展会被校验拒绝，而不是静默忽略 |
+
+## 内置实例（降级策略）
+
+每个功能模块都有可实际使用的 Rust 内置实现，扩展不可用时按清单降级到它们：
+
+- `context: budget` 带字符预算的两级压缩（截断旧工具结果 → 滚动窗口）；`state_store: file` 检查点落盘、基座重启可恢复；`sandbox: local` 本机执行（超时与输出上限，非隔离，默认仍是 `deny`）；评测支持 `exact:`/`starts:`/`ends:` 规则前缀；记忆有遗忘上限；CLI 审批在终端问 y/n（`PromptFrontend`）。
+- 可调环境变量：`AGENT_KIT_CONTEXT_BUDGET`（默认 24000 字符）、`AGENT_KIT_STATE_DIR`（默认 `./.agent-kit-state`）、`AGENT_KIT_SANDBOX_TIMEOUT_MS`（默认 10000）。
+
+## 当前接通范围与已知限制
+
+- **管线已接通**：`llm`（replace）、`tools`（add）。其余槽位在 Rust 有 trait + 内置实例，Java 有 `spi` 接口，但注册扩展会被拒绝（`wired: false`）。
+- **多路复用与增量历史**：插件在握手时声明 `capabilities.multiplex` 与 `max_in_flight` 即可同连接并发处理多个请求；声明 `capabilities.incremental_history` 后 llm 请求按"基准 id + 后缀"发送（每步线上字节 O(新增) 而非 O(全部历史)，SDK 缓存透明重建，miss 自动全量重发）；未声明的旧插件自动退回旧语义。内核超时后向声明了 `capabilities.cancel` 的插件发 `cancel` 帧，插件侧 `CallContext.cancelled()` 可提前退出。
+- **流式 + 实时推送**：模型层声明 `streaming()` 后可经 `DeltaEmitter` 发 `llm.delta` 增量事件；未声明的实现自动退化为"一次完整增量"。控制连接把每个事件作为 `event` 帧实时推给入口（等待 run 期间即可看到增量），响应里仍带完整集合。
+- **并行执行**：同一步内的只读工具与 `delegate` 子运行按 `limits.parallel_tools` 并行（权限与 hooks 前置检查保持顺序），写类工具串行作批次边界，结果按调用顺序写回。
+- **反思（Reflection）**：profile 声明 `review` 即启用评审门——答案先经 critic profile 的子运行审查（PASS / 反馈修订循环），修订次数硬顶、消耗共享步数预算，每轮发 `review_looped` 事件。
+- **多智能体（共享黑板）**：内置 `team_note_write`/`team_note_read` 会话级团队笔记，同会话所有运行（含子运行）可见，存储复用草稿区受 64 KiB 上限约束。
+- **规划（Planning）**：引擎内置待办板机制——`todo_write` 工具供模型自我规划/重规划（当前计划每步注入 system 提示）；Planner 槽位的分解结果自动种子化为初始待办（plan-then-execute）；待办随检查点保存，挂起/恢复不丢计划，变更发 `todo_updated` 事件。分解与重规划的策略归模型/扩展。
+- **token 成本**：工具结果超过 `limits.result_ref_bytes`（缺省 64 KiB）即溢盘为引用，历史留摘要、模型经内置 `read_reference` 按需读取；上下文组装按 `limits.context_budget`（缺省 24000 字符）两级压缩并发布 `context_compressed` 事件。检查点的 file 后端按消息级增量追加（每步 O(新增) 而非 O(全部历史)）。
+- 没有心跳与断线重连；管线增量历史传输与大负载二进制编码未做。
+- 入口的任务串行：控制连接上同一时刻只有一个在途任务（事件本身已实时推送）。
+- 基座与入口走本机回环 TCP，用随机口令防止其他本机进程接入；没有加密，也不适用于跨机部署。
+- 基座二进制的分发（按平台打进 jar、版本校验）尚未做，目前由使用者指定路径。
+- 会话状态在内核；检查点默认在内存，清单选 `state_store: file` 后跨重启持久化（仍是整状态追加，不是增量快照）。
+- 同步 trait + 标准库线程，未引入异步运行时；并发会话数吃紧时再依据基准决定。

@@ -1,0 +1,41 @@
+# Agent Kit 基座：多阶段构建（Rust 编译 → 精简运行时镜像）
+#
+# docker build -t agent-kit .
+# docker run -p 7878:7878 -v $(pwd)/manifest.json:/app/manifest.json agent-kit
+
+# ---- 阶段 1：编译 Rust 基座 ----
+FROM rust:1.82-slim AS builder
+
+WORKDIR /build
+COPY core/ Cargo.toml Cargo.lock ./
+RUN cargo build --release
+
+# ---- 阶段 2：运行时 ----
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# 非 root 用户
+RUN useradd -m -u 1000 agentkit
+USER agentkit
+
+WORKDIR /app
+COPY --from=builder /build/target/release/agent-kit /usr/local/bin/
+COPY --from=builder /build/target/release/agent-kit /app/agent-kit
+
+# 默认清单（可被 volume 覆盖）
+COPY manifest.minimal.json /app/manifest.json
+
+# 健康检查
+HEALTHCHECK --interval=30s --timeout=3s --retries=3 \
+    CMD /usr/local/bin/agent-kit validate --manifest /app/manifest.json || exit 1
+
+# 指标端口（可选）
+ENV AGENT_KIT_METRICS_PORT=9090
+EXPOSE 7878 9090
+
+# 启动
+ENTRYPOINT ["agent-kit"]
+CMD ["serve", "--manifest", "/app/manifest.json", "--listen", "0.0.0.0:7878"]

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 430" width="760" height="430" role="img" aria-label="反思评审门：答案先经 critic 子运行审查，未通过则带反馈修订，修订次数有硬顶" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Helvetica, Arial, sans-serif" font-size="13">
+<defs><marker id="r-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9CA3AF"/></marker></defs>
+<rect width="760" height="430" fill="#FFFFFF"/>
+<text x="24" y="28" font-weight="600" font-size="15" fill="#1F2937">反思评审门（review gate）：答案先审查，未通过则修订</text>
+<text x="24" y="46" font-size="11.5" fill="#6B7280">profile 声明 {"review": {"critic": "critic_profile", "max_revisions": 2}}；critic 的提示词是策略，循环与硬顶是机制</text>
+
+<g id="main">
+<rect x="24" y="70" width="420" height="330" rx="10" fill="#FEF2F2" fill-opacity="0.35" stroke="#D1D5DB" stroke-width="1.25"/>
+<text x="40" y="92" font-weight="600" fill="#1F2937">根运行（被审查方）</text>
+<rect x="56" y="106" width="170" height="46" rx="8" fill="#FFFFFF" stroke="#DC2626" stroke-width="1.25"/>
+<text x="141" y="125" text-anchor="middle" font-weight="600" font-size="12" fill="#1F2937">模型给出答案</text>
+<text x="141" y="141" text-anchor="middle" font-size="11" fill="#6B7280">内循环到达 done 位</text>
+<rect x="272" y="106" width="152" height="46" rx="8" fill="#FEF2F2" stroke="#DC2626" stroke-width="1.5"/>
+<text x="348" y="125" text-anchor="middle" font-weight="600" font-size="12" fill="#DC2626">评审门（引擎）</text>
+<text x="348" y="141" text-anchor="middle" font-size="11" fill="#6B7280">revisions &lt; max_revisions ?</text>
+<path d="M226 129L272 129" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-end="url(#r-arrow)"/>
+
+<rect x="56" y="196" width="170" height="72" rx="8" fill="#ECFDF5" stroke="#12A06B" stroke-width="1.5"/>
+<text x="141" y="218" text-anchor="middle" font-weight="600" font-size="12" fill="#059669">通过 → run_finished</text>
+<text x="141" y="234" text-anchor="middle" font-size="11" fill="#6B7280">critic 回答以 PASS 开头</text>
+<text x="141" y="250" text-anchor="middle" font-size="11" fill="#6B7280">事件 review_looped(passed)</text>
+
+<rect x="272" y="196" width="152" height="72" rx="8" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.5"/>
+<text x="348" y="218" text-anchor="middle" font-weight="600" font-size="12" fill="#EA580C">未通过 → 修订</text>
+<text x="348" y="234" text-anchor="middle" font-size="11" fill="#6B7280">反馈作为 user 消息回填</text>
+<text x="348" y="250" text-anchor="middle" font-size="11" fill="#6B7280">回到 await_model 继续循环</text>
+
+<path d="M348 152L348 196" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-end="url(#r-arrow)"/>
+<text x="356" y="178" font-size="11" fill="#6B7280">PASS?</text>
+<path d="M272 232L226 232" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-end="url(#r-arrow)"/>
+
+<rect x="56" y="300" width="368" height="72" rx="8" fill="#FFFFFF" stroke="#EA580C" stroke-width="1.25" stroke-dasharray="4 3"/>
+<text x="240" y="322" text-anchor="middle" font-weight="600" font-size="12" fill="#EA580C">max_revisions 用尽 → 保留最后答案收尾</text>
+<text x="240" y="340" text-anchor="middle" font-size="11" fill="#6B7280">反思循环被硬顶兜住：每次修订消耗运行树的共享步数预算</text>
+<text x="240" y="356" text-anchor="middle" font-size="11" fill="#6B7280">critic 子运行自身不能挂起、深度受限</text>
+<path d="M348 268L348 300" fill="none" stroke="#D6D3D1" stroke-width="1.25" marker-end="url(#r-arrow)"/>
+</g>
+
+<g id="critic">
+<rect x="470" y="70" width="266" height="200" rx="10" fill="#F5F3FF" fill-opacity="0.5" stroke="#7C3AED" stroke-width="1.5"/>
+<text x="486" y="92" font-weight="600" fill="#1F2937">critic 子运行（审查方）</text>
+<text x="486" y="108" font-size="11" fill="#6B7280">delegate(critic profile, 任务+答案)</text>
+<rect x="486" y="122" width="234" height="64" rx="8" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.25"/>
+<text x="603" y="142" text-anchor="middle" font-weight="600" font-size="12" fill="#1F2937">独立上下文 · 独立 profile</text>
+<text x="603" y="158" text-anchor="middle" font-size="11" fill="#6B7280">系统提示定义批评标准（策略）</text>
+<text x="603" y="173" text-anchor="middle" font-size="11" fill="#6B7280">工具白名单/RBAC 可与执行方不同</text>
+<rect x="486" y="196" width="234" height="58" rx="8" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.25"/>
+<text x="603" y="216" text-anchor="middle" font-weight="600" font-size="12" fill="#7C3AED">输出协议（机制约定）</text>
+<text x="603" y="232" text-anchor="middle" font-size="11" fill="#6B7280">以 PASS 开头 = 通过</text>
+<text x="603" y="247" text-anchor="middle" font-size="11" fill="#6B7280">其余文本 = 修订反馈</text>
+<path d="M424 129L470 150" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-end="url(#r-arrow)"/>
+<path d="M470 176L424 222" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-end="url(#r-arrow)"/>
+</g>
+
+<text x="24" y="416" font-size="11.5" fill="#9CA3AF">agent-kit · docs/diagrams/review-gate.svg</text>
+</svg>

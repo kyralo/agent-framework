@@ -1,0 +1,27 @@
+{
+  "manifest_version": 1,
+  "protocol_version": 1,
+  "pipeline": { "connect_timeout_ms": 15000 },
+  "limits": { "total_steps": 24, "max_depth": 3, "llm_timeout_ms": 120000, "parallel_tools": 4 },
+  "profiles": {
+    "writer": {
+      "system_prompt": "You are a spec writer.",
+      "max_steps": 8,
+      "review": { "critic": "critic", "max_revisions": 2 }
+    },
+    "critic": {
+      "system_prompt": "You are a strict code reviewer.",
+      "max_steps": 3
+    },
+    "checker": {
+      "system_prompt": "You are a data checker.",
+      "max_steps": 3
+    }
+  },
+  "layers": {
+    "capability": {
+      "llm":   { "builtin": "echo",  "extensions": [ { "plugin": "java-demo", "mode": "replace", "required": true, "fallback": "builtin" } ] },
+      "tools": { "builtin": "clock", "extensions": [ { "plugin": "java-demo", "mode": "add", "required": true } ] }
+    }
+  }
+}

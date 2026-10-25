@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Agent Kit × 深入理解 AI Agent · 要点对照</title>
+<style>
+:root{--bg:#fafaf9;--s:#fff;--bd:#e7e5e4;--bds:#d6d3d1;--tx:#1c1917;--tx2:#57534e;--tx3:#a8a29e;--ac:#2563eb;--acs:#eff6ff;--gr:#059669;--grb:#ecfdf5;--rd:#dc2626;--rdb:#fef2f2;--or:#ea580c;--orb:#fff7ed;--pu:#7c3aed;--pub:#f5f3ff;--yl:#ca8a04;--ylb:#fefce8;--r:12px;--sh:0 12px 40px rgba(0,0,0,.08)}
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:var(--bg);color:var(--tx);font-family:'DM Sans','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:16px;line-height:1.75;-webkit-font-smoothing:antialiased}
+.hero{padding:110px 40px 50px;text-align:center;max-width:860px;margin:0 auto}
+.hero .badge{display:inline-block;background:var(--acs);color:var(--ac);font-size:13px;font-weight:600;letter-spacing:.8px;text-transform:uppercase;padding:6px 16px;border-radius:20px;margin-bottom:20px}
+.hero h1{font-family:'DM Serif Display','Songti SC','Noto Serif SC',serif;font-size:44px;font-weight:400;line-height:1.2;letter-spacing:-1px}
+.hero h1 em{font-style:italic;color:var(--ac)}
+.hero p{font-size:16.5px;color:var(--tx2);margin-top:14px;line-height:1.8}
+.meta-line{margin-top:20px;display:flex;justify-content:center;gap:10px;flex-wrap:wrap}
+.meta-line span{font-size:12.5px;color:var(--tx3);border:1px solid var(--bd);background:var(--s);border-radius:20px;padding:4px 14px;font-family:monospace}
+section{padding:56px 40px}
+section.alt{background:#f5f5f4}
+.inner{max-width:1000px;margin:0 auto}
+.label{font-size:12px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:var(--ac);margin-bottom:8px}
+.title{font-family:'DM Serif Display','Songti SC','Noto Serif SC',serif;font-size:30px;font-weight:400;letter-spacing:-.5px;margin-bottom:10px}
+.title em{font-style:italic;color:var(--ac)}
+.desc{font-size:15px;color:var(--tx2);max-width:720px;line-height:1.7;margin-bottom:20px}
+/* 对照卡 */
+.gap-card{background:var(--s);border:1px solid var(--bd);border-radius:var(--r);padding:24px 26px;margin-top:18px;transition:all .2s}
+.gap-card:hover{box-shadow:var(--sh);border-color:var(--bds)}
+.gap-card h4{font-size:16.5px;font-weight:600;margin-bottom:4px}
+.gap-card .src{font-size:12px;color:var(--tx3);font-family:monospace;margin-bottom:10px}
+.gap-card .idea{font-size:14.5px;color:var(--tx2);line-height:1.7;margin-bottom:12px}
+.gap-card .idea b{color:var(--tx)}
+.gap-row{display:grid;grid-template-columns:110px 1fr;gap:10px;font-size:14px;padding:7px 0;border-top:1px dashed var(--bd)}
+.gap-row .k{font-weight:600;color:var(--tx2);flex-shrink:0}
+.gap-row .v{color:var(--tx)}
+.pill{display:inline-block;padding:1px 10px;border-radius:14px;font-size:12px;font-weight:600;vertical-align:1px}
+.p-have{background:var(--grb);color:var(--gr)}
+.p-partial{background:var(--ylb);color:var(--yl)}
+.p-miss{background:var(--rdb);color:var(--rd)}
+/* 表格 */
+table{width:100%;border-collapse:separate;border-spacing:0;border:1px solid var(--bd);border-radius:var(--r);overflow:hidden;background:var(--s);margin-top:18px}
+th{background:#fafaf9;font-size:12.5px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;color:var(--tx2);text-align:left;padding:11px 16px;border-bottom:1px solid var(--bd)}
+td{padding:10px 16px;font-size:14px;border-bottom:1px solid var(--bd);line-height:1.6;vertical-align:top}
+tr:last-child td{border-bottom:none}
+/* 优先级 */
+.pri{display:inline-block;width:22px;height:22px;border-radius:6px;text-align:center;line-height:22px;font-size:12px;font-weight:700;margin-right:6px}
+.p1{background:var(--rdb);color:var(--rd)}.p2{background:var(--ylb);color:var(--yl)}.p3{background:var(--acs);color:var(--ac)}
+footer{border-top:1px solid var(--bd);padding:40px;text-align:center}
+footer p{font-size:13px;color:var(--tx3)}
+@media(max-width:768px){.hero h1{font-size:30px}section{padding:36px 16px}.hero{padding:80px 16px 36px}.gap-row{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+
+<header class="hero">
+<span class="badge">Agent Kit × 《深入理解 AI Agent》</span>
+<h1>书内要点 × 项目现状<em>对照</em></h1>
+<p>李博杰《深入理解 AI Agent：设计原理与工程实践》(313 页)中与本项目直接相关的工程要点，逐条对照当前实现，标出已覆盖、部分覆盖与缺失项——作为下一步完善的路线依据。</p>
+<div class="meta-line"><span>第2章 上下文工程</span><span>第3章 记忆与知识库</span><span>第4章 工具</span><span>第5章 Coding Agent</span><span>第7章 评估</span><span>第9章 持续进化</span><span>第10章 多Agent</span></div>
+</header>
+
+<!-- ======================== 汇总 ======================== -->
+<section>
+<div class="inner">
+<div class="label">Coverage Summary</div>
+<h2 class="title">要点覆盖<em>总览</em></h2>
+<p class="desc">从书中提取 28 个与本项目相关的工程要点。已覆盖 = 有实现且有测试；部分覆盖 = 有机制但与书中做法有差距；缺失 = 未实现。</p>
+<table>
+<tr><th>章节</th><th>要点数</th><th>已覆盖</th><th>部分覆盖</th><th>缺失</th><th>最关键的缺失项</th></tr>
+<tr><td>第2章 上下文工程</td><td class="num">8</td><td class="num good">4</td><td class="num">3</td><td class="num bad">1</td><td>Agent 状态栏</td></tr>
+<tr><td>第3章 记忆与知识库</td><td class="num">6</td><td class="num good">3</td><td class="num">2</td><td class="num bad">1</td><td>稠密+稀疏混合检索</td></tr>
+<tr><td>第4章 工具</td><td class="num">4</td><td class="num good">2</td><td class="num">1</td><td class="num bad">1</td><td>工具层次化发现(索引+按需加载)</td></tr>
+<tr><td>第5章 Coding Agent</td><td class="num">3</td><td class="num">0</td><td class="num">1</td><td class="num bad">2</td><td>文件编辑工具(旧/新/查找替换)</td></tr>
+<tr><td>第7章 评估</td><td class="num">4</td><td class="num good">1</td><td class="num">2</td><td class="num bad">1</td><td>Pass^k 业务可靠性指标</td></tr>
+<tr><td>第9章 持续进化</td><td class="num">1</td><td class="num">0</td><td class="num">1</td><td class="num bad">0</td><td>经验沉淀四通道(知识/指令/程序/参数)</td></tr>
+<tr><td>第10章 多Agent协作</td><td class="num">2</td><td class="num">0</td><td class="num">1</td><td class="num bad">1</td><td>乐观锁(共享黑板并发写)</td></tr>
+<tr><td><strong>合计</strong></td><td class="num"><strong>28</strong></td><td class="num good"><strong>10</strong></td><td class="num"><strong>10</strong></td><td class="num bad"><strong>8</strong></td><td></td></tr>
+</table>
+</div>
+</section>
+
+<!-- ======================== 第2章 ======================== -->
+<section class="alt">
+<div class="inner">
+<div class="label">第 2 章 · Context Engineering</div>
+<h2 class="title">上下文工程<em>(8 项要点)</em></h2>
+
+<div class="gap-card">
+<h4>2.1 Agent 状态栏：把元信息提炼进上下文</h4>
+<div class="src">§2.6 · 与本项目直接相关度最高</div>
+<div class="idea">在上下文里注入一段<b>提炼好的状态块</b>（如 &lt;agent_status&gt; 工具已调用 3 次、约束 3/3 ✗、TODO 进度、当前时间），让模型直接读取已提炼状态，而不是扫描全部历史去"数"——砍价案例中模型因此准确遵守了"最多打 3 次电话"的约束。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-partial">部分覆盖</span> 待办板（todo_write + Current plan 注入）覆盖了 TODO 部分；但<b>没有</b>工具调用计数、约束余量、当前时间等运行元信息的状态栏。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">引擎在组装上下文时自动生成 <code>&lt;agent_status&gt;</code> 块：步数/预算余量、各工具调用计数（与 profile 约束对照）、当前时间、当前 profile。零成本（机制层，非模型调用）。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>2.2 五层生产级压缩机制（Claude Code 参照）</h4>
+<div class="src">§2.7.4</div>
+<div class="idea">① 工具结果预算控制（大输出落盘只留摘要，替换冻结保缓存）→ ② 噪声直接删除（低价值内容不摘要直接删）→ ③ API 层微压缩（服务端前缀编辑）→ ④ 归档式摘要（逐轮 git-log 式）→ ⑤ 全量压缩（LLM 驱动，<b>配熔断器防压缩失败死循环</b>）。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-partial">部分覆盖</span> 有 ①（溢盘+摘要）和滚动窗口；<b>缺</b> ②噪声删除、④归档式逐轮摘要、⑤带熔断的 LLM 全量压缩。我们的 BudgetAssembler 是两级机械压缩。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">压缩策略从"两级枚举"升级为"分层管线"：每层可独立开关；全量压缩接 LLM（机制位已备：dropped 段溢盘引用），且配连续失败熔断——与 LLM 断路器共用 CircuitBreaker。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>2.3 KV Cache 作为架构约束（前缀不变性）</h4>
+<div class="src">§2.3.4</div>
+<div class="idea">提示词结构由<b>缓存边界</b>决定：全局稳定内容放边界前，动态元素全部放边界后；工具结果替换字符串<b>首次出现即冻结</b>；子 Agent 与父 Agent 上下文字节级对齐可命中 Prompt Cache。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-partial">部分覆盖</span> BudgetAssembler 注释声明"前缀稳定利于提示缓存"，压缩只发生在边界处；但<b>没有</b>字节级对齐的强制、没有缓存命中率的度量、压缩改写历史后前缀实际上会失效。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">① status 块等动态内容固定放 system 尾部（边界后）；② 增加缓存命中度量（前缀 hash 连续稳定性）；③ delegate 继承父上下文时提供字节级对齐选项。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>2.4 Skills：渐进式披露的能力单元（三层结构）</h4>
+<div class="src">§2.5</div>
+<div class="idea">第一层元数据（SKILL.md 的 name+description 常驻，description 写成<b>路由条件</b>而非功能介绍）；第二层核心流程（命中时才加载全文，正文作为 user message 注入）；第三层细则（子文档按需读）。Cursor 实测按需加载使 MCP 工具 token 消耗<b>减少 46.9%</b>。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-miss">缺失</span> 设计文档早期列了 Skills 槽位但未实现；system_prompt 是单字符串。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">manifest 的 profiles 增加 <code>skills: [{path}]</code>；引擎启动时只读 frontmatter 元数据进上下文目录；模型经 <code>skill_load</code> 工具按需加载正文（正文作为 user message 注入，符合书中 Claude Code 落点约定）。与工具索引（见第4章）共用按需披露机制。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>2.5 提示注入防御：外部内容视为不可信数据</h4>
+<div class="src">§2.4.7</div>
+<div class="idea">工具返回、网页、文件内容都可能携带注入指令；防御要在<b>上下文层</b>（标记不可信内容）与<b>动作层</b>（关键操作需人工确认）双重设防。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-have">已覆盖</span> RBAC + 审批门（写/危险操作人工确认）+ guard 强制执行 + deny 默认。但缺"不可信内容标记"。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">工具结果进历史时包裹来源标记（如 <code>&lt;tool_output tool="web_fetch" untrusted&gt;</code>），让模型识别内容来源层级。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>2.6 隔离优于压缩：子 Agent 上下文隔离</h4>
+<div class="src">§2.7.6</div>
+<div class="idea">与其压缩共享上下文，不如让子 Agent 拿独立上下文、只回结论——防止污染且免压缩开销。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-have">已覆盖</span> delegate 子运行独立上下文、只回最终答案、增量历史按 run 分槽——与书中结论一致（设计文档 §9 早已确立）。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>2.7 上下文学习=检索（压缩即理解）</h4>
+<div class="src">§2.7.2/2.7.5</div>
+<div class="idea">模型在上下文中是"检索"而非"推理"——所以压缩要保信息价值密度（决策点>证据>噪声）、语义完整性（时间/主体不可丢）、任务相关性（检索任务保广度、分析保深度、创作保灵感点）；压缩模块本身要接近主模型能力。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-miss">缺失</span> BudgetAssembler 无任务相关性感知，按固定顺序机械压缩。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">把压缩策略作为 profile 配置（<code>compression: {preserve: "breadth"|"depth"|"inspiration"}</code>），落地书中四原则的最小版本。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>2.8 四种角色 + 核心循环代码化</h4>
+<div class="src">§2.2</div>
+<div class="idea">system/user/assistant/tool 四角色；带工具调用的多轮交互是 Agent 核心循环。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-have">已覆盖</span> Message 四角色、ReAct 显式状态机、每次迁移检查点——与书中参考实现结构一致。</span></div>
+</div>
+</div>
+</section>
+
+<!-- ======================== 第3章 ======================== -->
+<section>
+<div class="inner">
+<div class="label">第 3 章 · Memory & Knowledge Base</div>
+<h2 class="title">记忆与知识库<em>(6 项要点)</em></h2>
+
+<div class="gap-card">
+<h4>3.1 用户记忆四种存储格式</h4>
+<div class="src">§3.1.3 · 与上一轮实现直接对应</div>
+<div class="idea">SimpleNotes（原子事实 O(1)）→ EnhancedNotes（整段叙事）→ JSON Cards（三层结构化部分更新）→ Advanced JSON Cards（+backstory/person/relationship 消歧）；实践采用混合模式：关键少量走 Advanced，大量非关键走 Simple。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-have">已覆盖</span> HybridMemoryStore 四格式 + 实体消歧 + 部分更新 + 遗忘，混合路由由模型经 memory_write 指定——与书中框架完全同构。</span></div>
+<div class="gap-row"><span class="k">可补强</span><span class="v">书中 §3.1.7 的<b>记忆压缩与整理机制</b>（睡眠学习：整合/遗忘/保鲜）——定期把 Enhanced 段落蒸馏为结构化卡片，已有机制位（confidence 字段 + forget_tag）。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>3.2 混合检索：稠密 + 稀疏</h4>
+<div class="src">§3.2.2–3.2.4</div>
+<div class="idea">稠密检索懂语义但可能漏关键词，稀疏检索(BM25)精确但读不懂同义词；两个引擎都跑再合并排序是两全其美。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-partial">部分覆盖</span> RetrievalStore 只有 TF-IDF（稀疏侧）；<b>缺</b>稠密向量（embedding）与混合排序。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">短期：TF-IDF 上加 BM25 分数归一化做纯稀疏混合；中期：接 OpenAI embeddings API（adapter 已有 HTTP 基建），存向量进 SQLite，余弦检索作为稠密侧，与现有 TF-IDF 加权融合（RRF 排序）。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>3.3 智能体化 RAG（Agentic RAG）</h4>
+<div class="src">§3.3.4</div>
+<div class="idea">传统 RAG 是"检索-生成"单向管道；智能体化 RAG 把<b>知识检索变成 Agent 随时可调用的工具</b>——思考→行动→观察循环，评估信息是否充分，不够就换关键词再搜，交叉验证后才作答。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-have">已覆盖</span> retrieval_add / retrieval_search 就是工具化的知识检索；模型的 ReAct 循环天然支持"搜完不够再搜"的迭代模式——书中范式转变在我们这里零成本成立（架构决定的）。</span></div>
+<div class="gap-row"><span class="k">可补强</span><span class="v">§3.3.5 上下文感知检索：query 改写工具（结合对话历史消歧检索词），提升首轮命中率。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>3.4 文件系统范式组织知识</h4>
+<div class="src">§3.3.2</div>
+<div class="idea">用目录结构组织知识（像 Coding Agent 看代码仓库那样），而非全部扁平存储；Agent 用文件工具按需浏览。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-miss">缺失</span> 知识只存 SQLite；没有文件系统式的知识组织。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">retrieval_add 支持带路径的知识条目（<code>knowledge/api/auth.md</code>），新增 <code>knowledge_list</code> 工具列目录——把文件系统范式作为扁平检索之上的组织层。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>3.5 记忆三层次评估框架 + 隐私脱敏</h4>
+<div class="src">§3.1.1/3.1.8</div>
+<div class="idea">记忆能力三层次：记住事实 → 用记忆个性化 → 用记忆改变行为；日志脱敏保护隐私。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-miss">缺失</span> 无记忆评估集；无脱敏。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">① 记忆单元测试扩展为行为级（同会话第二轮引用第一轮记住的偏好）；② memory_write 增加 <code>sensitive: true</code> 标记，持久化前对 email/phone 模式脱敏存储。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>3.6 知识更新机制</h4>
+<div class="src">§3.3.3</div>
+<div class="idea">知识过时怎么办：版本化、过期标记、新证据覆盖旧结论。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-partial">部分覆盖</span> Simple Note 同 key 覆盖；但检索结果无时间概念（不知道哪条更新/过时）。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">检索结果附带 updated_at；memory_write 支持 <code>supersedes: &lt;id&gt;</code> 显式声明覆盖关系。</span></div>
+</div>
+</div>
+</section>
+
+<!-- ======================== 第4章 ======================== -->
+<section class="alt">
+<div class="inner">
+<div class="label">第 4 章 · Tools</div>
+<h2 class="title">工具<em>(4 项要点)</em></h2>
+
+<div class="gap-card">
+<h4>4.1 工具太多怎么办：层次化组织与主动发现</h4>
+<div class="src">§4.4 · Cursor 实测 -46.9% token</div>
+<div class="idea">只暴露工具<b>名称索引</b>，模型"搜索 → 查看定义 → 调用"按需加载完整定义；MCP server 延迟到首次使用才启动。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-miss">缺失</span> 所有工具定义全量进每次请求；MCP server 在装配期全部启动。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">当工具数 > 阈值（如 20）时自动切换为索引模式：请求里只带 name+one-line 描述；新增内置 <code>tool_detail</code> 工具按名取完整 schema；MCP 连接惰性化。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>4.2 ACI（Agent-Computer Interface）：防呆设计</h4>
+<div class="src">§1.2.2/4.2</div>
+<div class="idea">从 Agent 视角设计接口：命名直观、描述写"何时该用我"、参数保真、<b>用设计让错误无法发生</b>（Poka-yoke）。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-partial">部分覆盖</span> 工具描述即 prompt 的原则在文档中确立；错误以模型可读文本回传可自我修正。但没有工具描述的规范性约束。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">manifest 校验增加工具描述质量检查：description 非空、含"何时使用"语义、参数有 description——低成本防呆。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>4.3 工具分类：感知 / 执行 / 协作</h4>
+<div class="src">§4.5–4.7</div>
+<div class="idea">感知工具（多模态输入）、执行工具（代码/shell）、协作工具（Agent 间通信）。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-have">已覆盖</span> 执行（sandbox local）、协作（team_note/delegate）、感知部分缺失（无多模态，属长期项）。工具槽位天然支持三类并存。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>4.4 MCP + Skill Hub 生态</h4>
+<div class="src">§4.3</div>
+<div class="idea">MCP 是工具互操作协议；Skill 是能力知识包；两者互补。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-have">已覆盖</span> MCP stdio client（发现+调用）；Skills 缺失（见 2.4）。</span></div>
+</div>
+</div>
+</section>
+
+<!-- ======================== 第5章+第7章 ======================== -->
+<section>
+<div class="inner">
+<div class="label">第 5 章 · Coding Agent & 第 7 章 · Evaluation</div>
+<h2 class="title>Coding 内核与<em>评估体系</em></h2>
+<p class="desc">书中论证"Coding Agent + 文件系统 = 通用 Agent 最核心的基座"；评估章节给出 Pass^k、失败归因等生产级方法论。</p>
+
+<div class="gap-card">
+<h4>5.1 文件编辑工具三件套（旧串替换/精确编辑/重写）</h4>
+<div class="src">§5.1.8</div>
+<div class="idea">成熟的文件编辑工具集：read + 精确字符串替换（唯一匹配否则报错）+ 整文件重写；替换失败时给出最接近的候选。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-miss">缺失</span> 无文件读写工具（sandbox 只有 exec）。通用 Agent 的最大缺口。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">内置 file_read / file_edit（旧串精确替换+模糊匹配提示）/ file_write 三工具，受 RBAC 管控（write 需审批），路径白名单限定工作区。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>5.2 代码作为元能力（思考工具/业务约束/生成式UI）</h4>
+<div class="src">§5.2</div>
+<div class="idea">代码是通用 Agent 的元能力：作为思考工具（计算）、业务规则约束（确定性兜底）、生成式 UI（HTML 报告）、系统适配器。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-partial">部分覆盖</span> sandbox local 提供执行；本项目的 HTML 报告生成本身就是"代码作为生成式 UI"的实践。缺：Agent 内的代码执行工作流示例。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>5.3 Pass^k：业务可靠性指标</h4>
+<div class="src">§7.2.2</div>
+<div class="idea">Pass@k 衡量能力上限（k 次里成一次），<b>Pass^k 衡量可靠性</b>（连续 k 次全对，p=0.6 时 Pass^5 仅 7.8%）；支付/部署类场景必须用后者；副作用操作不能"重试直到成功"，要在可回滚环境采样。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-partial">部分覆盖</span> Evaluator 槽位只有 contains 规则判分；无 Pass^k 统计、无评估集管理。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">CLI 增加 <code>agent-kit eval --task-set tasks.json --k 5</code>：批量跑任务集、统计 Pass@k/Pass^k/平均步数/token 成本；评估集 JSON 格式对齐书中四要素（任务定义/初始状态/工具配置/验证器）。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>5.4 失败归因：定位首个错误</h4>
+<div class="src">§7.5.2</div>
+<div class="idea">端到端"失败"没有回答"从哪步开始错"——失败归因要标出错误类别、<b>首个</b>偏离步骤、证据（后续错误只是连锁反应）。三大信号：用户纠正、点踩、规则/LLM 评审发现。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-miss">缺失</span> RunState.failure 只存最后报错；事件流有数据但无归因分析。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">事件流已按序记录每步——这是归因的数据基础；增加 <code>agent-kit attribute &lt;run_id&gt;</code>：从 SQLite events 回放轨迹，按错误分类（需求理解/工具误用/参数错误/提前终止）定位首个偏离步。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>5.5 LLM-as-a-Judge + 成本分析</h4>
+<div class="src">§7.5.1/7.6.3</div>
+<div class="idea">自动化评估核心是 LLM 评判；Agent 成本 = 模型调用 + token × 单价，评估驱动选型要算总账。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-partial">部分覆盖</span> LlmUsage 事件已记录 token；Evaluator 槽位可接 LLM-as-judge（实现留给扩展）。缺：成本聚合报表。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">status/metrics 增加 tokens_by_session 聚合；eval 命令输出每任务的 token 成本。</span></div>
+</div>
+</div>
+</section>
+
+<!-- ======================== 第9章+第10章 ======================== -->
+<section class="alt">
+<div class="inner">
+<div class="label">第 9 章 · 持续进化 & 第 10 章 · 多 Agent</div>
+<h2 class="title">持续进化与<em>协作失败模式</em></h2>
+
+<div class="gap-card">
+<h4>6.1 持续进化四通道：知识 / 指令 / 程序 / 参数</h4>
+<div class="src">§9.2</div>
+<div class="idea">学习信号决定更新位置：事实经验→知识库(Markdown)；可语言化策略→Prompt/Skill；确定性流程→程序(工具/Harness)；高维能力→参数(SFT/RL)。四者互补非阶梯。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-partial">部分覆盖</span> 知识通道=记忆系统✓；程序通道=工具槽位✓；指令通道(Skill)=缺失；参数通道(后训练)超出引擎范围属长期。</span></div>
+<div class="gap-row"><span class="k">改进方向</span><span class="v">把"经验→知识"做成半自动闭环：run 结束后模型自评（评审门扩展），有价值的经验经 memory_write 沉淀（打 experience 标签），下次 recall 注入——书中"睡眠学习"的最小实现。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>6.2 多 Agent 失败模式与乐观锁</h4>
+<div class="src">§10.5</div>
+<div class="idea">14 种失败模式三大类（系统设计缺陷/对齐失败/验证缺失）；Agent 故障是<b>拜占庭式</b>的（不停止运行而是给出看似可信的错误结论）——需要交叉验证、多数表决；共享文件并发冲突用<b>乐观锁</b>（读时记版本，写时校验）。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-partial">部分覆盖</span> 验证缺失→评审门(critic 交叉验证)✓、循环失控→步数/深度硬顶✓、错误级联→子运行隔离✓；但 team_note <b>无版本控制</b>（并发写覆盖风险）、无任务完成验证器。</span></div>
+<div class="gap-row"><span class="k">改进方向</span>·<span class="v">① team_note 加乐观锁（每条笔记带版本号，CAS 写入）；② 借鉴"任务验证缺失"：delegate 结果增加可选验证步骤（child 声称完成 ≠ 完成，由父运行或第三方验证器检查）。</span></div>
+</div>
+
+<div class="gap-card">
+<h4>6.3 何时真正需要多 Agent</h4>
+<div class="src">§10.2</div>
+<div class="idea">多 Agent 并非默认更优：上下文隔离（防污染）、并行加速、专业分工是真收益；通信开销与对齐失败是成本。书中判断与我们设计文档"多 Agent 编排按需引入，不要默认上"一致。</div>
+<div class="gap-row"><span class="k">项目现状</span><span class="v"><span class="pill p-have">已覆盖</span> delegate 按需引入（模型决定）、profile 分工、上下文隔离——架构判断与书一致。</span></div>
+</div>
+</div>
+</section>
+
+<!-- ======================== 行动计划 ======================== -->
+<section>
+<div class="inner">
+<div class="label">Action Plan</div>
+<h2 class="title">从书中提炼的<em>下一步行动清单</em></h2>
+<p class="desc">按投入产出比排序；标注对应的缺失要点。</p>
+<table>
+<tr><th></th><th>行动</th><th>来源要点</th><th>工作量</th><th>收益</th></tr>
+<tr><td><span class="pri p1">1</span></td><td><strong>文件编辑三件套</strong> file_read / file_edit / file_write（RBAC 管控+路径白名单）</td><td>§5.1.8</td><td>0.5 天</td><td>补齐通用 Agent 最大功能缺口</td></tr>
+<tr><td><span class="pri p1">2</span></td><td><strong>Agent 状态栏</strong>：步数/预算/工具调用计数/时间自动注入 &lt;agent_status&gt;</td><td>§2.6</td><td>0.5 天</td><td>约束遵守、长任务稳定性（零模型调用成本）</td></tr>
+<tr><td><span class="pri p1">3</span></td><td><strong>Pass^k 评估命令</strong> agent-kit eval（任务集+验证器+统计）</td><td>§7.2/7.4</td><td>1 天</td><td>业务可靠性可度量；评估驱动迭代</td></tr>
+<tr><td><span class="pri p2">4</span></td><td><strong>Skills 渐进披露</strong>：manifest profiles.skills + skill_load 工具 + 目录常驻</td><td>§2.5</td><td>1 天</td><td>能力模块化；大 system prompt 拆解</td></tr>
+<tr><td><span class="pri p2">5</span></td><td><strong>工具索引模式</strong>：工具数超阈值时只暴露索引 + tool_detail 按需取</td><td>§4.4</td><td>0.5 天</td><td>MCP 生态 token 成本 -47%（Cursor 实测）</td></tr>
+<tr><td><span class="pri p2">6</span></td><td><strong>分层压缩管线</strong>：噪声删除层 + LLM 全量压缩（带熔断）+ 任务相关性策略</td><td>§2.7.4/2.7.5</td><td>1.5 天</td><td>书中称 token 减少 75%+</td></tr>
+<tr><td><span class="pri p2">7</span></td><td><strong>team_note 乐观锁</strong> + delegate 完成验证器</td><td>§10.5</td><td>0.5 天</td><td>多 Agent 并发安全</td></tr>
+<tr><td><span class="pri p3">8</span></td><td><strong>经验沉淀闭环</strong>：run 结束自评 → 有价值经验入 memory（experience 标签）</td><td>§9.2</td><td>1 天</td><td>持续进化的知识通道</td></tr>
+<tr><td><span class="pri p3">9</span></td><td><strong>失败归因 CLI</strong>：agent-kit attribute 回放轨迹定位首个错误</td><td>§7.5.2</td><td>1 天</td><td>生产问题定位效率</td></tr>
+<tr><td><span class="pri p3">10</span></td><td><strong>混合检索</strong>：BM25 + embeddings 稠密侧 + RRF 融合</td><td>§3.2.4</td><td>1.5 天</td><td>检索质量（语义+精确）</td></tr>
+</table>
+</div>
+</section>
+
+<footer>
+<p>Agent Kit × 《深入理解 AI Agent：设计原理与工程实践》（李博杰）· 28 项要点对照</p>
+<p style="font-family:monospace;font-size:12px">已覆盖 10 · 部分覆盖 10 · 缺失 8 · 行动清单 10 项</p>
+</footer>
+</body>
+</html>

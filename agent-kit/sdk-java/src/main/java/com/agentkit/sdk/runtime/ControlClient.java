@@ -1,0 +1,123 @@
+package com.agentkit.sdk.runtime;
+
+import com.agentkit.sdk.protocol.Envelope;
+import com.agentkit.sdk.protocol.FrameCodec;
+import com.agentkit.sdk.protocol.Json;
+import com.agentkit.sdk.protocol.Kind;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * 控制连接：应用入口经它向基座下发任务。请求串行（同一时刻一个在途任务）。
+ * 这条连接断开，基座会认为入口已不在并退出。
+ */
+public final class ControlClient implements AutoCloseable {
+    private final Socket socket;
+    private final InputStream in;
+    private final OutputStream out;
+    private final AtomicLong seq = new AtomicLong(1);
+
+    private ControlClient(Socket socket) throws IOException {
+        this.socket = socket;
+        this.in = socket.getInputStream();
+        this.out = socket.getOutputStream();
+    }
+
+    public static ControlClient connect(String host, int port, String token) throws IOException {
+        Socket s = new Socket();
+        s.connect(new InetSocketAddress(host, port), 3000);
+        s.setTcpNoDelay(true);
+        ControlClient c = new ControlClient(s);
+
+        ObjectNode hello = Json.MAPPER.createObjectNode();
+        hello.put("protocol", Envelope.VERSION);
+        hello.put("role", "control");
+        hello.put("plugin", "entry");
+        if (token != null) hello.put("token", token);
+        FrameCodec.write(c.out, Envelope.hello("hello-control", hello));
+
+        Envelope ack = FrameCodec.read(c.in);
+        if (ack == null || ack.kind() != Kind.HELLO_ACK) {
+            s.close();
+            throw new IOException("control handshake failed: expected hello_ack");
+        }
+        if (ack.payload().hasNonNull("error")) {
+            s.close();
+            throw new IOException("base refused control connection: " + ack.payload().path("error").asText());
+        }
+        return c;
+    }
+
+    public synchronized RunResult run(String input, RunOptions options) throws IOException {
+        ObjectNode payload = Json.MAPPER.createObjectNode().put("input", input);
+        if (options.profile() != null) payload.put("profile", options.profile());
+        if (options.sessionId() != null) payload.put("session_id", options.sessionId());
+        if (options.roles() != null && !options.roles().isEmpty()) {
+            com.fasterxml.jackson.databind.node.ArrayNode arr = payload.putArray("roles");
+            options.roles().forEach(arr::add);
+        }
+        return Json.MAPPER.treeToValue(call("run", payload).payload(), RunResult.class);
+    }
+
+    /** 批准或拒绝一个挂起的运行，并让它继续。令牌只能用一次。 */
+    public synchronized RunResult resume(String resumeToken, boolean approve) throws IOException {
+        ObjectNode payload = Json.MAPPER.createObjectNode().put("resume_token", resumeToken).put("approve", approve);
+        return Json.MAPPER.treeToValue(call("resume", payload).payload(), RunResult.class);
+    }
+
+    /** 写会话草稿区。每个命名空间序列化后不超过 64 KiB，每个会话最多 32 个命名空间。 */
+    public synchronized void scratchPut(String sessionId, String namespace, JsonNode value) throws IOException {
+        ObjectNode payload = Json.MAPPER.createObjectNode().put("session_id", sessionId).put("namespace", namespace);
+        payload.set("value", value);
+        call("scratch_put", payload);
+    }
+
+    /** 读会话草稿区；不存在返回 null。 */
+    public synchronized JsonNode scratchGet(String sessionId, String namespace) throws IOException {
+        ObjectNode payload = Json.MAPPER.createObjectNode().put("session_id", sessionId).put("namespace", namespace);
+        JsonNode v = call("scratch_get", payload).payload().path("value");
+        return v.isNull() || v.isMissingNode() ? null : v;
+    }
+
+    /** 健康检查：返回基座状态。 */
+    public synchronized JsonNode status() throws IOException {
+        return call("status", Json.MAPPER.createObjectNode()).payload();
+    }
+
+    /** 请求基座退出；基座可能已经退出，所以吞掉 IO 错误。 */
+    public synchronized void shutdown() {
+        try {
+            call("shutdown", Json.MAPPER.createObjectNode());
+        } catch (IOException ignored) {
+            // 基座已退出
+        }
+    }
+
+    private Envelope call(String method, ObjectNode payload) throws IOException {
+        String id = "r" + seq.getAndIncrement();
+        FrameCodec.write(out, new Envelope(Envelope.VERSION, id, Kind.REQUEST, "agent", method, "", payload, null, null));
+        Envelope resp;
+        while ((resp = FrameCodec.read(in)) != null) {
+            if (resp.kind() == Kind.RESPONSE && id.equals(resp.id())) {
+                if (resp.error() != null) throw new AgentException(resp.error().code(), resp.error().message());
+                return resp;
+            }
+        }
+        throw new IOException("base closed the control connection");
+    }
+
+    @Override
+    public void close() {
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+            // 关闭时的错误无需处理
+        }
+    }
+}

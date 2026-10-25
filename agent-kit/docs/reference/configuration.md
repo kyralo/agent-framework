@@ -1,0 +1,97 @@
+# 配置参考
+
+> manifest.json 与环境变量的完整参考。清单是声明式配置的唯一来源;环境变量只管运行时行为。
+> 校验:`agent-kit validate --manifest m.json`(一次性报全部问题)。
+
+## manifest.json 顶层
+
+| 字段 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `manifest_version` | u32 | 必填 | 当前 1 |
+| `protocol_version` | u32 | 必填 | 当前 1;握手校验 |
+| `pipeline.listen` | string | `127.0.0.1:7878` | serve 监听地址 |
+| `pipeline.connect_timeout_ms` | u64 | 5000 | 控制连接握手等插件超时 |
+| `limits.*` | 见下 | | 引擎硬限制 |
+| `profiles.*` | map | default 缺省 | 运行描述 |
+| `roles.*` | map | 无 | RBAC 角色表 |
+| `layers.<layer>.<module>` | map | 启用+默认内置 | 模块配置 |
+
+## limits(引擎强制)
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `total_steps` | 32 | 运行树(含所有子运行)最多调用模型次数 |
+| `max_depth` | 3 | delegate 最大嵌套深度 |
+| `run_timeout_ms` | 0 | 一次运行总时限(0 不限) |
+| `llm_timeout_ms` | 120000 | 远程模型单次调用超时 |
+| `parallel_tools` | 4 | 同一步只读工具/delegate 并行上限(1=串行) |
+| `context_budget` | 24000 | 上下文字符预算(≈4 字符/token;0 不限) |
+| `result_ref_bytes` | 65536 | 工具结果溢盘阈值(0 关闭) |
+
+## profiles
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `system_prompt` | 无 | 系统提示 |
+| `tools` | 全部 | 工具白名单(含 delegate;空数组=无工具) |
+| `max_steps` | 8 | 本 profile 单次运行步数上限 |
+| `roles` | 无 | RBAC 角色指派(与 run 请求 roles 取并集) |
+| `review.critic` | 无 | 评审门:critic profile 名 |
+| `review.max_revisions` | 2 | 修订次数硬顶 |
+| `compression` | breadth | 任务相关性:breadth/depth/inspiration |
+
+## llm 降级链(fallback_to)
+
+llm 扩展声明失败后按序尝试的插件链(链尾 builtin 兜底):
+
+```json
+"llm": { "extensions": [{
+  "plugin": "openai", "mode": "replace", "required": true,
+  "fallback_to": ["anthropic", "ollama-local"], "fallback": "builtin"
+}]}
+```
+
+链上插件不占 llm 槽位(单实现基数不变)——名字出现在任何 `fallback_to` 中即可经管线握手;校验要求目标在任何槽位的 extensions 中声明过。
+
+## roles(RBAC)
+
+```json
+"角色名": { "allow": [...], "ask": [...], "deny": [...] }
+```
+
+条目:显式工具名 / `read`/`write`/`dangerous`(副作用等级)/ `*`(通配)。裁决:特异性 显式名>等级>通配;同级取最严 deny>ask>allow;无命中默认拒绝。
+
+## layers 模块
+
+| 模块 | 层 | 可选内置 | 可关 |
+|---|---|---|---|
+| `llm` | capability | echo | 否 |
+| `tools` | capability | clock | 否 |
+| `context` | capability | **budget**(默认)/simple | 否 |
+| `memory` | capability | in_memory | 是 |
+| `planner` | capability | noop | 是 |
+| `permission` | policy | read_only(默认)/**rbac** | 否 |
+| `hooks` | policy | logging | 是 |
+| `tracer` | policy | stderr | 是 |
+| `evals` | policy | contains | 是 |
+| `state_store` | foundation | in_memory(默认)/file/**sqlite** | 否 |
+| `sandbox` | foundation | deny(默认)/local | 是 |
+
+模块通用字段:`enabled`(默认 true)、`builtin`(选内置实现)、`extensions`(扩展注册:插件名+mode+`required`+`fallback`)。
+
+## 环境变量
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `AGENT_KIT_TOKEN` | 无 | 启动口令(所有连接握手必带) |
+| `AGENT_KIT_BASE` | 自动发现 | 基座二进制路径(SDK 用) |
+| `AGENT_KIT_STATE_DIR` | `./.agent-kit-state` | sqlite/file/memory/RAG/blobs 存储根 |
+| `AGENT_KIT_WORKDIR` | 当前目录 | 文件三件套工作区根(拒绝越界) |
+| `AGENT_KIT_RAG` | off | `on` 注册检索工具 |
+| `AGENT_KIT_MEMORY` | off | `on` 注册记忆工具 |
+| `AGENT_KIT_SKILLS_DIR` | 不启用 | Skills 扫描目录 |
+| `AGENT_KIT_METRICS_PORT` | 不启用 | Prometheus /metrics 端口 |
+| `AGENT_KIT_LOG_FORMAT` | 文本 | `json` 结构化日志 |
+| `AGENT_KIT_SANDBOX_TIMEOUT_MS` | 10000 | local 沙箱执行超时 |
+| `AGENT_KIT_CODING` | off | `on` 注册 git_status/git_diff/git_commit + code_search |
+| `AGENT_KIT_CONTEXT_BUDGET` | 24000 | 上下文预算(清单字段优先生效) |

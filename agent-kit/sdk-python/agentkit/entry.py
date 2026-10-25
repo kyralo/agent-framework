@@ -1,0 +1,294 @@
+"""应用入口：Python 进程拉起 Rust 基座，注册扩展实现，并经控制连接下发任务。
+
+生命周期：start() 拉起基座子进程（带随机口令）→ 读到 AGENT_KIT_READY 行拿到端口
+→ 扩展连入 → 控制连接连入。close() 请求基座退出并回收子进程；
+Python 进程被强杀时，基座因 stdin 管道关闭而自行退出。
+"""
+from __future__ import annotations
+
+import os
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
+
+from .protocol import Envelope, Kind, read_frame, write_frame
+from .runtime import PluginRuntime
+
+
+def _find_embedded_base() -> Optional[str]:
+    """查找 pip install 时嵌入的基座二进制。"""
+    import agentkit as _pkg
+    pkg_dir = os.path.dirname(_pkg.__file__)
+    for name in ("agent-kit", "agent-kit.exe"):
+        candidate = os.path.join(pkg_dir, "bin", name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+class AgentException(RuntimeError):
+    """基座返回的错误（error.code + error.message）。"""
+
+    def __init__(self, code: str, message: str):
+        super().__init__("%s: %s" % (code, message))
+        self.code = code
+
+
+@dataclass
+class RunResult:
+    """一次运行（或恢复）的结果。"""
+
+    run_id: str
+    session_id: str
+    status: str
+    answer: Optional[str]
+    steps: int
+    events: List[Dict[str, Any]]
+    resume_token: Optional[str]
+    suspended_reason: Optional[str]
+
+    @staticmethod
+    def from_dict(d: Dict[str, Any]) -> "RunResult":
+        return RunResult(
+            run_id=d.get("run_id") or "",
+            session_id=d.get("session_id") or "",
+            status=d.get("status") or "",
+            answer=d.get("answer"),
+            steps=int(d.get("steps") or 0),
+            events=list(d.get("events") or []),
+            resume_token=d.get("resume_token"),
+            suspended_reason=d.get("suspended_reason"),
+        )
+
+    def suspended(self) -> bool:
+        return self.status == "suspended"
+
+    def finished(self) -> bool:
+        return self.status == "finished"
+
+
+class ControlClient:
+    """控制连接：应用入口经它向基座下发任务。请求串行（同一时刻一个在途任务）。
+
+    这条连接断开，基座会认为入口已不在并退出。
+    """
+
+    def __init__(self, sock):
+        self._sock = sock
+        self._seq = 0
+
+    @staticmethod
+    def connect(host: str, port: int, token: Optional[str]) -> "ControlClient":
+        import socket as _socket
+        sock = _socket.create_connection((host, port), timeout=3.0)
+        sock.settimeout(None)
+        sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+        hello = {"protocol": 1, "role": "control", "plugin": "entry"}
+        if token is not None:
+            hello["token"] = token
+        write_frame(sock, Envelope.hello("hello-control", hello))
+        ack = read_frame(sock)
+        if ack is None or ack.kind is not Kind.HELLO_ACK:
+            sock.close()
+            raise ConnectionError("control handshake failed: expected hello_ack")
+        err = (ack.payload or {}).get("error")
+        if err:
+            sock.close()
+            raise ConnectionError("base refused control connection: %s" % err)
+        return ControlClient(sock)
+
+    def _call(self, method: str, payload: Dict[str, Any]) -> Envelope:
+        self._seq += 1
+        req = Envelope(id="r%d" % self._seq, kind=Kind.REQUEST, slot="agent", method=method, payload=payload)
+        write_frame(self._sock, req)
+        while True:
+            resp = read_frame(self._sock)
+            if resp is None:
+                raise ConnectionError("base closed the control connection")
+            if resp.kind is Kind.RESPONSE and resp.id == req.id:
+                if resp.error is not None:
+                    raise AgentException(resp.error.code, resp.error.message)
+                return resp
+
+    def run(self, input_text: str, profile: Optional[str] = None,
+            session_id: Optional[str] = None, roles: Optional[List[str]] = None) -> RunResult:
+        payload: Dict[str, Any] = {"input": input_text}
+        if profile is not None:
+            payload["profile"] = profile
+        if session_id is not None:
+            payload["session_id"] = session_id
+        if roles:
+            payload["roles"] = list(roles)
+        return RunResult.from_dict(self._call("run", payload).payload or {})
+
+    def resume(self, resume_token: str, approve: bool) -> RunResult:
+        return RunResult.from_dict(self._call("resume", {"resume_token": resume_token, "approve": approve}).payload or {})
+
+    def scratch_put(self, session_id: str, namespace: str, value: Any) -> None:
+        self._call("scratch_put", {"session_id": session_id, "namespace": namespace, "value": value})
+
+    def scratch_get(self, session_id: str, namespace: str) -> Any:
+        return (self._call("scratch_get", {"session_id": session_id, "namespace": namespace}).payload or {}).get("value")
+
+    def status(self):
+        return self._call("status", {}).payload or {}
+
+    def shutdown(self) -> None:
+        try:
+            self._call("shutdown", {})
+        except (OSError, ConnectionError, AgentException):
+            pass  # 基座可能已退出
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+class AgentKit:
+    """用法：
+
+        plugin = PluginRuntime("my-plugin", llm=MyLlm(), tools=[MyTool()])
+        with AgentKit(manifest="manifest.json", plugin=plugin, base="agent-kit").start() as kit:
+            print(kit.run("hello").answer)
+    """
+
+    def __init__(self, manifest: str, plugin: Optional[PluginRuntime] = None,
+                 base: Optional[str] = None, startup_timeout_s: float = 15.0):
+        self.manifest_path = manifest
+        self.plugin = plugin
+        self.base_path = base
+        self.startup_timeout_s = startup_timeout_s
+        self._proc: Optional[subprocess.Popen] = None
+        self._control: Optional[ControlClient] = None
+
+    def start(self) -> "AgentKit":
+        if not os.path.isfile(self.manifest_path):
+            raise FileNotFoundError("manifest not found: %s" % self.manifest_path)
+        base = self.base_path or os.environ.get("AGENT_KIT_BASE") or _find_embedded_base()
+        if not base:
+            raise ValueError(
+                "Rust base binary not found: use base=..., AGENT_KIT_BASE, or pip install with wheel"
+            )
+        if not os.path.isfile(base) or not os.access(base, os.X_OK):
+            raise FileNotFoundError("base binary not found or not executable: %s" % base)
+
+        token = secrets.token_hex(16)
+        env = dict(os.environ, AGENT_KIT_TOKEN=token)
+        # stdin 保持打开：进程消失（含被强杀）时管道关闭，基座自行退出。
+        self._proc = subprocess.Popen(
+            [base, "serve", "--manifest", self.manifest_path,
+             "--listen", "127.0.0.1:0", "--exit-on-stdin-eof"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, env=env)
+
+        try:
+            addr = self._await_ready(self._proc)
+            host, _, port = addr.rpartition(":")
+            if self.plugin is not None:
+                self.plugin.connect(host, int(port), token, retry_for_s=5.0)
+                t = threading.Thread(target=self._serve_quietly, daemon=True, name="agentkit-plugin")
+                t.start()
+            self._control = ControlClient.connect(host, int(port), token)
+            return self
+        except Exception:
+            self._proc.kill()
+            raise
+
+    def _serve_quietly(self) -> None:
+        try:
+            self.plugin.serve()
+        except (OSError, ConnectionError):
+            pass  # 基座退出或连接关闭，属正常收尾
+
+    def _await_ready(self, proc: subprocess.Popen) -> str:
+        got: Dict[str, str] = {}
+        err = {}
+
+        def reader():
+            try:
+                for raw in proc.stdout:  # type: ignore[union-attr]
+                    line = raw.decode("utf-8", "replace").rstrip("\n")
+                    if line.startswith("AGENT_KIT_READY "):
+                        got["addr"] = line[len("AGENT_KIT_READY "):].strip()
+                        return
+                    sys.stderr.write("[base stdout] %s\n" % line)
+            except Exception as e:  # noqa: BLE001
+                err["e"] = repr(e)
+            err.setdefault("e", "base exited before it was ready")
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        deadline = time.monotonic() + self.startup_timeout_s
+        while time.monotonic() < deadline:
+            if "addr" in got:
+                return got["addr"]
+            if "e" in err:
+                raise RuntimeError(err["e"])
+            if self._proc is not None and self._proc.poll() is not None and "addr" not in got:
+                # 进程已退出且没打印过 READY；再等一小会让 reader 收尾
+                t.join(0.5)
+                if "addr" in got:
+                    return got["addr"]
+                raise RuntimeError("base exited before it was ready (code %s)" % self._proc.returncode)
+            time.sleep(0.05)
+        raise TimeoutError("base did not become ready within %ss" % self.startup_timeout_s)
+
+    # ---- 任务 API ----
+
+    def run(self, input_text: str, profile: Optional[str] = None,
+            session_id: Optional[str] = None, roles: Optional[List[str]] = None) -> RunResult:
+        return self._control.run(input_text, profile, session_id, roles)
+
+    def resume(self, resume_token: str, approve: bool) -> RunResult:
+        return self._control.resume(resume_token, approve)
+
+    def scratch_put(self, session_id: str, namespace: str, value: Any) -> None:
+        self._control.scratch_put(session_id, namespace, value)
+
+    def scratch_get(self, session_id: str, namespace: str) -> Any:
+        return self._control.scratch_get(session_id, namespace)
+
+    def status(self) -> Dict[str, Any]:
+        """健康检查:返回基座状态(status/in_flight/events_total/uptime_secs/version)。"""
+        return self._control.status()
+
+    def base_pid(self) -> int:
+        if self._proc is None:
+            raise RuntimeError("not started")
+        return self._proc.pid
+
+    # ---- 生命周期 ----
+
+    def __enter__(self) -> "AgentKit":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._control is not None:
+            self._control.shutdown()
+            self._control.close()
+            self._control = None
+        if self.plugin is not None:
+            self.plugin.close()
+        if self._proc is not None:
+            try:
+                if self._proc.stdin:
+                    self._proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self._proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                try:
+                    self._proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+            self._proc = None
