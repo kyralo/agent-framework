@@ -38,7 +38,8 @@ pub trait Summarizer: Send + Sync {
 ///
 /// `budget_chars` 是本次调用的字符预算（约 4 字符 ≈ 1 token；`usize::MAX` 表示不限）。
 /// 实现应按分层管线处理（§2.7.4）：
-///   1. 溢盘/截断旧工具结果 → 2. 噪声直接删除 → 3. 上下文感知 LLM 摘要 → 4. 滚动窗口
+/// 溢盘/截断旧工具结果 → 噪声直接删除 → 上下文感知 LLM 摘要 → 滚动窗口。
+///
 /// 并保持前缀稳定（system 与较早的消息不改写，压缩只发生在边界处）以利用提示缓存。
 pub trait ContextAssembler: Send + Sync {
     fn assemble(

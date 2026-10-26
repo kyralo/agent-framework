@@ -266,7 +266,8 @@ impl LayeredAssembler {
         match summarizer.summarize(query, &content) {
             Ok(summary) => {
                 self.summarize_failures.store(0, std::sync::atomic::Ordering::SeqCst);
-                Some((format!("{} {}\n{}", COMPRESSED_MARK, format!("(summarized {} turns)", old.len()), summary), old.len()))
+                let note = format!("(summarized {} turns)", old.len());
+                Some((format!("{} {}\n{}", COMPRESSED_MARK, note, summary), old.len()))
             }
             Err(_) => {
                 let n = self.summarize_failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;

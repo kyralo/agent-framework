@@ -9,9 +9,6 @@
 //!   text: "任务 {input} 成功完成（{steps} 步，{tools} 个工具）。路径：..."
 
 
-use serde_json::json;
-use crate::error::Result;
-
 /// 判断一次 run 是否有值得沉淀的经验。
 /// 条件：成功完成 + 路径非平凡（步数 > 1 或用了工具）——一步直达的没有经验价值。
 pub fn should_memorialize(state: &crate::contracts::RunState) -> bool {

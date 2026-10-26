@@ -71,10 +71,8 @@ impl BlobStore {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             let id = name.strip_suffix(".txt").unwrap_or(&name).to_string();
-            if !active_refs.contains(&id) {
-                if fs::remove_file(e.path()).is_ok() {
-                    removed += 1;
-                }
+            if !active_refs.contains(&id) && fs::remove_file(e.path()).is_ok() {
+                removed += 1;
             }
         }
         if removed > 0 {

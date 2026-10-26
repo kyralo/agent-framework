@@ -4,9 +4,8 @@
 //! 模型经 `retrieval_search` 工具检索，`retrieval_add` 工具入库。
 //! 适用于中小规模知识库（万条级）；更大规模可替换为外接向量数据库扩展。
 //!
-//! 分块策略：按段落分割，每块 ≤ 500 字符；跨段合并 ≤ 200 字符的短段。
+//! 分块策略：按段落分割，每块 ≤ 500 字节；小于 200 字符的短段与相邻块合并。
 
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -17,7 +16,9 @@ use serde_json::{json, Value};
 use crate::contracts::{CallCtx, SideEffect, Tool, ToolResult, ToolSpec};
 use crate::error::{AgentError, Result};
 
+/// 单块上限(字节):硬上限,超出的段落按句切分。
 const MAX_CHUNK: usize = 500;
+/// 短段阈值(字符):低于此值的块与相邻块合并,避免碎片化。
 const MIN_CHUNK: usize = 200;
 
 // ---------------------------------------------------------------- 向量
@@ -118,11 +119,9 @@ pub fn chunk_text(text: &str) -> Vec<String> {
             if para.len() > MAX_CHUNK {
                 // 超长段落按句子再切
                 for sent in para.split(". ") {
-                    if current.len() + sent.len() > MAX_CHUNK {
-                        if !current.is_empty() {
-                            chunks.push(current.trim().to_string());
-                            current.clear();
-                        }
+                    if current.len() + sent.len() > MAX_CHUNK && !current.is_empty() {
+                        chunks.push(current.trim().to_string());
+                        current.clear();
                     }
                     current.push_str(sent);
                     current.push_str(". ");
@@ -139,7 +138,26 @@ pub fn chunk_text(text: &str) -> Vec<String> {
     if !current.trim().is_empty() {
         chunks.push(current.trim().to_string());
     }
-    chunks
+    merge_short_chunks(chunks)
+}
+
+/// 跨段合并短块(注释承诺的行为):碎片块会稀释 TF-IDF 权重且不便检索,
+/// 相邻短块合并到 MAX_CHUNK 上限为止;末尾孤立短块保持原样。
+fn merge_short_chunks(chunks: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for chunk in chunks {
+        match out.last_mut() {
+            Some(prev)
+                if prev.chars().count() < MIN_CHUNK
+                    && prev.len() + 2 + chunk.len() <= MAX_CHUNK =>
+            {
+                prev.push_str("\n\n");
+                prev.push_str(&chunk);
+            }
+            _ => out.push(chunk),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- 存储与检索
@@ -480,6 +498,24 @@ mod tests {
         let chunks = chunk_text(&cn);
         assert!(chunks.len() >= 2, "超长中文应按句号切分: {} chunks", chunks.len());
         for c in &chunks { assert!(c.len() <= 600, "块超长: {}", c.len()); }
+    }
+
+    #[test]
+    fn short_paragraphs_are_merged() {
+        // 5 个远小于 MIN_CHUNK 的短段应合并为一块碎片,而不是 5 块
+        let text = (0..5).map(|i| format!("第{i}段很短。")).collect::<Vec<_>>().join("\n\n");
+        let chunks = chunk_text(&text);
+        assert_eq!(chunks.len(), 1, "短段未合并: {:?}", chunks);
+        assert!(chunks[0].contains("第0段") && chunks[0].contains("第4段"), "{}", chunks[0]);
+    }
+
+    #[test]
+    fn merging_respects_max_size() {
+        // 合并后仍不超过 MAX_CHUNK:构造多个中等长度的段落
+        let text = (0..30).map(|i| format!("第{i}段内容,长度适中但不算短,用来触发合并上限检查。")).collect::<Vec<_>>().join("\n\n");
+        for c in chunk_text(&text) {
+            assert!(c.len() <= MAX_CHUNK + 50, "合并后块超长: {}", c.len());
+        }
     }
 
     #[test]

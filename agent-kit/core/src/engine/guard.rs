@@ -54,7 +54,7 @@ pub fn check_step(profile: &Profile, state: &RunState, budget: &Budget) -> Optio
 
 /// profile 的工具白名单。没写 `tools` 表示全部可用。
 pub fn tool_allowed(profile: &Profile, name: &str) -> bool {
-    profile.tools.as_ref().map_or(true, |list| list.iter().any(|t| t == name))
+    profile.tools.as_ref().is_none_or(|list| list.iter().any(|t| t == name))
 }
 
 pub enum Verdict {

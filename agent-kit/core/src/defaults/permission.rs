@@ -2,7 +2,7 @@
 use serde_json::Value;
 
 use crate::contracts::model::{CallCtx, ToolSpec};
-use crate::contracts::{Decision, PermissionPolicy, RoleDef, RoleTable, SideEffect};
+use crate::contracts::{Decision, PermissionPolicy, RoleTable, SideEffect};
 
 /// 只读放行，写操作询问，危险操作拒绝（与角色无关的兜底策略）。
 pub struct ReadOnlyPolicy;

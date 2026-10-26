@@ -206,8 +206,7 @@ impl StateStore for FileStateStore {
                 lines
                     .into_iter()
                     .filter_map(|(l, _)| serde_json::from_str::<serde_json::Value>(&l).ok())
-                    .filter(|v| v.get("run_id").and_then(Value::as_str) == Some(run_id))
-                    .last()
+                    .rfind(|v| v.get("run_id").and_then(Value::as_str) == Some(run_id))
             }
             None => {
                 // 冷路径：全扫一遍状态日志，顺便为所有 run 重建偏移索引。

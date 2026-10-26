@@ -4,13 +4,16 @@ use serde_json::Value;
 
 use super::record::{format_str, MemoryFormat, MemoryRecord, Person};
 use super::store::HybridMemoryStore;
-use crate::contracts::{CallCtx, Tool, ToolResult};
+
 use crate::error::Result;
+
+/// 写入前策略回调。
+pub type WritePolicy = std::sync::Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 pub struct MemoryWriteTool {
     store: std::sync::Arc<HybridMemoryStore>,
     /// 写入前策略回调(hook on_memory_write,source=Model);None 时不过策略。
-    pub on_write: Option<std::sync::Arc<dyn Fn(&str, &str) -> bool + Send + Sync>>,
+    pub on_write: Option<WritePolicy>,
 }
 
 impl MemoryWriteTool {

@@ -136,4 +136,11 @@ else
   echo "skip: node not found"
 fi
 
+echo "==> case 13: hook 载荷中文截断（UTF-8 边界回归）"
+if command -v python3 >/dev/null 2>&1; then
+  AGENT_KIT_BASE="$BASE" python3 scripts/check_hook_cjk.py | tail -1 || fail "hook CJK preview regression"
+else
+  echo "skip: python3 not found"
+fi
+
 echo "==> e2e passed"

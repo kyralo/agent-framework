@@ -81,8 +81,10 @@ impl Tool for ToolDetailTool {
             None => {
                 // 防呆:给最接近的候选(与 file_edit 同哲学)
                 let known: Vec<String> = self.specs.iter().map(|s| s.name.clone()).collect();
+                // 按字符取前缀：字节切片会在中文工具名上 panic
+                let prefix: String = name.chars().take(3).collect();
                 let hint = known.iter()
-                    .filter(|n| n.contains(&name[..name.len().min(3)]) || name.contains(n.as_str()))
+                    .filter(|n| n.contains(&prefix) || name.contains(n.as_str()))
                     .take(3)
                     .cloned()
                     .collect::<Vec<_>>();

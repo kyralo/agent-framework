@@ -74,6 +74,12 @@ pub struct ShutdownState {
     pub started_at: Instant,
 }
 
+impl Default for ShutdownState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ShutdownState {
     pub fn new() -> Self {
         Self { draining: AtomicBool::new(false), in_flight: AtomicU64::new(0), started_at: Instant::now() }

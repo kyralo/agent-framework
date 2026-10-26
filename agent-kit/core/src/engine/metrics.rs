@@ -35,7 +35,7 @@ impl Metrics {
 pub static SHARED: std::sync::OnceLock<Arc<Metrics>> = std::sync::OnceLock::new();
 
 pub fn shared_metrics() -> Arc<Metrics> {
-    SHARED.get_or_init(|| Metrics::new()).clone()
+    SHARED.get_or_init(Metrics::new).clone()
 }
 
 impl Metrics {

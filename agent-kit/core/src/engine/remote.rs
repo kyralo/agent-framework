@@ -16,6 +16,9 @@ use crate::error::{AgentError, Result};
 /// 内核缓存上一次发出的消息快照，当前历史仍是它的追加式延伸时只发新增部分，
 /// 插件侧缓存重建全量；前缀不再匹配（上下文被压缩改写、换运行等）或插件
 /// 回 `history_miss` 时，回退为一次全量发送并开启新的基准线。
+/// 流式增量出口(可缺省):插件每发一个 llm.delta 就回调一次。
+type DeltaSink<'a> = Option<&'a mut dyn FnMut(&str) -> Result<()>>;
+
 pub struct RemoteLlm {
     plugin: Arc<PluginConn>,
     /// 降级链:主插件失败(断路器打开/重试耗尽)后按序尝试;末位通常是 builtin。
@@ -194,7 +197,7 @@ impl RemoteLlm {
         &self,
         ctx: &CallCtx,
         req: &LlmRequest,
-        mut on_delta: Option<&mut dyn FnMut(&str) -> Result<()>>,
+        mut on_delta: DeltaSink<'_>,
     ) -> Result<LlmResponse> {
         let outcome = self.execute(ctx, req, self.build_payload(&ctx.run_id, req), &mut on_delta);
         let value = match outcome {
@@ -240,7 +243,7 @@ impl RemoteLlm {
         ctx: &CallCtx,
         req: &LlmRequest,
         payload: Value,
-        on_delta: &mut Option<&mut dyn FnMut(&str) -> Result<()>>,
+        on_delta: &mut DeltaSink<'_>,
     ) -> Result<Value> {
         if !self.breaker.allow() {
             return Err(AgentError::Pipeline(format!("{} circuit breaker open", self.label)));
@@ -252,7 +255,7 @@ impl RemoteLlm {
                 eprintln!("[llm] {} attempt {} failed, retrying in {:?}", self.label, attempt, wait);
                 std::thread::sleep(wait);
             }
-            let p = if attempt == 0 { payload.clone() } else { payload.clone() };
+            let p = payload.clone();
             let result = match on_delta {
                 Some(sink) => {
                     let mut on_payload = |v: &Value| -> Result<()> {
@@ -393,9 +396,10 @@ impl crate::contracts::Hook for RemoteHook {
     }
 
     fn after_run(&self, ctx: &crate::contracts::CallCtx, state: &crate::contracts::model::RunState) {
+        let answer = state.answer.as_deref().unwrap_or("");
         let payload = json!({ "event": "run", "phase": "after", "run_id": state.run_id,
             "status": format!("{:?}", state.status), "steps": state.steps,
-            "answer_preview": &state.answer.clone().unwrap_or_default()[..state.answer.clone().unwrap_or_default().len().min(120)] });
+            "answer_preview": crate::engine::preview(answer, 120) });
         let _ = self.plugin.call_timeout("hooks", "on_run", &ctx.trace_id, payload, self.timeout);
     }
 
@@ -420,9 +424,9 @@ impl crate::contracts::Hook for RemoteHook {
         }
     }
 
-    fn after_llm(&self, ctx: &crate::contracts::CallCtx, req: &LlmRequest, resp: &LlmResponse) {
+    fn after_llm(&self, ctx: &crate::contracts::CallCtx, _req: &LlmRequest, resp: &LlmResponse) {
         let payload = json!({ "event": "llm", "phase": "after", "run_id": ctx.run_id,
-            "response_preview": &resp.message.content[..resp.message.content.len().min(120)],
+            "response_preview": crate::engine::preview(&resp.message.content, 120),
             "tool_calls": resp.message.tool_calls.len() });
         let _ = self.plugin.call_timeout("hooks", "on_llm", &ctx.trace_id, payload, self.timeout);
     }
@@ -455,7 +459,7 @@ impl crate::contracts::Hook for RemoteHook {
             "tool": call.name,
             "call_id": call.id,
             "run_id": ctx.run_id,
-            "content_preview": &result.content[..result.content.len().min(200)],
+            "content_preview": crate::engine::preview(&result.content, 200),
             "is_error": result.is_error,
         });
         let _ = self.plugin.call_timeout("hooks", "on_tool", &ctx.trace_id, payload, self.timeout);

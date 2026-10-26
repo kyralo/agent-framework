@@ -9,7 +9,6 @@
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
 
 use crate::contracts::*;
 use crate::engine::guard::{self, Budget, Verdict};

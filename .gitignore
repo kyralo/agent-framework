@@ -1,35 +1,35 @@
-# ===== Rust 基座 (core/) =====
-core/target/
-core/.agent-kit-state/
-core/.agent-kit-state-blobs-test*/
-core/*.db
+# 仓库根是 agent-framework/，agent-kit/ 是子目录。
+# 注意：下面的路径都相对仓库根；写成 "sdk-java/target/" 匹配不到
+# "agent-kit/sdk-java/target/"（曾经因此误提交了 jar）。
 
-# ===== Java SDK (sdk-java/) =====
-sdk-java/target/
-sdk-java/.classpath
-sdk-java/.project
-sdk-java/.settings/
+# ===== 构建产物：Rust =====
+target/
+/agent-kit/core/target/
+
+# ===== 构建产物：Java (SDK + 场景 demo) =====
 *.class
+/agent-kit/sdk-java/target/
+/ops-agent-demo/target/
 
-# ===== Python SDK (sdk-python/) =====
+# ===== 构建产物：TypeScript / Node =====
+node_modules/
+dist/
+
+# ===== 构建产物：Python =====
 __pycache__/
 *.py[cod]
 *.egg-info/
 .eggs/
 build/
-dist/
 .venv/
 venv/
-*.db
-
-# ===== TypeScript SDK (sdk-typescript/) =====
-sdk-typescript/node_modules/
-sdk-typescript/dist/
 
 # ===== 运行时产物(测试/演示产生的状态目录与数据库) =====
 .agent-kit-state/
 .agent-kit-state*/
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 
 # ===== IDE / 编辑器 =====
@@ -45,14 +45,7 @@ arch-preview.png
 arch-final.png
 # 注意: agent-kit-flow-diagram.png 与 agent-kit-*.html 是交付物,不忽略
 
-# ===== 场景 demo 构建产物(ops-agent-demo / ops-agent-py / ops-agent-ts) =====
-ops-agent-demo/target/
-ops-agent-ts/node_modules/
-
 # ===== 环境与密钥(永远不要提交) =====
 .env
 .env.*
 *.key
-/agent-kit/core/target/
-
-target/
