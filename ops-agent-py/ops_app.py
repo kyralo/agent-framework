@@ -58,7 +58,7 @@ def main() -> None:
     plugin = PluginRuntime("ops-agent-py", llm=OpsLlm(),
                            tools=[QueryAlertsTool(), RunCommandTool()], version="0.1.0")
 
-    with AgentKit(manifest=os.path.join(_HERE, "manifest.json"), plugin=plugin,
+    with AgentKit(manifest=os.path.join(_HERE, "manifest.toml"), plugin=plugin,
                   base=os.environ.get("AGENT_KIT_BASE")).start() as kit:
         print("[ops] base pid=%d" % kit.base_pid(), flush=True)
         print("[ops] status=%s" % kit.status(), flush=True)

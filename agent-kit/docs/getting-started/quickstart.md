@@ -47,7 +47,7 @@ class GetTime(Tool):
 # 3. 启动 Agent
 plugin = PluginRuntime("my-first-agent", llm=llm, tools=[GetTime()])
 with AgentKit(
-    manifest="manifest.quickstart.json",
+    manifest="manifest.quickstart.toml",
     plugin=plugin,
     base="core/target/release/agent-kit",
 ).start() as kit:
@@ -55,18 +55,20 @@ with AgentKit(
     print(result.answer)
 ```
 
-```json
-// manifest.quickstart.json
-{
-  "manifest_version": 1,
-  "protocol_version": 1,
-  "layers": {
-    "capability": {
-      "llm":   { "extensions": [{ "plugin": "my-first-agent", "mode": "replace", "required": true }] },
-      "tools": { "extensions": [{ "plugin": "my-first-agent", "mode": "add", "required": true }] }
-    }
-  }
-}
+```toml
+# manifest.quickstart.toml
+manifest_version = 1
+protocol_version = 1
+
+[[layers.capability.llm.extensions]]
+plugin = "my-first-agent"
+mode = "replace"
+required = true
+
+[[layers.capability.tools.extensions]]
+plugin = "my-first-agent"
+mode = "add"
+required = true
 ```
 
 ```bash
@@ -76,25 +78,32 @@ python3 my_agent.py
 
 ## 2 分钟：加上规划与反思
 
-```json
-// manifest.plan.json — 加上 profiles
-{
-  "manifest_version": 1, "protocol_version": 1,
-  "profiles": {
-    "writer": {
-      "system_prompt": "You are a helpful spec writer.",
-      "max_steps": 8,
-      "review": { "critic": "critic", "max_revisions": 2 }
-    },
-    "critic": { "system_prompt": "You are a strict reviewer.", "max_steps": 3 }
-  },
-  "layers": {
-    "capability": {
-      "llm":   { "extensions": [{ "plugin": "my-first-agent", "mode": "replace", "required": true }] },
-      "tools": { "extensions": [{ "plugin": "my-first-agent", "mode": "add", "required": true }] }
-    }
-  }
-}
+```toml
+# manifest.plan.toml — 加上 profiles
+manifest_version = 1
+protocol_version = 1
+
+[profiles.writer]
+system_prompt = "You are a helpful spec writer."
+max_steps = 8
+
+[profiles.writer.review]
+critic = "critic"
+max_revisions = 2
+
+[profiles.critic]
+system_prompt = "You are a strict reviewer."
+max_steps = 3
+
+[[layers.capability.llm.extensions]]
+plugin = "my-first-agent"
+mode = "replace"
+required = true
+
+[[layers.capability.tools.extensions]]
+plugin = "my-first-agent"
+mode = "add"
+required = true
 ```
 
 ```python
@@ -110,26 +119,24 @@ result = kit.run("Write a spec for a REST API", profile="writer")
 # 基座启动后自动注册（见 manifest 的 tools.builtin = "mcp"）
 ```
 
-```json
-{
-  "tools": { "builtin": "mcp", "extensions": [...] }
-}
+```toml
+[layers.capability.tools]
+builtin = "mcp"
 ```
 
 ## 4 分钟：持久化与监控
 
-```json
-{
-  "limits": { "total_steps": 16 },
-  "layers": {
-    "foundation": { "state_store": { "builtin": "sqlite" } }
-  }
-}
+```toml
+[limits]
+total_steps = 16
+
+[layers.foundation.state_store]
+builtin = "sqlite"
 ```
 
 ```bash
 # 启动时开 Prometheus 指标
-AGENT_KIT_METRICS_PORT=9090 agent-kit serve --manifest manifest.json
+AGENT_KIT_METRICS_PORT=9090 agent-kit serve --manifest manifest.toml
 curl http://localhost:9090/metrics
 ```
 
@@ -145,7 +152,7 @@ python3 sdk-python/demo/paradigm_app.py --manifest manifest.paradigm-py.json
 
 ```bash
 # 校验清单
-agent-kit validate --manifest manifest.json
+agent-kit validate --manifest manifest.toml
 
 # 纯 Rust 模式（不需要 SDK）
 agent-kit run "hello" --manifest manifest.minimal.json

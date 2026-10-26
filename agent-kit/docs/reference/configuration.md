@@ -1,9 +1,10 @@
 # 配置参考
 
-> manifest.json 与环境变量的完整参考。清单是声明式配置的唯一来源;环境变量只管运行时行为。
+> manifest.toml 与环境变量的完整参考。清单是声明式配置的唯一来源;环境变量只管运行时行为。
+> 清单格式:**TOML 为主**(`.toml`),`.json` 按扩展名兼容,无扩展名时按内容嗅探。
 > 校验:`agent-kit validate --manifest m.json`(一次性报全部问题)。
 
-## manifest.json 顶层
+## manifest.toml 顶层
 
 | 字段 | 类型 | 默认 | 说明 |
 |---|---|---|---|
@@ -44,19 +45,24 @@
 
 llm 扩展声明失败后按序尝试的插件链(链尾 builtin 兜底):
 
-```json
-"llm": { "extensions": [{
-  "plugin": "openai", "mode": "replace", "required": true,
-  "fallback_to": ["anthropic", "ollama-local"], "fallback": "builtin"
-}]}
+```toml
+[[layers.capability.llm.extensions]]
+plugin = "openai"
+mode = "replace"
+required = true
+fallback_to = ["anthropic", "ollama-local"]
+fallback = "builtin"
 ```
 
 链上插件不占 llm 槽位(单实现基数不变)——名字出现在任何 `fallback_to` 中即可经管线握手;校验要求目标在任何槽位的 extensions 中声明过。
 
 ## roles(RBAC)
 
-```json
-"角色名": { "allow": [...], "ask": [...], "deny": [...] }
+```toml
+[roles.角色名]
+allow = ["..."]
+ask = ["..."]
+deny = ["..."]
 ```
 
 条目:显式工具名 / `read`/`write`/`dangerous`(副作用等级)/ `*`(通配)。裁决:特异性 显式名>等级>通配;同级取最严 deny>ask>allow;无命中默认拒绝。

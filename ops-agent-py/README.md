@@ -50,7 +50,7 @@ python3 ops_app.py
 ops_app.py     # 主入口:构建插件+基座,引导灌库,跑任务,审批恢复循环
 ops_llm.py     # LlmProvider:路由"模型决策"(真实产品中由提示词+真实模型承担)
 ops_tools.py   # QueryAlertsTool(READ) / RunCommandTool(DANGEROUS → 引擎审批)
-manifest.json  # RBAC 角色表 / profiles / layers(rbac + sqlite)
+manifest.toml  # RBAC 角色表 / profiles / layers(rbac + sqlite)
 ```
 
 ## 接真实模型

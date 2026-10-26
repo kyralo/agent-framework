@@ -18,7 +18,7 @@ Dockerfile:Rust 多阶段构建(slim)→ 精简运行时;非 root 用户;健康�
 
 ```bash
 (cd core && cargo build --release)
-AGENT_KIT_METRICS_PORT=9090 agent-kit serve --manifest manifest.json --listen 0.0.0.0:7878
+AGENT_KIT_METRICS_PORT=9090 agent-kit serve --manifest manifest.toml --listen 0.0.0.0:7878
 ```
 
 Python wheel:`pip install agent-kit`(内嵌基座二进制,无需 Rust 工具链)。
@@ -64,7 +64,7 @@ python3 scripts/real_scenario_test.py
 ## 评估
 
 ```bash
-agent-kit eval --task-set tasks.json --k 5 --manifest manifest.json
+agent-kit eval --task-set tasks.json --k 5 --manifest manifest.toml
 ```
 
 任务集:`[{"name":"...", "input":"...", "expect":"子串|exact:全等", "profile":"default"}]`。输出 **Pass@k**(至少一次通过,能力上限)与 **Pass^k**(连续全对,业务可靠性——p=0.6 时 Pass@5≈99% 但 Pass^5 仅 7.8%)及平均步数。副作用操作应在可回滚环境采样,不能"重试直到成功"。

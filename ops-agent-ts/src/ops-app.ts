@@ -45,7 +45,7 @@ async function main(): Promise<void> {
   if (args.includes("--task")) {
     tasks = [args[args.indexOf("--task") + 1]];
   }
-  let manifest = "manifest.json"; // cwd 相对,与 SDK 自带 demo 约定一致
+  let manifest = "manifest.toml"; // cwd 相对;引擎也兼容 .json(按扩展名分派)
   if (args.includes("--manifest")) {
     manifest = args[args.indexOf("--manifest") + 1];
   }

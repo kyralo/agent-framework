@@ -70,7 +70,7 @@ src/main/java/com/example/opsagent/
 ├── QueryAlertsTool.java # 只读业务工具(SideEffect.READ)
 ├── RunCommandTool.java  # 危险操作工具(SideEffect.DANGEROUS → 引擎审批)
 └── Json.java            # 极简 JSON 构建辅助
-manifest.json            # RBAC 角色表 / profiles / layers(rbac + sqlite)
+manifest.toml            # RBAC 角色表 / profiles / layers(rbac + sqlite)
 pom.xml                  # systemPath 引用 ../agent-kit/sdk-java/target/agent-kit-sdk-0.1.0.jar
 ```
 

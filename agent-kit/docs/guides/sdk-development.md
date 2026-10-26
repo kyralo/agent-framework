@@ -40,7 +40,7 @@ hello = {"protocol": 1, "role": "plugin", "plugin": name, "version": …,
          "implements": [ {"slot":"llm","mode":"replace"},
                          {"slot":"tools","mode":"add","tools":[specs…]} ]}
 # 基座逐槽位对清单核对 → hello_ack{accepted[], rejected[](带原因)}
-# 全部被拒 → 异常(检查 manifest.json);部分拒绝 → stderr 警告
+# 全部被拒 → 异常(检查 manifest.toml);部分拒绝 → stderr 警告
 ```
 
 ### 请求分发(多路复用)

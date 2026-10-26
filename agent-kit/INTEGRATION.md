@@ -85,43 +85,64 @@ class SearchDocs(Tool):
 
 接入 MCP 生态：基座内置 MCP stdio 客户端，`register_mcp_tools(&mut registry, "npx", &["-y", "@modelcontextprotocol/server-filesystem", "/data"])` 一行接入任意 MCP server 的全部工具。
 
-### 2.3 路径三：配置清单（manifest.json）
+### 2.3 路径三：配置清单（manifest.toml）
 
-```json
-{
-  "manifest_version": 1,
-  "protocol_version": 1,
-  "limits": {
-    "total_steps": 32,          "max_depth": 3,
-    "parallel_tools": 4,        "llm_timeout_ms": 120000,
-    "context_budget": 24000,    "result_ref_bytes": 65536
-  },
-  "roles": {
-    "viewer":   { "allow": ["read"], "deny": ["write", "dangerous"] },
-    "operator": { "allow": ["read", "write"], "ask": ["dangerous"] },
-    "admin":    { "allow": ["*"] }
-  },
-  "profiles": {
-    "default": { "max_steps": 8 },
-    "writer":  { "system_prompt": "You are a spec writer.",
-                 "review": { "critic": "critic", "max_revisions": 2 } },
-    "critic":  { "system_prompt": "You are a strict reviewer.", "max_steps": 3,
-                 "roles": ["viewer"] }
-  },
-  "layers": {
-    "capability": {
-      "llm":   { "extensions": [{ "plugin": "my-app", "mode": "replace", "required": true }] },
-      "tools": { "extensions": [{ "plugin": "my-app", "mode": "add", "required": true }] }
-    },
-    "foundation": { "state_store": { "builtin": "sqlite" } }
-  }
-}
+```toml
+manifest_version = 1
+protocol_version = 1
+
+[limits]
+total_steps = 32
+max_depth = 3
+parallel_tools = 4
+llm_timeout_ms = 120000
+context_budget = 24000
+result_ref_bytes = 65536
+
+[roles.viewer]
+allow = ["read"]
+deny = ["write", "dangerous"]
+
+[roles.operator]
+allow = ["read", "write"]
+ask = ["dangerous"]
+
+[roles.admin]
+allow = ["*"]
+
+[profiles.default]
+max_steps = 8
+
+[profiles.writer]
+system_prompt = "You are a spec writer."
+
+[profiles.writer.review]
+critic = "critic"
+max_revisions = 2
+
+[profiles.critic]
+system_prompt = "You are a strict reviewer."
+max_steps = 3
+roles = ["viewer"]
+
+[[layers.capability.llm.extensions]]
+plugin = "my-app"
+mode = "replace"
+required = true
+
+[[layers.capability.tools.extensions]]
+plugin = "my-app"
+mode = "add"
+required = true
+
+[layers.foundation.state_store]
+builtin = "sqlite"
 ```
 
 启动并运行：
 
 ```python
-with AgentKit(manifest="manifest.json", plugin=plugin,
+with AgentKit(manifest="manifest.toml", plugin=plugin,
               base="core/target/release/agent-kit").start() as kit:
     r = kit.run("起草一份部署规范", profile="writer", roles=["operator"])
     while r.suspended():                          # 写工具等审批
@@ -133,7 +154,7 @@ with AgentKit(manifest="manifest.json", plugin=plugin,
 ### 2.4 路径四：纯 Rust 嵌入（无 SDK）
 
 ```bash
-agent-kit run "your prompt" --manifest manifest.json --expect "关键词"
+agent-kit run "your prompt" --manifest manifest.toml --expect "关键词"
 ```
 
 `Runtime::build(&manifest, None, frontend)` 直接装配，适合嵌入既有 Rust 服务。

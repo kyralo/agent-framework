@@ -62,7 +62,7 @@ node dist/ops-agent-ts/src/ops-app.js
 src/ops-app.ts    # 主入口:构建插件+基座,引导灌库,跑任务,审批恢复循环
 src/ops-llm.ts    # LlmProvider:路由"模型决策"(真实产品中由提示词+真实模型承担)
 src/ops-tools.ts  # QueryAlertsTool(READ) / RunCommandTool(DANGEROUS → 引擎审批)
-manifest.json     # RBAC 角色表 / profiles / layers(rbac + sqlite)
+manifest.toml     # RBAC 角色表 / profiles / layers(rbac + sqlite)
 ```
 
 ## 语言差异提醒(踩过的坑)

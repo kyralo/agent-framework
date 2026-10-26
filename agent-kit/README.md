@@ -1,6 +1,6 @@
 # agent-kit
 
-Agent 骨架：**Rust 基座（各层 trait + 单个简单实例）** + **消息管线（私有协议）** + **Java 对外扩展层（SDK，同时是启动入口）**，由 `manifest.json` 能力清单把它们串起来。
+Agent 骨架：**Rust 基座（各层 trait + 单个简单实例）** + **消息管线（私有协议）** + **Java 对外扩展层（SDK，同时是启动入口）**，由 `manifest.toml` 能力清单把它们串起来。
 
 ## 进程模型：Java 是入口，Rust 是基座
 
@@ -24,7 +24,7 @@ Agent 骨架：**Rust 基座（各层 trait + 单个简单实例）** + **消息
 
 ```
 agent-kit/
-├── manifest.json            # 能力清单（示例：Java 替换 llm、新增 tools）
+├── manifest.toml            # 能力清单（示例：Java 替换 llm、新增 tools）
 ├── manifest.minimal.json    # 纯内置，无插件
 ├── manifest.py.json / manifest.ts.json   # Python / TypeScript 演示的清单
 ├── core/                    # Rust 基座
@@ -65,7 +65,7 @@ cd core && cargo test
 cargo run -- run "what time is it" --manifest ../manifest.minimal.json
 
 # 校验清单
-cargo run -- validate --manifest ../manifest.json
+cargo run -- validate --manifest ../manifest.toml
 
 # Java SDK 的单元与集成测试（JUnit 5，覆盖协议编解码、多路复用、取消、流式、控制连接）
 cd sdk-java && mvn test
@@ -98,19 +98,21 @@ cd sdk-java && mvn test
    }
    ```
 
-2. **在 manifest.json 注册**
+2. **在 manifest.toml 注册**
 
-   ```json
-   "capability": {
-     "llm": { "extensions": [ { "plugin": "my-plugin", "mode": "replace", "required": true, "fallback": "builtin" } ] }
-   }
-   ```
+   ```toml
+[layers.capability.llm.extensions]
+plugin = "my-plugin"
+mode = "replace"
+required = true
+fallback = "builtin"
+```
 
 3. **从 Java 入口启动**：`AgentKit` 拉起基座、接入扩展、下发任务
 
    ```java
    PluginRuntime plugin = PluginRuntime.builder("my-plugin").llm(new MyLlm()).tool(new MyTool()).build();
-   try (AgentKit kit = AgentKit.builder().manifest(Path.of("manifest.json")).plugin(plugin).start()) {
+   try (AgentKit kit = AgentKit.builder().manifest(Path.of("manifest.toml")).plugin(plugin).start()) {
        RunResult r = kit.run("hello");
        System.out.println(r.answer());
    }
@@ -118,7 +120,7 @@ cd sdk-java && mvn test
 
    基座可执行文件用 `.base(path)`、`-Dagentkit.base=...` 或环境变量 `AGENT_KIT_BASE` 指定。
 
-## 清单规则（`manifest.json`）
+## 清单规则（`manifest.toml`）
 
 | 规则 | 说明 |
 | --- | --- |

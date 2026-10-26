@@ -249,11 +249,29 @@ impl Manifest {
         let path = path.as_ref();
         let text = fs::read_to_string(path)
             .map_err(|e| AgentError::Manifest(format!("cannot read {}: {e}", path.display())))?;
-        Self::parse(&text)
+        // 主格式 TOML;按扩展名分派,扩展名缺失或非常规时按内容嗅探(首字符 '{' 即 JSON)。
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("toml") => Self::parse_toml(&text),
+            Some("json") => Self::parse(&text),
+            _ => Self::parse_any(&text),
+        }
     }
 
     pub fn parse(text: &str) -> Result<Manifest> {
         serde_json::from_str(text).map_err(|e| AgentError::Manifest(format!("invalid manifest.json: {e}")))
+    }
+
+    pub fn parse_toml(text: &str) -> Result<Manifest> {
+        toml::from_str(text).map_err(|e| AgentError::Manifest(format!("invalid manifest.toml: {e}")))
+    }
+
+    /// 无扩展名/未知扩展名时按内容嗅探:首个非空白字符是 '{' 视为 JSON,否则 TOML。
+    pub fn parse_any(text: &str) -> Result<Manifest> {
+        if text.trim_start().starts_with('{') {
+            Self::parse(text)
+        } else {
+            Self::parse_toml(text)
+        }
     }
 
     /// 取一个 profile；`default` 未声明时用缺省值，其他名字不存在则返回 `None`。
@@ -481,5 +499,104 @@ mod tests {
     #[test]
     fn unknown_field_is_rejected() {
         assert!(Manifest::parse(r#"{"manifest_version":1,"protocol_version":1,"oops":1}"#).is_err());
+    }
+
+    // ---- TOML 格式 ----
+
+    #[test]
+    fn toml_minimal_is_valid() {
+        let m = Manifest::parse_toml("manifest_version = 1\nprotocol_version = 1\n").unwrap();
+        m.validate().unwrap();
+        assert_eq!(m.profile("default").unwrap().max_steps, 8);
+    }
+
+    #[test]
+    fn toml_full_is_valid_and_checked() {
+        let text = r#"
+manifest_version = 1
+protocol_version = 1
+
+[limits]
+total_steps = 5
+max_depth = 2
+
+[roles.operator]
+allow = ["read", "write"]
+ask = ["dangerous"]
+
+[profiles.worker]
+max_steps = 3
+roles = ["operator"]
+
+[profiles.critic]
+system_prompt = "be strict"
+
+[profiles.worker.review]
+critic = "critic"
+
+[[layers.capability.llm.extensions]]
+plugin = "p"
+mode = "replace"
+required = true
+
+[layers.policy.permission]
+builtin = "rbac"
+"#;
+        let m = Manifest::parse_toml(text).unwrap();
+        m.validate().unwrap();
+        assert_eq!(m.limits.total_steps, 5);
+        assert_eq!(m.profile("worker").unwrap().max_steps, 3);
+        assert_eq!(m.roles["operator"].ask, vec!["dangerous"]);
+        let ext = &m.layers["capability"]["llm"].extensions[0];
+        assert_eq!(ext.plugin, "p");
+        assert_eq!(ext.mode, Mode::Replace);
+        assert!(ext.required);
+        assert_eq!(m.resolve("permission").builtin, "rbac");
+    }
+
+    #[test]
+    fn toml_rejects_unknown_module_and_bad_builtin() {
+        let text = r#"
+manifest_version = 1
+protocol_version = 1
+
+[[layers.capability.llm.extensions]]
+plugin = "p"
+mode = "replace"
+
+[layers.capability.nope]
+enabled = true
+
+[layers.policy.permission]
+builtin = "no_such_builtin"
+"#;
+        let msg = Manifest::parse_toml(text).unwrap().validate().unwrap_err().to_string();
+        assert!(msg.contains("unknown module"), "{msg}");
+        assert!(msg.contains("unknown builtin"), "{msg}");
+    }
+
+    #[test]
+    fn parse_any_sniffs_json_vs_toml() {
+        assert!(Manifest::parse_any(r#"{"manifest_version":1,"protocol_version":1}"#).is_ok());
+        assert!(Manifest::parse_any("manifest_version = 1\nprotocol_version = 1\n").is_ok());
+        assert!(Manifest::parse_any("manifest_version = 1\n").is_err()); // 缺 protocol_version
+    }
+
+    #[test]
+    fn load_dispatches_by_extension() {
+        let dir = std::env::temp_dir().join(format!("manifest-fmt-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml_path = dir.join("m.toml");
+        std::fs::write(&toml_path, "manifest_version = 1\nprotocol_version = 1\n").unwrap();
+        assert!(Manifest::load(&toml_path).is_ok());
+        // TOML 内容 + .json 扩展名:按扩展名走 JSON 解析,应失败
+        let json_path = dir.join("m.json");
+        std::fs::write(&json_path, "manifest_version = 1\nprotocol_version = 1\n").unwrap();
+        assert!(Manifest::load(&json_path).is_err());
+        // 无扩展名:嗅探为 TOML
+        let bare_path = dir.join("m");
+        std::fs::write(&bare_path, "manifest_version = 1\nprotocol_version = 1\n").unwrap();
+        assert!(Manifest::load(&bare_path).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

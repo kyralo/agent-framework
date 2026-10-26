@@ -15,7 +15,7 @@ Rust 基座与对外扩展层（各语言 SDK）之间的通信约定。协议�
 
 ## 传输与帧
 
-- TCP，基座监听（`serve` 的 `--listen`，缺省取 `manifest.json` 的 `pipeline.listen`），入口与插件主动连接。
+- TCP，基座监听（`serve` 的 `--listen`，缺省取 `manifest.toml` 的 `pipeline.listen`），入口与插件主动连接。
 - 每帧 = 4 字节大端无符号长度 + UTF-8 JSON（`Envelope`）。单帧上限 16 MiB。
 - 对端在帧边界关闭连接视为正常结束；帧中途断开是错误。
 

@@ -28,7 +28,7 @@ import java.nio.file.Path;
  */
 public final class OpsApp {
     public static void main(String[] args) throws Exception {
-        String manifest = arg(args, "--manifest", "manifest.json");
+        String manifest = arg(args, "--manifest", "manifest.toml");
         boolean deny = has(args, "--deny");   // 演示拒绝路径
 
         PluginRuntime plugin = PluginRuntime.builder("ops-agent")
