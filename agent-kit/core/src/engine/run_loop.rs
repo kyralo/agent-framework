@@ -7,6 +7,7 @@
 //! 循环本身不含策略：用哪个模型、怎么组装上下文、权限怎么判，都来自槽位。
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -15,6 +16,11 @@ use crate::engine::guard::{self, Budget, Verdict};
 use crate::engine::registry::assemble::Runtime;
 use crate::engine::state::new_id;
 use crate::error::{AgentError, Result};
+
+/// 当前 Unix 毫秒时间戳（超时预算与运行开始时间的落盘用）。
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
 
 /// 引擎内置的子运行工具名，保留给引擎。
 pub const DELEGATE: &str = "delegate";
@@ -69,7 +75,7 @@ fn delegate_spec() -> ToolSpec {
 }
 
 /// 工具索引模式阈值：超过此数自动降级为"只暴露名称+描述"（§4.4）。
-/// Cursor 实测 MCP 工具 token 消耗减少 46.9%。
+/// 外部参考：Cursor 公开分享该模式使其 MCP 工具 token 消耗减少 46.9%（未在本项目复测）。
 const TOOL_INDEX_THRESHOLD: usize = 20;
 
 /// 本次运行可见的工具：已注册的工具加上 `delegate`，按 profile 白名单过滤，
@@ -152,6 +158,7 @@ pub fn start(rt: &Runtime, req: RunRequest) -> Result<RunState> {
         roles,
         todos: vec![],
         revisions: 0,
+        started_at_ms: now_ms(),
         failure: None,
     };
     rt.metrics.runs_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -223,8 +230,22 @@ pub fn resume(rt: &Runtime, token: &str, approve: bool) -> Result<RunState> {
     }
     rt.state.save(&state)?;
 
-    // 预算不随检查点保存：恢复后按"总步数减去已用步数"重新计算。
-    let budget = Budget::new(rt.limits.total_steps.saturating_sub(state.steps), rt.limits.run_timeout_ms);
+    // 预算不随检查点保存：步数按"总步数减去已用步数"重新计算；
+    // 时限按检查点里的开始时间扣掉已流逝的部分（旧检查点无 started_at_ms 时不限时）——
+    // 否则一次恢复就重新拿到完整的 run_timeout_ms，总时限形同虚设。
+    let remaining_ms = if rt.limits.run_timeout_ms > 0 && state.started_at_ms > 0 {
+        let elapsed = now_ms().saturating_sub(state.started_at_ms);
+        if elapsed >= rt.limits.run_timeout_ms {
+            return Err(AgentError::Stopped(format!(
+                "run '{}' exceeded its time budget ({} ms) and cannot be resumed",
+                state.run_id, rt.limits.run_timeout_ms
+            )));
+        }
+        rt.limits.run_timeout_ms - elapsed
+    } else {
+        rt.limits.run_timeout_ms
+    };
+    let budget = Budget::new(rt.limits.total_steps.saturating_sub(state.steps), remaining_ms);
     drive(rt, &mut state, &budget)?;
     Ok(state)
 }
@@ -279,22 +300,29 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                 // Agent 状态栏（§2.6）：作为最后一条消息追加（不改已有前缀，KV Cache 友好），
                 // 每步生成、零模型调用成本。
                 // 优先带任务目标的组装(上下文感知压缩需要"为什么压缩"——run 的 input 即查询意图);
-                // 非 layered 实现走普通 assemble。
+                // 非 layered 实现走普通 assemble。组装失败 = 该 run 失败(required 扩展的
+                // fail-closed 语义在这里落地)。
                 let assembled = if let Some(ta) = rt.task_context.as_ref() {
-                    ta.assemble_for_task(
+                    match ta.assemble_for_task(
                         profile.system_prompt.as_deref(),
                         &state.messages,
                         &notes,
                         ctx_budget,
                         &state.input,
-                    )
+                    ) {
+                        Ok(a) => a,
+                        Err(e) => return fail(rt, state, e),
+                    }
                 } else {
-                    rt.context.assemble(
+                    match rt.context.assemble(
                         profile.system_prompt.as_deref(),
                         &state.messages,
                         &notes,
                         ctx_budget,
-                    )
+                    ) {
+                        Ok(a) => a,
+                        Err(e) => return fail(rt, state, e),
+                    }
                 };
                 if assembled.compressed() {
                     if !assembled.dropped.is_empty() {
@@ -532,6 +560,35 @@ enum Exec {
     Delegate,
 }
 
+/// 本地工具的硬超时：`ToolSpec.timeout_ms` 对远程工具本就由引擎强制（断开等待），
+/// 这里让本地实现（含 MCP stdio 工具）也受同一约束——否则一个阻塞的工具调用
+/// 会让整棵运行树永久挂起，`run_timeout_ms` 只能在下一个步骤边界才检查到。
+///
+/// 实现：独立线程执行 invoke，父线程 `recv_timeout` 等待。同步 trait 没有抢占式取消，
+/// 超时后卡死的线程被放弃（channel 断开、线程随进程退出回收），换取 run 继续推进。
+/// `timeout_ms == 0` 仍表示不限时。
+fn invoke_with_timeout(tool: &Arc<dyn Tool>, ctx: &CallCtx, args: &Value) -> ToolResult {
+    let spec = tool.spec();
+    if spec.timeout_ms == 0 {
+        return tool.invoke(ctx, args).unwrap_or_else(|e| ToolResult::error(e.to_string()));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tool = tool.clone();
+    let ctx = ctx.clone();
+    let args = args.clone();
+    let name = spec.name.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(tool.invoke(&ctx, &args).unwrap_or_else(|e| ToolResult::error(e.to_string())));
+    });
+    match rx.recv_timeout(Duration::from_millis(spec.timeout_ms)) {
+        Ok(result) => result,
+        Err(_) => ToolResult::error(format!(
+            "tool '{}' timed out after {} ms (spec.timeout_ms)",
+            name, spec.timeout_ms
+        )),
+    }
+}
+
 fn precheck(rt: &Runtime, state: &RunState, call: &ToolCall, ctx: &CallCtx) -> Prepared {
     let profile = match rt.profile(&state.profile) {
         Ok(p) => p,
@@ -595,7 +652,7 @@ fn flush_parallel(
     if batch.is_empty() { return; }
     let execute = |call: &ToolCall, ctx: &CallCtx, exec: &Exec| -> ToolResult {
         match exec {
-            Exec::Tool(tool) => tool.invoke(ctx, &call.arguments).unwrap_or_else(|e| ToolResult::error(e.to_string())),
+            Exec::Tool(tool) => invoke_with_timeout(tool, ctx, &call.arguments),
             Exec::Delegate => delegate(rt, state, budget, call),
         }
     };
@@ -659,7 +716,7 @@ fn run_tool_batch(rt: &Runtime, state: &RunState, budget: &Budget, start: usize)
                     batch.push((call, ctx, Exec::Tool(tool)));
                 } else {
                     flush_parallel(rt, state, budget, &mut batch, &mut results);
-                    let result = tool.invoke(&ctx, &call.arguments).unwrap_or_else(|e| ToolResult::error(e.to_string()));
+                    let result = invoke_with_timeout(&tool, &ctx, &call.arguments);
                     finish_call(rt, &ctx, &call, &result);
                     results.push((call.id.clone(), result));
                 }

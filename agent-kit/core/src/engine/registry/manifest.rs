@@ -62,11 +62,15 @@ pub struct ModuleConfig {
     pub builtin: Option<String>,
     #[serde(default)]
     pub extensions: Vec<ExtensionConfig>,
+    /// context 槽位专用：layered 内置的摘要器选择——`echo`(默认,确定性)或
+    /// `llm`(经当前模型层真实摘要)。其他槽位忽略。
+    #[serde(default)]
+    pub summarizer: Option<String>,
 }
 
 impl Default for ModuleConfig {
     fn default() -> Self {
-        ModuleConfig { enabled: true, builtin: None, extensions: vec![] }
+        ModuleConfig { enabled: true, builtin: None, extensions: vec![], summarizer: None }
     }
 }
 
@@ -242,6 +246,7 @@ pub struct Resolved {
     pub enabled: bool,
     pub builtin: String,
     pub extensions: Vec<ExtensionConfig>,
+    pub summarizer: Option<String>,
 }
 
 impl Manifest {
@@ -296,6 +301,7 @@ impl Manifest {
             enabled: cfg.enabled,
             builtin: cfg.builtin.unwrap_or_else(|| def.builtins[0].to_string()),
             extensions: cfg.extensions,
+            summarizer: cfg.summarizer,
         }
     }
 
@@ -310,6 +316,12 @@ impl Manifest {
                 for ext in &cfg.extensions {
                     let e = out.entry(ext.plugin.clone()).or_insert(false);
                     *e = *e || ext.required;
+                    // 降级链节点（fallback_to）不占槽位、不要求声明在 extensions——
+                    // 单实现基数不允许在本槽追加声明。它们作为可选插件参与接入等待：
+                    // 拼错的名字会在 wait_for 超时日志里现形，而不是静默从链上消失。
+                    for fb in &ext.fallback_to {
+                        out.entry(fb.clone()).or_insert(false);
+                    }
                 }
             }
         }
@@ -379,6 +391,13 @@ impl Manifest {
                         ));
                     }
                 }
+                if let Some(sum) = &cfg.summarizer {
+                    if name != "context" {
+                        errs.push(format!("{layer}.{name}: 'summarizer' is a context-slot option"));
+                    } else if sum != "echo" && sum != "llm" {
+                        errs.push(format!("{layer}.{name}: unknown summarizer '{sum}' (available: echo, llm)"));
+                    }
+                }
                 if !cfg.enabled && !def.optional {
                     errs.push(format!("{layer}.{name} is required and cannot be disabled"));
                 }
@@ -389,7 +408,10 @@ impl Manifest {
                     errs.push(format!("{layer}.{name} has extensions but is disabled"));
                 }
                 if !def.wired {
-                    errs.push(format!("{layer}.{name}: the pipeline does not support extensions for this module yet"));
+                    errs.push(format!(
+                        "{layer}.{name}: extensions are not supported for this slot yet (pipeline not wired). Configure a builtin instead (available: {}); pipeline extension support is on the roadmap",
+                        def.builtins.join("/")
+                    ));
                 }
                 if def.cardinality == Cardinality::Single && cfg.extensions.len() > 1 {
                     errs.push(format!("{layer}.{name} is a single-implementation slot, got {} extensions", cfg.extensions.len()));
@@ -404,16 +426,11 @@ impl Manifest {
                     }
                     if !seen.insert(ext.plugin.clone()) {
                         errs.push(format!("{layer}.{name}: plugin '{}' registered twice", ext.plugin));
-                        // fallback_to 的插件不占 llm 槽位(单实现基数)——但必须能被管线握手,
-                        // 即出现在任一槽位的 extensions 中(通常就是本槽的后续声明)或即为本插件自身。
-                        for fb in &ext.fallback_to {
-                            let declared = self.layers.values()
-                                .any(|mods| mods.values().any(|m| m.extensions.iter().any(|e| &e.plugin == fb)));
-                            if !declared && fb != &ext.plugin {
-                                errs.push(format!("{layer}.{name}: fallback_to '{}' is not declared in any slot's extensions", fb));
-                            }
-                        }
                     }
+                    // fallback_to 的插件不占槽位（单实现基数不允许在本槽追加声明），
+                    // 校验不要求它们出现在 extensions：握手按 in_fallback_chain 放行，
+                    // declared_plugins() 把它们列为可选插件参与接入等待——拼错的名字
+                    // 会在 wait_for 超时日志里现形，而不是静默从降级链上消失。
                 }
             }
         }
@@ -459,9 +476,51 @@ mod tests {
     }
 
     #[test]
-    fn unwired_slot_extension_is_rejected() {
-        let l = r#"{"capability":{"memory":{"extensions":[{"plugin":"p","mode":"replace"}]}}}"#;
-        assert!(with(l).unwrap_err().to_string().contains("does not support extensions"));
+    fn extension_on_every_wired_slot_is_accepted() {
+        // 11 个槽位扩展全部接通(含 state_store 检查点转发);wired 校验分支保留为防御。
+        assert!(!crate::slots::SLOTS.iter().any(|d| !d.wired), "存在 wired=false 的槽位而校验分支仍存活——新增槽位请同步接通或更新本测试");
+        // 除 state_store 外全部槽位的扩展声明都应通过校验(接通语义与校验对齐)。
+        let l = r#"{
+            "capability": {
+                "llm": {"extensions":[{"plugin":"p","mode":"replace"}]},
+                "tools": {"extensions":[{"plugin":"p","mode":"add"}]},
+                "context": {"extensions":[{"plugin":"p","mode":"replace"}]},
+                "memory": {"extensions":[{"plugin":"p","mode":"replace"}]},
+                "planner": {"extensions":[{"plugin":"p","mode":"replace"}]}
+            },
+            "policy": {
+                "permission": {"extensions":[{"plugin":"p","mode":"replace"}]},
+                "hooks": {"extensions":[{"plugin":"p","mode":"intercept"}]},
+                "tracer": {"extensions":[{"plugin":"p","mode":"replace"}]},
+                "evals": {"extensions":[{"plugin":"p","mode":"replace"}]}
+            },
+            "foundation": {
+                "sandbox": {"extensions":[{"plugin":"p","mode":"replace"}]},
+                "state_store": {"extensions":[{"plugin":"p","mode":"replace"}]}
+            }
+        }"#;
+        assert!(with(l).is_ok());
+    }
+
+    #[test]
+    fn fallback_chain_node_needs_no_extension_declaration() {
+        // 降级链节点不占单实现槽位，也不要求声明在任何槽位的 extensions——
+        // 文档示例（openai → anthropic → ollama-local）本就无法满足"声明过"这条校验，
+        // 旧校验误嵌在重复注册分支里才让矛盾没暴露。现在：合法，且参与接入等待。
+        let l = r#"{"capability":{"llm":{"extensions":[{"plugin":"p","mode":"replace","required":true,"fallback_to":["q","r"]}]}}}"#;
+        assert!(with(l).is_ok());
+        let m = Manifest::parse(&BASE.replace("{LAYERS}", l)).unwrap();
+        let plugins = m.declared_plugins();
+        assert!(*plugins.get("p").expect("main plugin in declared_plugins"), "主插件必选");
+        assert!(!*plugins.get("q").expect("chain node in declared_plugins"), "链上插件是可选的");
+        assert!(plugins.contains_key("r"));
+    }
+
+    #[test]
+    fn duplicate_extension_on_single_slot_is_still_rejected() {
+        // 链上插件不占基数，但真正的重复注册仍然报错。
+        let l = r#"{"capability":{"llm":{"extensions":[{"plugin":"p","mode":"replace"},{"plugin":"p","mode":"replace"}]}}}"#;
+        assert!(with(l).unwrap_err().to_string().contains("registered twice"));
     }
 
     #[test]

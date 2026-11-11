@@ -91,6 +91,10 @@ while i < msgs.len() && over1 {
 
 ### 层 C:上下文感知 LLM 摘要(§2.7.4 策略四)
 
+> ⚠️ 现状:机制(触发条件/防重复/熔断/整体替换)已实现,但装配默认接的是 `EchoSummarizer` 占位
+> (抽取每段首行,零 LLM 调用——`defaults/context.rs`)。真实 LLM 摘要器(经管线调主模型)在路线图;
+> 生产依赖此层压缩前先接真实 Summarizer。
+
 ```rust
 // 只在层 A/B 后仍超预算时触发
 if let Some((summary, count)) = self.summarize_old_turns(task_query, &msgs) {

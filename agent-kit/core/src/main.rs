@@ -10,13 +10,18 @@ use agent_kit::manifest::Manifest;
 use agent_kit::pipeline::PipelineServer;
 use agent_kit::runtime::Runtime;
 
+mod eval_cli;
+
 const USAGE: &str = "usage:
   agent-kit validate [--manifest manifest.json]
   agent-kit run \"<prompt>\" [--manifest manifest.json] [--expect <substring>]
   agent-kit serve [--manifest manifest.json] [--listen host:port] [--exit-on-stdin-eof] [--log-format json]
   agent-kit inspect [--manifest manifest.json] [--session <id>] [--run <id>]
+  agent-kit attribute [--run <id>]
+  agent-kit eval --task-set tasks.json [--k 5] [--manifest manifest.json] [--approve] [--state-dir dir] [--json]
     serve: launched by an entry process. Prints AGENT_KIT_READY <addr> on stdout.
     inspect: view sessions, runs, and event streams.
+    eval: run each task k times; report Pass@k / Pass^k / avg steps / total tokens.
     env AGENT_KIT_TOKEN, if set, must be presented by every connection.
     env AGENT_KIT_LOG_FORMAT=json for structured logging.";
 
@@ -70,6 +75,19 @@ fn real_main() -> Result<()> {
                 .filter(|a| !a.starts_with("--"))
                 .ok_or_else(|| AgentError::Manifest(USAGE.to_string()))?;
             run(manifest_path, prompt, flag(&args, "--expect"))
+        }
+        Some("eval") => {
+            let task_set = flag(&args, "--task-set").unwrap_or("");
+            if task_set.is_empty() {
+                return Err(AgentError::Manifest("eval requires --task-set <tasks.json>".to_string()));
+            }
+            let k: u32 = flag(&args, "--k").and_then(|s| s.parse().ok()).unwrap_or(1);
+            let opts = eval_cli::EvalOpts {
+                approve: args.iter().any(|a| a == "--approve"),
+                state_dir: flag(&args, "--state-dir").map(String::from),
+                json: args.iter().any(|a| a == "--json"),
+            };
+            eval_cli::run(manifest_path, task_set, k, opts)
         }
         _ => Err(AgentError::Manifest(USAGE.to_string())),
     }

@@ -171,22 +171,22 @@ agent-kit run "your prompt" --manifest manifest.toml --expect "关键词"
 | 用户记忆 | `memory_write/read` | `AGENT_KIT_MEMORY=on`；四格式（simple/enhanced/json_card/advanced 含实体消歧） |
 | Skills | `skill_load` + 目录常驻 | `AGENT_KIT_SKILLS_DIR=skills`；SKILL.md frontmatter 常驻，正文按需加载 |
 | 大结果 | 溢盘 + `read_reference` | 超过 `result_ref_bytes` 自动落盘转引用 |
-| 上下文压缩 | 分层管线（`layered`）| 超 `context_budget` 依次：噪声直接删除 → 截断旧工具结果 → 上下文感知 LLM 摘要（带查询意图 + `[COMPRESSED]` 防重复 + 连续失败熔断）→ 滚动窗口；丢弃段溢盘进 notes；`ContextAssembler`/`TaskAwareAssembler` 槽位可替换 |
+| 上下文压缩 | 分层管线（`layered`）| 超 `context_budget` 依次：噪声直接删除 → 截断旧工具结果 → 上下文感知 LLM 摘要（带查询意图 + `[COMPRESSED]` 防重复 + 连续失败熔断）→ 滚动窗口；丢弃段溢盘进 notes（`ContextAssembler` 槽位经清单选内置实现；管线扩展在路线图） |
 | 状态栏 | `LlmRequest.status_bar` | 每步自动注入（步数/预算/工具计数/时间），独立字段不破坏增量与缓存 |
 
 ## 4. 可选 SPI（契约已定义，按需实现）
 
-| 接口 | 槽位/模式 | 说明 |
-|---|---|---|
-| `LlmProvider` | llm / replace | 模型层（必选其一：适配器或自实现） |
-| `Tool` | tools / add | 工具（多实现并存） |
-| `ContextAssembler` | context / replace | 上下文组装策略（默认 budget） |
-| `Planner` | planner / replace | 任务分解（默认 noop；>1 步自动种子化待办板） |
-| `PermissionPolicy` | permission / replace | 权限（默认 read_only；清单选 rbac 启用角色表） |
-| `Hook` | hooks / intercept | 工具调用前后拦截（审计/格式化/阻断） |
-| `Tracer` / `Evaluator` / `StateStore` / `Sandbox` / `MemoryStore` | 各槽位 | 追踪/评测/持久化/沙箱/记忆 |
+| 接口 | 槽位/模式 | 管线 | 说明 |
+|---|---|---|---|
+| `LlmProvider` | llm / replace | ✅ | 模型层（必选其一：适配器或自实现） |
+| `Tool` | tools / add | ✅ | 工具（多实现并存） |
+| `PermissionPolicy` | permission / replace | ✅ | 权限（默认 read_only；清单选 rbac 启用角色表）；fail-closed |
+| `Hook` | hooks / intercept | ✅ | 工具调用前后拦截（审计/格式化/阻断）；fail-open |
+| `ContextAssembler` | context / replace | ✅ | 上下文组装策略（默认 budget；fail-open 回退内置组装器） |
+| `Planner` | planner / replace | ✅ | 任务分解（默认 noop；>1 步自动种子化待办板；错误透传） |
+| `Tracer` / `Evaluator` / `Sandbox` / `MemoryStore` / `StateStore` | 各槽位 | ✅ | 追踪（fail-open）/ 评测（fail-closed）/ 沙箱（经 `run_command`）/ 记忆 / 检查点（不透明 JSON） |
 
-管线已接通 `llm` 与 `tools`；其余槽位经进程内 Rust 实现生效（Java/Python/TS 的 SPI 接口已定义，管线接通在路线图）。
+管线已接通**全部 11 个槽位**。`required: true` 对所有槽位生效：声明扩展的插件未接入时装配失败，而不是静默降级到内置。
 
 ## 5. 配置参考
 
@@ -212,12 +212,25 @@ agent-kit run "your prompt" --manifest manifest.toml --expect "关键词"
 agent-kit validate --manifest m.json        # 清单校验
 agent-kit serve  --manifest m.json --listen 0.0.0.0:7878 [--exit-on-stdin-eof]
 agent-kit run    "prompt" --manifest m.json --expect "子串"
-agent-kit eval   --task-set tasks.json --k 5 --manifest m.json   # Pass@k / Pass^k
+agent-kit eval   --task-set tasks.json --k 5 --manifest manifest.eval.json   # Pass@k / Pass^k
 agent-kit attribute --run <run_id> --manifest m.json            # 失败归因（首个偏离步骤）
 agent-kit inspect [--session <id>] [--run <id>]
 ```
 
-任务集格式（eval）：`[{"name": "...", "input": "...", "expect": "子串|exact:全等", "profile": "default"}]`
+eval 的装配语义与 `run` 完全一致：清单声明了扩展才起管线等待接入；required 插件缺失 → 装配失败；
+optional 缺失 → 降级内置并打覆盖面 WARNING——此时评的是内置降级，结果不代表你配置的模型/工具（评测插件 Agent 请让插件先接入，或走入口侧 SDK 评测）。旗标：`--approve` 自动批准写类审批（跑批必备，否则非 TTY 下一律拒绝）、`--state-dir <dir>` 隔离状态目录（勿写入生产库）、`--json` 单条 JSON 汇总到 stdout（进度在 stderr，CI 可解析）。
+
+任务集格式（eval，`{"tasks":[...]}` 或顶层裸数组均可；`name`/`profile` 可选）：
+
+```json
+{ "tasks": [
+    { "name": "时钟", "input": "what time is it", "expect": "starts:tool result: unix_time=" },
+    { "name": "精确", "input": "hello", "expect": "exact:echo: hello", "profile": "worker" },
+    { "name": "开放", "input": "写一首诗", "expect": "judge:必须是五言绝句格式" }
+] }
+```
+
+`expect` 前缀：`contains:`（缺省）/ `exact:` / `starts:` / `ends:` 走内置规则判分；`judge:<评判标准>` 走 LLM-as-judge——经当前模型层判 PASS/FAIL（严格口径：回答不以 PASS 开头即 FAIL），echo 内置模型下开放式任务无法通过，属预期。汇总输出 Pass@k（k 次中任一通过）/ Pass^k（k 次全部通过）/ 平均步数 / 总 tokens。
 
 ### Docker
 

@@ -126,7 +126,7 @@ fallback = "builtin"
 | --- | --- |
 | 分层与模块 | `layers.<layer>.<module>`，层名与模块名见 `core/src/slots.rs` |
 | 启用 | `enabled` 默认 `true`；只有可选模块（memory、planner、sandbox、tracer、hooks、evals）可关闭 |
-| 内置实例 | `builtin` 选内置实现（如 context 的 `simple`/`budget`、state_store 的 `in_memory`/`file`、sandbox 的 `deny`/`local`），缺省取槽位表第一个；全部接口与内置实现见 [docs/interfaces.md](docs/interfaces.md) |
+| 内置实例 | `builtin` 选内置实现（如 context 的 `simple`/`budget`、state_store 的 `in_memory`/`file`、sandbox 的 `deny`/`local`），缺省取槽位表第一个；全部接口与内置实现见 [docs/reference/interfaces.md](docs/reference/interfaces.md) |
 | 扩展模式 | `replace`（单实现槽位）、`add`（多实现槽位，如 tools）、`intercept`（hooks） |
 | 冲突 | 单实现槽位注册多个扩展 → 启动校验报错；多实现槽位工具重名 → 装配报错 |
 | 降级 | `fallback: builtin`（默认）或 `fail`；`required: true` 表示插件必须在入口接入时已连上，否则控制连接握手失败 |
@@ -137,12 +137,12 @@ fallback = "builtin"
 
 每个功能模块都有可实际使用的 Rust 内置实现，扩展不可用时按清单降级到它们：
 
-- `context: budget` 带字符预算的两级压缩（截断旧工具结果 → 滚动窗口）；`state_store: file` 检查点落盘、基座重启可恢复；`sandbox: local` 本机执行（超时与输出上限，非隔离，默认仍是 `deny`）；评测支持 `exact:`/`starts:`/`ends:` 规则前缀；记忆有遗忘上限；CLI 审批在终端问 y/n（`PromptFrontend`）。
+- `context: budget` 带字符预算的两级压缩（截断旧工具结果 → 滚动窗口）；`state_store: file` 检查点落盘、基座重启可恢复；`sandbox: local` 本机执行能力（超时与输出上限，非隔离，默认仍是 `deny`；**注意：引擎目前没有任何执行路径调用沙箱，见"已知限制"**）；评测支持 `exact:`/`starts:`/`ends:` 规则前缀；记忆有遗忘上限；CLI 审批在终端问 y/n（`PromptFrontend`）。
 - 可调环境变量：`AGENT_KIT_CONTEXT_BUDGET`（默认 24000 字符）、`AGENT_KIT_STATE_DIR`（默认 `./.agent-kit-state`）、`AGENT_KIT_SANDBOX_TIMEOUT_MS`（默认 10000）。
 
 ## 当前接通范围与已知限制
 
-- **管线已接通**：`llm`（replace）、`tools`（add）。其余槽位在 Rust 有 trait + 内置实例，Java 有 `spi` 接口，但注册扩展会被拒绝（`wired: false`）。
+- **管线已接通**：全部 11 个槽位——`llm`（replace）、`tools`（add）、`permission`（replace，fail-closed）、`hooks`（intercept，fail-open）、`context`（replace，fail-open 回退内置组装器）、`memory` / `planner` / `state_store`（replace，错误透传——检查点保存失败使该 run Failed）、`tracer`（replace，fail-open）、`evals`（replace，fail-closed）、`sandbox`（replace，`local`/扩展注册 `run_command`）。三语言 SDK 已支持全部槽位的实现注册（state_store 以不透明 JSON 透传）。
 - **多路复用与增量历史**：插件在握手时声明 `capabilities.multiplex` 与 `max_in_flight` 即可同连接并发处理多个请求；声明 `capabilities.incremental_history` 后 llm 请求按"基准 id + 后缀"发送（每步线上字节 O(新增) 而非 O(全部历史)，SDK 缓存透明重建，miss 自动全量重发）；未声明的旧插件自动退回旧语义。内核超时后向声明了 `capabilities.cancel` 的插件发 `cancel` 帧，插件侧 `CallContext.cancelled()` 可提前退出。
 - **流式 + 实时推送**：模型层声明 `streaming()` 后可经 `DeltaEmitter` 发 `llm.delta` 增量事件；未声明的实现自动退化为"一次完整增量"。控制连接把每个事件作为 `event` 帧实时推给入口（等待 run 期间即可看到增量），响应里仍带完整集合。
 - **并行执行**：同一步内的只读工具与 `delegate` 子运行按 `limits.parallel_tools` 并行（权限与 hooks 前置检查保持顺序），写类工具串行作批次边界，结果按调用顺序写回。
@@ -152,6 +152,7 @@ fallback = "builtin"
 - **token 成本**：工具结果超过 `limits.result_ref_bytes`（缺省 64 KiB）即溢盘为引用，历史留摘要、模型经内置 `read_reference` 按需读取；上下文组装按 `limits.context_budget`（缺省 24000 字符）两级压缩并发布 `context_compressed` 事件。检查点的 file 后端按消息级增量追加（每步 O(新增) 而非 O(全部历史)）。
 - 没有心跳与断线重连；管线增量历史传输与大负载二进制编码未做。
 - 入口的任务串行：控制连接上同一时刻只有一个在途任务（事件本身已实时推送）。
+- **沙箱只覆盖 `run_command`**：`sandbox.builtin = "local"` 显式配置后注册内置 `run_command`（唯一的命令执行入口，超时强杀 + 输出上限，非隔离；Dangerous 副作用走权限审批）；`deny`（默认）不注册——默认清单没有命令执行能力。内置文件/coding 工具不经沙箱（受 RBAC/审批管控）。本地与 MCP 工具受各自 `ToolSpec.timeout_ms` 硬超时约束：超时返回错误结果、运行继续（同步 trait 无抢占式取消，卡死的调用线程被放弃）。
 - 基座与入口走本机回环 TCP，用随机口令防止其他本机进程接入；没有加密，也不适用于跨机部署。
 - 基座二进制的分发（按平台打进 jar、版本校验）尚未做，目前由使用者指定路径。
 - 会话状态在内核；检查点默认在内存，清单选 `state_store: file` 后跨重启持久化（仍是整状态追加，不是增量快照）。

@@ -1200,3 +1200,261 @@ fn memory_hook_blocks_engine_memory_write() {
     let notes = rt.memory.as_ref().unwrap().recall("answer").unwrap();
     assert!(notes.is_empty(), "被 hook 拒绝的记忆不应落库: {notes:?}");
 }
+
+// ---------------------------------------------------------------- 装配语义与硬超时
+
+#[test]
+fn required_permission_extension_without_plugin_fails_assembly() {
+    // 权限扩展声明了 required 但插件没接入 → 装配失败，而不是静默降级到内置策略。
+    let m = manifest(
+        r#""layers":{"policy":{"permission":{"extensions":[{"plugin":"perm","mode":"replace","required":true}]}}}"#,
+    );
+    let err = match Runtime::build(&m, None, Arc::new(CliFrontend)) {
+        Err(e) => e,
+        Ok(_) => panic!("assembly must fail when a required permission extension is missing"),
+    };
+    assert!(err.to_string().contains("not connected for slot 'permission'"), "{err}");
+}
+
+#[test]
+fn optional_permission_extension_without_plugin_falls_back_to_builtin() {
+    // 未声明 required（fallback=builtin）→ 记录日志并降级，运行仍可用。
+    let m = manifest(
+        r#""layers":{"policy":{"permission":{"builtin":"rbac","extensions":[{"plugin":"perm","mode":"replace"}]}}}"#,
+    );
+    let rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    let st = rt.run("hello").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("echo: hello"));
+}
+
+#[test]
+fn required_hook_extension_without_plugin_fails_assembly() {
+    // hooks 扩展同样遵守 required/fallback 语义（此前是静默跳过）。
+    let m = manifest(
+        r#""layers":{"policy":{"hooks":{"extensions":[{"plugin":"audit","mode":"intercept","required":true}]}}}"#,
+    );
+    let err = match Runtime::build(&m, None, Arc::new(CliFrontend)) {
+        Err(e) => e,
+        Ok(_) => panic!("assembly must fail when a required hook extension is missing"),
+    };
+    assert!(err.to_string().contains("not connected for slot 'hooks'"), "{err}");
+}
+
+/// 永远不返回的工具：验证 `ToolSpec.timeout_ms` 对本地实现也是硬约束。
+struct HangingTool;
+
+impl Tool for HangingTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "hang".into(),
+            description: String::new(),
+            parameters: json!({"type": "object"}),
+            side_effect: SideEffect::Read,
+            timeout_ms: 150,
+        }
+    }
+
+    fn invoke(&self, _ctx: &CallCtx, _args: &serde_json::Value) -> agent_kit::error::Result<ToolResult> {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        Ok(ToolResult::ok("never"))
+    }
+}
+
+#[test]
+fn local_tool_timeout_returns_error_and_the_run_continues() {
+    // 之前本地工具是同步 invoke：一个阻塞的工具 = run 永久挂起。
+    // 现在超时返回错误结果，运行继续推进到最终答案。
+    let mut rt = builtin("");
+    rt.tools.register(Arc::new(HangingTool)).unwrap();
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("t1", "hang", json!({}))]),
+        Message::assistant("recovered"),
+    ]);
+    let st = rt.run("go").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("recovered"));
+    let tool_msg = st
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("t1"))
+        .expect("tool result message must exist");
+    assert!(tool_msg.content.contains("timed out"), "{:?}", tool_msg.content);
+    assert!(matches!(st.status, RunStatus::Finished));
+}
+
+#[test]
+fn resume_after_run_deadline_is_rejected() {
+    // run_timeout_ms 按检查点里的 started_at_ms 扣除已流逝时间：
+    // 挂起超过时限的运行不能靠 resume 把整个时限重新拿一遍。
+    let rt = builtin(r#""limits":{"run_timeout_ms":1000}"#);
+    let started_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        - 10_000;
+    let state = RunState {
+        run_id: "r-deadline".into(),
+        parent_run_id: None,
+        session_id: "s-deadline".into(),
+        profile: "default".into(),
+        depth: 0,
+        input: "go".into(),
+        messages: vec![Message::user("go")],
+        notes: vec![],
+        steps: 1,
+        cursor: Cursor::RunTools { next: 0 },
+        status: RunStatus::Suspended,
+        pending_calls: vec![call("t1", "clock", json!({}))],
+        answer: None,
+        suspended: Some(Suspension { reason: "approval".into(), call_id: "t1".into(), tool: "clock".into(), nonce: "n1".into() }),
+        approved_call: None,
+        roles: vec![],
+        todos: vec![],
+        revisions: 0,
+        started_at_ms: started_at,
+        failure: None,
+    };
+    rt.state.save(&state).unwrap();
+    let err = run_loop::resume(&rt, "r-deadline:n1", true).unwrap_err();
+    assert!(err.to_string().contains("cannot be resumed"), "{err}");
+}
+
+// ---------------------------------------------------------------- 记忆工具的 Model 路径 hook
+
+/// 只拦 Model 来源的写入（隐私策略示例）。
+struct BlockModelMemoryWrites;
+impl Hook for BlockModelMemoryWrites {
+    fn name(&self) -> &str { "block-model-memory-writes" }
+    fn on_memory_write(&self, _ctx: &CallCtx, source: MemorySource, _k: &str, _v: &str) -> agent_kit::error::Result<()> {
+        match source {
+            MemorySource::Model => Err(AgentError::Tool("privacy policy".into())),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// 出站读取全量脱敏（租户过滤示例）。
+struct RedactMemoryReads;
+impl Hook for RedactMemoryReads {
+    fn name(&self) -> &str { "redact-memory-reads" }
+    fn on_memory_read(&self, _ctx: &CallCtx, _query: &str, results: &mut Vec<String>) {
+        results.clear();
+    }
+}
+
+fn mem_tool_ctx() -> CallCtx {
+    CallCtx { session_id: "s".into(), run_id: "r".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] }
+}
+
+#[test]
+fn memory_write_tool_applies_model_source_hooks() {
+    use agent_kit::engine::memory::{HybridMemoryStore, MemoryWriteTool};
+    let dir = std::env::temp_dir().join(format!("agent-kit-memtool-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let store = Arc::new(HybridMemoryStore::new(&dir).unwrap());
+    let args = json!({"format":"simple_note","key":"email","value":"a@b.c"});
+
+    // 有 hook:Model 来源被拒,不落库
+    let tool = MemoryWriteTool::with_hooks(store.clone(), vec![Arc::new(BlockModelMemoryWrites)]);
+    let r = tool.invoke(&mem_tool_ctx(), &args).unwrap();
+    assert!(r.is_error, "{:?}", r.content);
+    assert!(r.content.contains("blocked by memory policy hook"), "{}", r.content);
+
+    // 无 hook:照常写入(对照组——证明装配期注入与否决定 Model 路径是否受控)
+    let plain = MemoryWriteTool::new(store);
+    let r2 = plain.invoke(&mem_tool_ctx(), &args).unwrap();
+    assert!(!r2.is_error, "{}", r2.content);
+}
+
+#[test]
+fn memory_read_tool_applies_outbound_hooks() {
+    use agent_kit::engine::memory::{HybridMemoryStore, MemoryReadTool, MemoryWriteTool};
+    let dir = std::env::temp_dir().join(format!("agent-kit-memread-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let store = Arc::new(HybridMemoryStore::new(&dir).unwrap());
+    MemoryWriteTool::new(store.clone())
+        .invoke(&mem_tool_ctx(), &json!({"format":"simple_note","key":"email","value":"a@b.c"}))
+        .unwrap();
+
+    // 无 hook:能读到
+    let plain = MemoryReadTool::new(store.clone());
+    let r = plain.invoke(&mem_tool_ctx(), &json!({"query":"email"})).unwrap();
+    assert!(r.content.contains("email"), "{}", r.content);
+
+    // 有 hook:出站被脱敏清空
+    let guarded = MemoryReadTool::with_hooks(store, vec![Arc::new(RedactMemoryReads)]);
+    let r2 = guarded.invoke(&mem_tool_ctx(), &json!({"query":"email"})).unwrap();
+    assert_eq!(r2.content, "no matching memories found");
+}
+
+// ---------------------------------------------------------------- LlmSummarizer
+
+#[test]
+fn llm_summarizer_caps_output_and_prompts_with_query() {
+    use agent_kit::defaults::LlmSummarizer;
+    struct HugeLlm;
+    impl LlmProvider for HugeLlm {
+        fn name(&self) -> &str { "huge" }
+        fn complete(&self, _ctx: &CallCtx, req: &LlmRequest) -> agent_kit::error::Result<LlmResponse> {
+            // 提示里必须带任务查询与内容
+            let prompt = &req.messages[0].content;
+            assert!(prompt.contains("deploy"), "查询意图应进提示: {prompt}");
+            assert!(prompt.contains("evidence"), "内容应进提示");
+            Ok(LlmResponse { message: Message::assistant("x".repeat(5000)), total_tokens: 0 })
+        }
+    }
+    let bus = Arc::new(agent_kit::engine::events::EventBus::new());
+    let s = LlmSummarizer::new(Arc::new(HugeLlm), bus.clone(), agent_kit::engine::metrics::shared_metrics());
+    let out = s.summarize("deploy", "evidence").unwrap();
+    assert_eq!(out.chars().count(), LlmSummarizer::MAX_SUMMARY_CHARS + 1, "封顶+省略号");
+    assert!(out.ends_with('…'));
+    // 成本观测:摘要调用发布 LlmUsage(封顶测试的假模型 total_tokens=0 不发事件,
+    // 用一个带 tokens 的模型核对事件与指标)
+    struct TokenLlm;
+    impl LlmProvider for TokenLlm {
+        fn name(&self) -> &str { "tokens" }
+        fn complete(&self, _c: &CallCtx, _r: &LlmRequest) -> agent_kit::error::Result<LlmResponse> {
+            Ok(LlmResponse { message: Message::assistant("ok"), total_tokens: 123 })
+        }
+    }
+    let metrics_before = agent_kit::engine::metrics::shared_metrics();
+    let before = metrics_before.llm_tokens_total.load(std::sync::atomic::Ordering::SeqCst);
+    let s2 = LlmSummarizer::new(Arc::new(TokenLlm), bus.clone(), metrics_before.clone());
+    let _ = s2.summarize("q", "c").unwrap();
+    assert_eq!(
+        metrics_before.llm_tokens_total.load(std::sync::atomic::Ordering::SeqCst) - before,
+        123,
+        "摘要 tokens 应计入共享 metrics"
+    );
+    assert!(
+        bus.history().iter().any(|e| matches!(e, Event::LlmUsage { total_tokens: 123, .. })),
+        "摘要调用应发布 LlmUsage 事件"
+    );
+}
+
+// ---------------------------------------------------------------- run_command(sandbox 接入执行路径)
+
+#[test]
+fn sandbox_local_registers_run_command_and_executes() {
+    // sandbox:local → run_command 注册且真的执行(超时/输出上限由沙箱管)。
+    let rt = builtin(r#""layers":{"foundation":{"sandbox":{"builtin":"local"}}}"#);
+    let tool = rt.tools.get("run_command").expect("local 沙箱应注册 run_command");
+    let ctx = CallCtx { session_id: "s".into(), run_id: "r".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let r = tool.invoke(&ctx, &json!({ "command": "echo sandbox-ok" })).unwrap();
+    assert!(!r.is_error, "{}", r.content);
+    assert!(r.content.contains("exit_code=0") && r.content.contains("sandbox-ok"), "{}", r.content);
+
+    // side_effect=Dangerous:read_only 内置策略默认拒绝(权限是第一道闸,沙箱是执行层)
+    assert!(matches!(tool.spec().side_effect, SideEffect::Dangerous));
+    assert!(matches!(
+        rt.policy.check(&ctx, &tool.spec(), &serde_json::Value::Null),
+        agent_kit::contracts::Decision::Deny(_)
+    ), "read_only 策略应拒绝 dangerous 工具");
+}
+
+#[test]
+fn sandbox_deny_leaves_no_exec_tool() {
+    // deny(默认):不注册 run_command——"看不见即不可用",默认清单无命令执行能力。
+    let rt = builtin(r#""layers":{"foundation":{"sandbox":{"builtin":"deny"}}}"#);
+    assert!(rt.tools.get("run_command").is_none(), "deny 不应注册 run_command");
+
+    let default = builtin("");
+    assert!(default.tools.get("run_command").is_none(), "默认清单不应注册 run_command");
+}

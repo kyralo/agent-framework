@@ -143,6 +143,7 @@ fn specs_for(rt, profile, ctx) -> Vec<ToolSpec> {
 
 ## 沙箱与进程安全
 
-- 内置沙箱:`deny`(默认,拒绝一切——安全底线)/ `local`(`sh -c`,超时强杀 `AGENT_KIT_SANDBOX_TIMEOUT_MS` + 输出上限 64KB;**非隔离**,仅限可信命令)。不可信代码必须接沙箱扩展(Sandbox 槽位)。
+- **沙箱覆盖 `run_command`(唯一的命令执行入口)**:`sandbox.builtin = "local"` 时注册内置 `run_command` 工具——命令经 `Sandbox::exec` 执行(超时强杀 `AGENT_KIT_SANDBOX_TIMEOUT_MS` + 输出上限 64KB,**非隔离**,仅限可信命令);`deny`(默认)**不注册**该工具,默认清单没有命令执行能力("看不见即不可用")。`run_command` side_effect=Dangerous:read_only 内置策略默认拒绝,RBAC 需显式 allow/ask。
+- 覆盖面边界:内置**文件三件套与 coding 工具不经沙箱**(直接执行,受 RBAC/审批管控)——沙箱当前只覆盖 `run_command`。不可信命令只能经 `run_command`+权限审批进入,或接入沙箱扩展(Sandbox 槽位,管线扩展路线图)。
 - 传输:随机口令(`AGENT_KIT_TOKEN`)防本机其他进程冒接入;所有连接(插件+控制)握手必带。本机回环明文 TCP——跨机部署需 TLS(路线图 Phase 2)。
 - 路径安全:文件三件套限定 `AGENT_KIT_WORKDIR`,拒绝绝对路径与 `..` 逃逸(`files.rs resolve_path`)。

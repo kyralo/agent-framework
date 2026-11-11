@@ -170,7 +170,7 @@ AGENT_KIT_STATE_DIR=./data agent-kit serve ...
 ## 下一步
 
 - [README.md](README.md) — 完整架构与配置
-- [docs/protocol.md](docs/protocol.md) — 管线协议规范
-- [docs/interfaces.md](docs/interfaces.md) — 全部接口汇总
+- [docs/reference/protocol.md](docs/reference/protocol.md) — 管线协议规范
+- [docs/reference/interfaces.md](docs/reference/interfaces.md) — 全部接口汇总
 - [sdk-python/demo/](sdk-python/demo/) — 示例代码
 - [TODO_PLAN.md](TODO_PLAN.md) — 路线图

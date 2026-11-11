@@ -115,7 +115,7 @@ register_mcp_tools(&mut tool_registry, "npx",
 
 `skills/<name>/SKILL.md`:`---` 包裹的 frontmatter(name+description,零依赖手写解析)+ 正文。
 
-三层执行路径:启动时 `SkillRegistry::scan` 递归发现 → frontmatter 生成目录(`## Available Skills`)注入 system 头(**常驻,启动后不变**——缓存友好)→ 模型命中后调 `skill_load(name)` → 首次读取正文(去 frontmatter,缓存)→ 作为 tool result 进入上下文 → 细则子文档按需 `file_read`。Cursor 实测该模式使 MCP 工具 token 消耗 **-46.9%**。
+三层执行路径:启动时 `SkillRegistry::scan` 递归发现 → frontmatter 生成目录(`## Available Skills`)注入 system 头(**常驻,启动后不变**——缓存友好)→ 模型命中后调 `skill_load(name)` → 首次读取正文(去 frontmatter,缓存)→ 作为 tool result 进入上下文 → 细则子文档按需 `file_read`。外部参考：Cursor 公开分享该模式使其 MCP 工具 token 消耗 **-46.9%**（外部数据，本项目未复测）。
 
 description 的写法直接决定路由质量:写成路由条件并给反例——"Use when deploying to production. Do not use for local dev." 而非 "Help with deployment"(过宽=误触发)。
 

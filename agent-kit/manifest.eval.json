@@ -1,0 +1,18 @@
+{
+  "manifest_version": 1,
+  "protocol_version": 1,
+  "limits": { "total_steps": 8, "max_depth": 2 },
+  "layers": {
+    "capability": {
+      "llm": { "builtin": "echo" },
+      "tools": { "builtin": "clock" },
+      "memory": { "enabled": false },
+      "planner": { "enabled": false }
+    },
+    "policy": {
+      "hooks": { "enabled": false },
+      "tracer": { "enabled": false },
+      "evals": { "enabled": true }
+    }
+  }
+}

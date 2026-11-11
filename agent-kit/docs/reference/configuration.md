@@ -54,7 +54,7 @@ fallback_to = ["anthropic", "ollama-local"]
 fallback = "builtin"
 ```
 
-链上插件不占 llm 槽位(单实现基数不变)——名字出现在任何 `fallback_to` 中即可经管线握手;校验要求目标在任何槽位的 extensions 中声明过。
+链上插件不占 llm 槽位(单实现基数不变),也**不要求**声明在任何槽位的 extensions——名字出现在 `fallback_to` 中即可经管线握手,并作为可选插件参与接入等待(`connect_timeout_ms` 内未连上会打印日志,装配时按序跳过缺失的链节点降级到链尾)。拼错的链上插件名会在接入等待日志里现形。
 
 ## roles(RBAC)
 
@@ -83,7 +83,7 @@ deny = ["..."]
 | `state_store` | foundation | in_memory(默认)/file/**sqlite** | 否 |
 | `sandbox` | foundation | deny(默认)/local | 是 |
 
-模块通用字段:`enabled`(默认 true)、`builtin`(选内置实现)、`extensions`(扩展注册:插件名+mode+`required`+`fallback`)。
+模块通用字段:`enabled`(默认 true)、`builtin`(选内置实现)、`extensions`(扩展注册:插件名+mode+`required`+`fallback`)。context 槽位额外支持 `summarizer`(`echo` 默认/`llm`——layered 内置的摘要器选择,其余槽位填了报错)。`summarizer: "llm"` 把压缩交给当前模型层(调用计入 LlmUsage 事件与 metrics;echo 内置模型下摘要无压缩价值,接真实模型层后使用)。
 
 ## 环境变量
 

@@ -56,10 +56,66 @@ export interface PermissionPolicy {
   check(ctx: CallContext, tool: string, sideEffect: string, args: unknown): Verdict;
 }
 
-/** 工具调用前后拦截(intercept 槽位,经管线)。
+/** 拦截 hooks(intercept 槽位,经管线)。
  * fail-open:实现抛异常 = 引擎跳过该 hook。
- * before 阶段返回字符串 = 拦截;返回 null/undefined = 放行。 */
+ * before 阶段返回字符串 = 拦截;返回 null/undefined = 放行。
+ * 内核转发六类挂点;onRun/onLlm 为可选实现(缺省 = 不参与该挂点)。 */
 export interface Hook {
   onTool(ctx: CallContext, phase: "before" | "after", tool: string, callId: string,
          args?: unknown, resultPreview?: string, isError?: boolean): string | null | void;
+  /** run 级:before 返回字符串 = 拦截整个任务;after 提供 status/steps/answer 预览。 */
+  onRun?(ctx: CallContext, phase: "before" | "after", input?: string, status?: string,
+         steps?: number, answerPreview?: string): string | null | void;
+  /** LLM 级:before 返回 { messages } = 改写请求;返回字符串 = 拦截;null/undefined = 放行。 */
+  onLlm?(ctx: CallContext, phase: "before" | "after", messages?: unknown, tools?: unknown,
+         responsePreview?: string): string | { messages: unknown } | null | void;
+  /** 上下文级(组装后、发送前):返回 { messages } = 整体替换上下文;返回字符串 = 拦截。 */
+  onContext?(ctx: CallContext, messages?: unknown, tools?: unknown,
+             statusBar?: string | null): string | { messages: unknown } | null | void;
+  /** 记忆写入(model/engine/experience 三来源):返回字符串 = 拒绝写入(reason)。 */
+  onMemoryWrite?(ctx: CallContext, source?: string, key?: string, value?: string): string | null | void;
+  /** 记忆读取出站过滤:返回过滤后的数组。默认原样放行。 */
+  onMemoryRead?(ctx: CallContext, query?: string, results?: unknown[]): unknown[] | void;
+  /** 运行挂起/恢复通知。仅观察。 */
+  onSuspend?(ctx: CallContext, reason?: string): void;
+  onResume?(ctx: CallContext, approved?: boolean): void;
+}
+
+/** 上下文组装（replace 槽位，经管线）：内核 fail-open——抛异常/返回 null 回退内置组装器。 */
+export interface ContextAssembler {
+  assemble(system: string | null, history: unknown[], memoryNotes: string[], budgetChars: number): unknown[];
+}
+
+/** 任务规划（replace 槽位，经管线）：错误透传——规划失败会使 run 失败。 */
+export interface Planner {
+  plan(goal: string): string[];
+}
+
+/** 追踪（replace 槽位，经管线）：fail-open。 */
+export interface Tracer {
+  span(ctx: CallContext, name: string, detail: string): void;
+}
+
+/** 评测判分（replace 槽位，经管线）：fail-closed——失败按 FAIL 处理。 */
+export interface Evaluator {
+  evaluate(expected: string, actual: string): { passed: boolean; detail?: string };
+}
+
+/** 长期记忆（replace 槽位，经管线）：错误透传。 */
+export interface MemoryStore {
+  remember(key: string, value: string): void;
+  recall(query: string): string[];
+}
+
+/** 隔离执行（replace 槽位，经管线）：内核注册 run_command 工具；超时/输出上限由实现负责。 */
+export interface Sandbox {
+  exec(command: string): { stdout: string; stderr: string; exit_code: number };
+}
+
+/** 检查点/草稿区（replace 槽位，经管线）：状态为不透明对象（内核 RunState 形状）；错误透传。 */
+export interface StateStore {
+  saveRun(state: unknown): void;
+  loadRun(runId: string): unknown | null;
+  saveScratch(sessionId: string, scratch: unknown): void;
+  loadScratch(sessionId: string): unknown | null;
 }

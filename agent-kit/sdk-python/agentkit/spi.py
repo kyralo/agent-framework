@@ -113,3 +113,96 @@ class Hook(ABC):
     def on_llm(self, ctx: "CallContext", phase: str, messages=None, tools=None,
                response_preview: str = ""):
         """LLM 级:before 返回 dict(带 "messages")= 改写请求;返回字符串 = 拦截。"""
+
+    def on_context(self, ctx: "CallContext", messages=None, tools=None, status_bar=None):
+        """上下文级(组装后、发送前):返回 dict(带 "messages")= 整体替换上下文;
+        返回字符串 = 拦截本次模型调用;None = 放行。改写只应动 system 头/追加尾部(前缀稳定)。"""
+
+    def on_memory_write(self, ctx: "CallContext", source: str = "", key: str = "", value: str = ""):
+        """记忆写入(三条来源 model/engine/experience):返回非 None 字符串 = 拒绝写入(reason)。"""
+
+    def on_memory_read(self, ctx: "CallContext", query: str = "", results=None):
+        """记忆读取出站过滤:返回过滤后的 list(可原地修改传入 list)。默认原样放行。"""
+        return results
+
+    def on_suspend(self, ctx: "CallContext", reason: str = ""):
+        """运行挂起通知(审批流)。仅观察。"""
+
+    def on_resume(self, ctx: "CallContext", approved: bool = False):
+        """运行恢复通知。仅观察。"""
+
+
+class ContextAssembler(ABC):
+    """上下文组装（replace 槽位，经管线）：内核 fail-open——抛异常/返回 None 回退内置组装器。"""
+
+    @abstractmethod
+    def assemble(self, system: "str | None", history: "list", memory_notes: "list", budget_chars: int) -> "list":
+        """返回发给模型的消息列表；首条应为 system（或与传入历史首条一致——前缀稳定）。"""
+        ...
+
+
+class Planner(ABC):
+    """任务规划（replace 槽位，经管线）：错误透传——规划失败会使 run 失败。"""
+
+    @abstractmethod
+    def plan(self, goal: str) -> "list[str]":
+        ...
+
+
+class Tracer(ABC):
+    """追踪（replace 槽位，经管线）：fail-open——抛异常仅记日志。"""
+
+    @abstractmethod
+    def span(self, ctx: "CallContext", name: str, detail: str) -> None:
+        ...
+
+
+class Evaluator(ABC):
+    """评测判分（replace 槽位，经管线）：fail-closed——失败/异常按 FAIL 处理。"""
+
+    @abstractmethod
+    def evaluate(self, expected: str, actual: str) -> dict:
+        """返回 {"passed": bool, "detail": str}。"""
+        ...
+
+
+class MemoryStore(ABC):
+    """长期记忆（replace 槽位，经管线）：错误透传——引擎自动记忆写入失败会使该 run Failed。"""
+
+    @abstractmethod
+    def remember(self, key: str, value: str) -> None:
+        ...
+
+    @abstractmethod
+    def recall(self, query: str) -> "list[str]":
+        ...
+
+
+class Sandbox(ABC):
+    """隔离执行（replace 槽位，经管线）：内核注册 run_command 工具；超时/输出上限由实现负责。"""
+
+    @abstractmethod
+    def exec(self, command: str) -> dict:
+        """返回 {"stdout": str, "stderr": str, "exit_code": int}。"""
+        ...
+
+
+class StateStore(ABC):
+    """检查点/草稿区（replace 槽位，经管线）：状态为不透明 dict（内核 RunState 形状）。
+    错误透传——保存失败会使该 run Failed；事件持久化/blob 回收仅内核 sqlite 内置后端。"""
+
+    @abstractmethod
+    def save_run(self, state: dict) -> None:
+        ...
+
+    @abstractmethod
+    def load_run(self, run_id: str) -> "dict | None":
+        ...
+
+    @abstractmethod
+    def save_scratch(self, session_id: str, scratch: dict) -> None:
+        ...
+
+    @abstractmethod
+    def load_scratch(self, session_id: str) -> "dict | None":
+        ...

@@ -98,7 +98,9 @@ call(method, payload):
 |---|---|---|---|
 | `LlmProvider` | llm/replace | ✅ | `name()/complete()`;流式可选重写 `streaming()/complete_stream()` |
 | `Tool` | tools/add | ✅ | `spec()/invoke()`;多实现并存 |
-| `ContextAssembler` 等 11 个 | 各槽位 | 进程内 Rust 生效 | 契约已定义,管线接通在路线图 |
+| `PermissionPolicy` | permission/replace | ✅ | fail-closed:插件失败/超时一律 Deny |
+| `Hook` | hooks/intercept | ✅ | fail-open;六类挂点全分发(onRun/onLlm/onTool/onContext/onMemoryWrite/onMemoryRead/onSuspend/onResume) |
+| `ContextAssembler` / `Planner` / `Tracer` / `Evaluator` / `MemoryStore` / `Sandbox` / `StateStore` | 各槽位 | ✅ | 三语言 SDK 全支持:builder/kwargs/options 注册,握手声明,dispatch 全量(Java SPI 已对齐线上协议) |
 
 模型层流式的默认实现:未重写 `complete_stream` 时自动调 `complete` 后一次性发出全部文本——旧实现零改动获得统一的"一次增量"事件流。
 

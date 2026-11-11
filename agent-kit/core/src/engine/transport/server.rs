@@ -412,7 +412,11 @@ impl PipelineServer {
 fn check_registered(manifest: &Manifest, plugin: &str, i: &Implements) -> std::result::Result<(), String> {
     let def = slots::find(&i.slot).ok_or_else(|| format!("unknown slot '{}'", i.slot))?;
     if !def.wired {
-        return Err(format!("slot '{}' does not support extensions yet", i.slot));
+        return Err(format!(
+            "slot '{}' does not support extensions yet (pipeline not wired); available builtins: {}",
+            i.slot,
+            def.builtins.join("/")
+        ));
     }
     let resolved = manifest.resolve(&i.slot);
     if !resolved.enabled {

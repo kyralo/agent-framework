@@ -6,7 +6,7 @@ pub mod tools;
 
 pub use record::{MemoryFormat, MemoryRecord, Person};
 pub use store::HybridMemoryStore;
-pub use tools::{MemoryReadTool, MemoryWriteTool};
+pub use tools::{MemoryReadTool, MemoryWriteTool, SlotMemoryReadTool, SlotMemoryWriteTool};
 
 #[cfg(test)]
 mod tests;

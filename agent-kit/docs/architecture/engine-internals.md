@@ -142,7 +142,7 @@ pub struct Budget { remaining_steps: Arc<AtomicU32>, deadline: Option<Instant> }
 
 ## registry:装配的降级决策
 
-`Runtime::build(manifest, pipeline, frontend)`:先 `manifest.validate()`(一次性报全部问题:未知层/模块、单实现槽多扩展、坏 builtin、profile 引用未知角色/critic、review.max_revisions<1 等)→ 逐槽位:扩展插件已连接?→ 是则 Remote 代理(llm 带 fallback 选项+超时);否则 `missing()`:required 或 fallback:fail → 启动报错;否则 eprintln 降级内置。内置实例按 `builtin` 名路由(state_store: in_memory/file/sqlite;context: budget/simple;permission: read_only/rbac;sandbox: deny/local…)。
+`Runtime::build(manifest, pipeline, frontend)`:先 `manifest.validate()`(一次性报全部问题:未知层/模块、单实现槽多扩展、坏 builtin、profile 引用未知角色/critic、review.max_revisions<1 等)→ 逐槽位:扩展插件已连接?→ 是则 Remote 代理(llm 带 fallback 选项+超时);否则 `missing()`:required 或 fallback:fail → 启动报错;否则 eprintln 降级内置。内置实例按 `builtin` 名路由(state_store: in_memory/file/sqlite;context: budget/simple/layered(摘要器 echo|llm);permission: read_only/rbac;sandbox: deny/local…)。
 
 ## supervisor:控制连接与优雅关停
 

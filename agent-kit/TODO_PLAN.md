@@ -96,9 +96,9 @@
 ### P1-F 分层压缩管线（§2.7.4）
 | 任务 | 状态 | 说明 |
 |---|---|---|
-| 第 2 层：噪声直接删除（低价值不摘要直接删） | ⬜ | 搜索结果中只被引用几行的 |
+| 第 2 层：噪声直接删除（低价值不摘要直接删） | ✅ | `defaults/context.rs` 层 2 已实现 |
 | 第 4 层：归档式逐轮摘要（git-log 式保留脉络） | ⬜ | 每轮独立记录 |
-| 第 5 层：LLM 全量压缩（带熔断器） | ⬜ | 复用 CircuitBreaker |
+| 第 5 层：LLM 全量压缩（带熔断器） | 🔨 | 熔断器与 Summarizer 槽位已实现；真实摘要器缺（装配用 EchoSummarizer 占位，管线未接） |
 | 任务相关性策略（CompressionMode 按 profile 调整预算加成） | ✅ | breadth/depth/inspiration |
 
 ### P1-G team_note 乐观锁 + delegate 验证（§10.5）
@@ -144,7 +144,7 @@
 | MCP stdio（握手+发现+注册） | ✅ |
 | Coding 工具包（git_status/diff/commit + code_search, AGENT_KIT_CODING=on） | ✅ |
 | 真实场景 e2e（HTTP LLM + RBAC 审批 + RAG + 文件落盘 + sqlite） | ✅ |
-| GitHub Actions CI（3 平台 Rust + 3 SDK + e2e + 真实场景 + clippy） | ✅ |
+| GitHub Actions CI（3 平台 Rust + 3 SDK + e2e + 真实场景 + clippy） | ⬜ | 此前误标 ✅——仓库无 `.github/`，回归依赖本地手动 cargo test |
 | MCP SSE transport | ⬜ |
 
 ### P1-3 二进制分发
@@ -159,7 +159,7 @@
 | 任务 | 状态 |
 |---|---|
 | inspect 骨架 | ✅ |
-| eval 命令(Pass@k/Pass^k/tokens/judge) | ✅ | |
+| eval 命令(Pass@k/Pass^k/tokens/judge) | ✅ | `core/src/eval_cli.rs`；装配对齐 run(required 失败/optional 降级+WARNING)；--approve/--state-dir/--json；纯内置清单见 manifest.eval.json；入口侧 SDK 评测在路线图 |
 | attribute 命令(首错定位+配置提示) | ✅ | |
 
 ### P1-5 Docker
@@ -200,7 +200,7 @@
 | 口令握手 | ✅ |
 | RBAC | ✅ |
 | TLS 传输 | ⬜ |
-| 插件沙箱 | ⬜ |
+| 插件沙箱 | 🔨 | `run_command` 已接 Sandbox::exec(local=超时/输出上限,deny=无 exec 工具);文件/coding 工具与插件进程沙箱化在路线图 |
 | 审计日志持久化 | ⬜ |
 
 ---

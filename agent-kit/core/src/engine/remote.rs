@@ -375,6 +375,30 @@ impl RemoteHook {
     pub fn new(plugin: Arc<PluginConn>) -> Self {
         RemoteHook { plugin, timeout: Duration::from_millis(2000) }
     }
+
+    /// 改写请求的合并语义:只替换插件实际返回的字段(messages/tools/status_bar),
+    /// 未返回的字段保留原值。整体 `from_value::<LlmRequest>` 会把缺省字段清空——
+    /// 插件只回 `{"messages": ...}` 时 tools 会变空、模型拿不到工具清单(历史缺陷)。
+    /// 插件显式回 `"tools": []` 仍可清空工具(那是意图,不是遗漏)。
+    fn merge_rewrite(v: &Value, base: &LlmRequest) -> LlmRequest {
+        let mut out = base.clone();
+        if let Some(messages) = v.get("messages") {
+            if let Ok(m) = serde_json::from_value::<Vec<crate::contracts::Message>>(messages.clone()) {
+                out.messages = m;
+            }
+        }
+        if let Some(tools) = v.get("tools") {
+            if let Ok(t) = serde_json::from_value::<Vec<crate::contracts::ToolSpec>>(tools.clone()) {
+                out.tools = t;
+            }
+        }
+        if let Some(sb) = v.get("status_bar") {
+            if let Ok(parsed) = serde_json::from_value::<Option<String>>(sb.clone()) {
+                out.status_bar = parsed;
+            }
+        }
+        out
+    }
 }
 
 impl crate::contracts::Hook for RemoteHook {
@@ -412,11 +436,9 @@ impl crate::contracts::Hook for RemoteHook {
                 if v.get("intercept").is_some() {
                     return Err(AgentError::Tool(v.get("intercept").and_then(Value::as_str).unwrap_or("intercepted").to_string()));
                 }
-                // hook 可返回改写后的请求(带 messages 字段即视为改写)
-                if v.get("messages").is_some() {
-                    if let Ok(rewritten) = serde_json::from_value::<LlmRequest>(v.clone()) {
-                        return Ok(Some(rewritten));
-                    }
+                // hook 可返回改写后的请求(任一请求字段即视为改写,按字段合并)
+                if v.get("messages").is_some() || v.get("tools").is_some() || v.get("status_bar").is_some() {
+                    return Ok(Some(Self::merge_rewrite(&v, req)));
                 }
                 Ok(None)
             }
@@ -463,5 +485,383 @@ impl crate::contracts::Hook for RemoteHook {
             "is_error": result.is_error,
         });
         let _ = self.plugin.call_timeout("hooks", "on_tool", &ctx.trace_id, payload, self.timeout);
+    }
+
+    /// 上下文级挂点:转发组装后的完整请求;插件回 `{"messages": [...]}` 即整体替换,
+    /// `{"intercept": "reason"}` 即拦截本次模型调用(fail-closed 路径,与本地 hook 一致);
+    /// 传输故障 fail-open(用原文继续)。
+    fn on_context(&self, ctx: &crate::contracts::CallCtx, req: &mut LlmRequest) -> Result<()> {
+        let payload = json!({
+            "event": "context", "phase": "before", "run_id": ctx.run_id,
+            "messages": req.messages, "tools": req.tools, "status_bar": req.status_bar,
+        });
+        match self.plugin.call_timeout("hooks", "on_context", &ctx.trace_id, payload, self.timeout) {
+            Ok(v) => {
+                if v.get("intercept").is_some() {
+                    return Err(AgentError::Tool(
+                        v.get("intercept").and_then(Value::as_str).unwrap_or("intercepted by hook").to_string(),
+                    ));
+                }
+                if v.get("messages").is_some() || v.get("tools").is_some() || v.get("status_bar").is_some() {
+                    *req = Self::merge_rewrite(&v, req);
+                }
+                Ok(())
+            }
+            Err(_) => Ok(()), // fail-open:观测/改写故障不阻断主流程
+        }
+    }
+
+    /// 记忆写入挂点:三条写入路径(model/engine/experience)都经此;插件回
+    /// `{"intercept": "reason"}` 即拒绝本次写入。传输故障 fail-open(放行)。
+    fn on_memory_write(&self, ctx: &crate::contracts::CallCtx, source: crate::contracts::MemorySource, key: &str, value: &str) -> Result<()> {
+        let source = match source {
+            crate::contracts::MemorySource::Model => "model",
+            crate::contracts::MemorySource::Engine => "engine",
+            crate::contracts::MemorySource::Experience => "experience",
+        };
+        let payload = json!({
+            "event": "memory", "phase": "write", "source": source,
+            "key": key, "value": value, "run_id": ctx.run_id,
+        });
+        match self.plugin.call_timeout("hooks", "on_memory_write", &ctx.trace_id, payload, self.timeout) {
+            Ok(v) => {
+                if v.get("intercept").is_some() {
+                    return Err(AgentError::Tool(
+                        v.get("intercept").and_then(Value::as_str).unwrap_or("memory write rejected").to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            Err(_) => Ok(()), // fail-open
+        }
+    }
+
+    /// 记忆读取挂点:召回结果出站前过插件;回 `{"results": [...]}` 即整体替换(脱敏/租户过滤)。
+    fn on_memory_read(&self, ctx: &crate::contracts::CallCtx, query: &str, results: &mut Vec<String>) {
+        let payload = json!({
+            "event": "memory", "phase": "read", "query": query,
+            "results": results, "run_id": ctx.run_id,
+        });
+        if let Ok(v) = self.plugin.call_timeout("hooks", "on_memory_read", &ctx.trace_id, payload, self.timeout) {
+            if let Some(arr) = v.get("results").and_then(Value::as_array) {
+                *results = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+            }
+        }
+    }
+
+    fn on_suspend(&self, ctx: &crate::contracts::CallCtx, reason: &str) {
+        let payload = json!({ "event": "suspension", "phase": "suspend", "reason": reason, "run_id": ctx.run_id });
+        let _ = self.plugin.call_timeout("hooks", "on_suspend", &ctx.trace_id, payload, self.timeout);
+    }
+
+    fn on_resume(&self, ctx: &crate::contracts::CallCtx, approved: bool) {
+        let payload = json!({ "event": "suspension", "phase": "resume", "approved": approved, "run_id": ctx.run_id });
+        let _ = self.plugin.call_timeout("hooks", "on_resume", &ctx.trace_id, payload, self.timeout);
+    }
+}
+
+// ================================================================ 槽位扩展代理:context/planner/tracer/evals/memory/sandbox
+
+/// 各槽位代理的调用超时。context 是每步热路径(5s);tracer 纯观测(1s);
+/// sandbox 对齐本地默认超时(30s,含插件侧排队)。
+pub const CONTEXT_TIMEOUT: Duration = Duration::from_millis(5_000);
+pub const PLANNER_TIMEOUT: Duration = Duration::from_millis(10_000);
+pub const TRACER_TIMEOUT: Duration = Duration::from_millis(1_000);
+pub const EVALS_TIMEOUT: Duration = Duration::from_millis(2_000);
+pub const MEMORY_TIMEOUT: Duration = Duration::from_millis(2_000);
+pub const SANDBOX_TIMEOUT: Duration = Duration::from_millis(30_000);
+pub const STATE_TIMEOUT: Duration = Duration::from_millis(5_000);
+/// 远端检查点单份大小上限(帧上限 16MiB 的一半):长会话的整状态检查点很容易超过,
+/// 超限 fail-closed 并提示切换内置后端——静默截断检查点等于损坏恢复能力。
+pub const REMOTE_STATE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// 上下文组装代理。
+///
+/// 失败语义按清单声明分流：
+/// - `fallback: builtin`（默认）→ **fail-open**，回退到清单选择的内置组装器
+///   （simple/layered/budget——不是写死的 budget），每次降级打日志；
+/// - `required: true` → **fail-closed**，传输失败按 Err 上抛（组装是每步热路径，
+///   required 扩展静默降级会让强语义形同虚设）。
+///
+/// 响应的 `dropped: [Message]`（被窗口丢弃的原文）会透传回内核——溢盘为引用、
+/// 模型按需取回的保全机制对远端组装器同样生效。实现 [`TaskAwareAssembler`]：
+/// `task_query` 随请求下发，任务相关性压缩对扩展可用。
+pub struct RemoteContextAssembler {
+    plugin: Arc<PluginConn>,
+    required: bool,
+    fallback: Arc<dyn crate::contracts::ContextAssembler>,
+}
+
+impl RemoteContextAssembler {
+    pub fn with_fallback(
+        plugin: Arc<PluginConn>,
+        required: bool,
+        fallback: Arc<dyn crate::contracts::ContextAssembler>,
+    ) -> Self {
+        RemoteContextAssembler { plugin, required, fallback }
+    }
+
+    fn call(
+        &self,
+        system: Option<&str>,
+        history: &[crate::contracts::Message],
+        memory_notes: &[String],
+        budget_chars: usize,
+        task_query: Option<&str>,
+    ) -> crate::error::Result<crate::contracts::Assembled> {
+        let mut payload = json!({
+            "system": system,
+            "messages": history,
+            "memory_notes": memory_notes,
+            "budget_chars": budget_chars,
+        });
+        if let Some(q) = task_query {
+            payload["task_query"] = json!(q);
+        }
+        let v = self.plugin.call_timeout("context", "assemble", "", payload, CONTEXT_TIMEOUT)?;
+        let Ok(messages) =
+            serde_json::from_value::<Vec<crate::contracts::Message>>(v.get("messages").cloned().unwrap_or(Value::Null))
+        else {
+            return Err(AgentError::Pipeline("context plugin response has no messages array".to_string()));
+        };
+        let dropped = v
+            .get("dropped")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|m| serde_json::from_value::<crate::contracts::Message>(m.clone()).ok()).collect())
+            .unwrap_or_default();
+        Ok(crate::contracts::Assembled {
+            messages,
+            trimmed_tool_results: v.get("trimmed_tool_results").and_then(Value::as_u64).unwrap_or(0) as usize,
+            dropped_messages: v.get("dropped_messages").and_then(Value::as_u64).unwrap_or(0) as usize,
+            dropped,
+            pruned_noise: v.get("pruned_noise").and_then(Value::as_u64).unwrap_or(0) as usize,
+            summarized: v.get("summarized").and_then(Value::as_u64).unwrap_or(0) as usize,
+        })
+    }
+
+    fn assemble_inner(
+        &self,
+        system: Option<&str>,
+        history: &[crate::contracts::Message],
+        memory_notes: &[String],
+        budget_chars: usize,
+        task_query: Option<&str>,
+    ) -> crate::error::Result<crate::contracts::Assembled> {
+        match self.call(system, history, memory_notes, budget_chars, task_query) {
+            Ok(a) => Ok(a),
+            Err(e) if self.required => Err(AgentError::Pipeline(format!("context plugin (required) failed: {e}"))),
+            Err(e) => {
+                crate::elog!("[registry] context plugin unavailable ({e}); falling back to manifest builtin assembler");
+                self.fallback.assemble(system, history, memory_notes, budget_chars)
+            }
+        }
+    }
+}
+
+impl crate::contracts::ContextAssembler for RemoteContextAssembler {
+    fn assemble(
+        &self,
+        system: Option<&str>,
+        history: &[crate::contracts::Message],
+        memory_notes: &[String],
+        budget_chars: usize,
+    ) -> crate::error::Result<crate::contracts::Assembled> {
+        self.assemble_inner(system, history, memory_notes, budget_chars, None)
+    }
+}
+
+impl crate::contracts::TaskAwareAssembler for RemoteContextAssembler {
+    fn assemble_for_task(
+        &self,
+        system: Option<&str>,
+        history: &[crate::contracts::Message],
+        memory_notes: &[String],
+        budget_chars: usize,
+        task_query: &str,
+    ) -> crate::error::Result<crate::contracts::Assembled> {
+        self.assemble_inner(system, history, memory_notes, budget_chars, Some(task_query))
+    }
+}
+
+/// 规划代理:请求 { goal },响应 { steps: [string] }。错误按契约上抛(规划失败 → run 失败,
+/// 扩展作者须自行降级或返回单步)。
+pub struct RemotePlanner {
+    plugin: Arc<PluginConn>,
+}
+
+impl RemotePlanner {
+    pub fn new(plugin: Arc<PluginConn>) -> Self {
+        RemotePlanner { plugin }
+    }
+}
+
+impl crate::contracts::Planner for RemotePlanner {
+    fn plan(&self, goal: &str) -> crate::error::Result<Vec<String>> {
+        let v = self.plugin.call_timeout("planner", "plan", "", json!({ "goal": goal }), PLANNER_TIMEOUT)?;
+        Ok(v.get("steps")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+            .unwrap_or_default())
+    }
+}
+
+/// 追踪代理:纯观测,fire-and-inform——传输失败静默(与 hooks 的 fail-open 同级)。
+pub struct RemoteTracer {
+    plugin: Arc<PluginConn>,
+}
+
+impl RemoteTracer {
+    pub fn new(plugin: Arc<PluginConn>) -> Self {
+        RemoteTracer { plugin }
+    }
+}
+
+impl crate::contracts::Tracer for RemoteTracer {
+    fn span(&self, ctx: &crate::contracts::CallCtx, name: &str, detail: &str) {
+        let payload = json!({ "name": name, "detail": detail, "run_id": ctx.run_id });
+        let _ = self.plugin.call_timeout("tracer", "span", &ctx.trace_id, payload, TRACER_TIMEOUT);
+    }
+}
+
+/// 评测代理:**fail-closed**——无法判分即失败(评测器挂了还给 PASS 等于没有评测)。
+pub struct RemoteEvaluator {
+    plugin: Arc<PluginConn>,
+}
+
+impl RemoteEvaluator {
+    pub fn new(plugin: Arc<PluginConn>) -> Self {
+        RemoteEvaluator { plugin }
+    }
+}
+
+impl crate::contracts::Evaluator for RemoteEvaluator {
+    fn evaluate(&self, expected: &str, actual: &str) -> crate::contracts::EvalReport {
+        let payload = json!({ "expected": expected, "actual": actual });
+        match self.plugin.call_timeout("evals", "evaluate", "", payload, EVALS_TIMEOUT) {
+            Ok(v) => crate::contracts::EvalReport {
+                passed: v.get("passed").and_then(Value::as_bool).unwrap_or(false),
+                detail: v
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or("evals plugin returned no detail")
+                    .to_string(),
+            },
+            Err(e) => crate::contracts::EvalReport { passed: false, detail: format!("evals plugin unavailable: {e}") },
+        }
+    }
+}
+
+/// 记忆代理:remember/recall 按契约透传错误——引擎的自动记忆路径会把错误上抛,
+/// 扩展作者须保证可用性(run 结束时写入失败会使该 run 以 Failed 收场)。
+pub struct RemoteMemoryStore {
+    plugin: Arc<PluginConn>,
+}
+
+impl RemoteMemoryStore {
+    pub fn new(plugin: Arc<PluginConn>) -> Self {
+        RemoteMemoryStore { plugin }
+    }
+}
+
+impl crate::contracts::MemoryStore for RemoteMemoryStore {
+    fn remember(&self, key: &str, value: &str) -> crate::error::Result<()> {
+        self.plugin
+            .call_timeout("memory", "remember", "", json!({ "key": key, "value": value }), MEMORY_TIMEOUT)?;
+        Ok(())
+    }
+
+    fn recall(&self, query: &str) -> crate::error::Result<Vec<String>> {
+        let v = self.plugin.call_timeout("memory", "recall", "", json!({ "query": query }), MEMORY_TIMEOUT)?;
+        Ok(v.get("notes")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+            .unwrap_or_default())
+    }
+}
+
+/// 沙箱代理:exec 转发 { command },响应 { stdout, stderr, exit_code }。
+/// 超时/输出上限由插件侧负责(内核只管管线超时)。
+pub struct RemoteSandbox {
+    plugin: Arc<PluginConn>,
+}
+
+impl RemoteSandbox {
+    pub fn new(plugin: Arc<PluginConn>) -> Self {
+        RemoteSandbox { plugin }
+    }
+}
+
+impl crate::contracts::Sandbox for RemoteSandbox {
+    fn exec(&self, command: &str) -> crate::error::Result<crate::contracts::ExecOutput> {
+        let v = self.plugin.call_timeout("sandbox", "exec", "", json!({ "command": command }), SANDBOX_TIMEOUT)?;
+        Ok(crate::contracts::ExecOutput {
+            stdout: v.get("stdout").and_then(Value::as_str).unwrap_or("").to_string(),
+            stderr: v.get("stderr").and_then(Value::as_str).unwrap_or("").to_string(),
+            exit_code: v.get("exit_code").and_then(Value::as_i64).unwrap_or(-1) as i32,
+        })
+    }
+}
+
+/// 状态存储代理:检查点/草稿区转发。**错误透传**——检查点保存失败会使该 run 以
+/// Failed 收场(fail-closed),扩展作者须保证可用性。事件流持久化仅 sqlite 内置后端提供;
+/// `attribute`/`inspect` 读本地 sqlite,远端后端无本地数据可查。blob GC 依赖 sqlite 直引,
+/// 远端后端跳过(溢盘回收由插件侧负责)。
+pub struct RemoteStateStore {
+    plugin: Arc<PluginConn>,
+}
+
+impl RemoteStateStore {
+    pub fn new(plugin: Arc<PluginConn>) -> Self {
+        RemoteStateStore { plugin }
+    }
+}
+
+impl crate::contracts::StateStore for RemoteStateStore {
+    fn save_run(&self, state: &crate::contracts::RunState) -> crate::error::Result<()> {
+        let body = serde_json::to_vec(state)?;
+        if body.len() > REMOTE_STATE_MAX_BYTES {
+            return Err(crate::error::AgentError::Storage(format!(
+                "remote state_store: checkpoint is {} bytes, cap is {REMOTE_STATE_MAX_BYTES}; use the sqlite/file builtin for long sessions",
+                body.len()
+            )));
+        }
+        self.plugin
+            .call_timeout("state_store", "save_run", "", json!({ "state": state }), STATE_TIMEOUT)?;
+        Ok(())
+    }
+
+    fn load_run(&self, run_id: &str) -> crate::error::Result<Option<crate::contracts::RunState>> {
+        let v = self
+            .plugin
+            .call_timeout("state_store", "load_run", "", json!({ "run_id": run_id }), STATE_TIMEOUT)?;
+        match v.get("state") {
+            None | Some(Value::Null) => Ok(None),
+            Some(s) => Ok(Some(serde_json::from_value::<crate::contracts::RunState>(s.clone())?)),
+        }
+    }
+
+    fn save_scratch(&self, session_id: &str, scratch: &std::collections::BTreeMap<String, Value>) -> crate::error::Result<()> {
+        self.plugin.call_timeout(
+            "state_store",
+            "save_scratch",
+            "",
+            json!({ "session_id": session_id, "scratch": scratch }),
+            STATE_TIMEOUT,
+        )?;
+        Ok(())
+    }
+
+    fn load_scratch(&self, session_id: &str) -> crate::error::Result<std::collections::BTreeMap<String, Value>> {
+        let v = self.plugin.call_timeout(
+            "state_store",
+            "load_scratch",
+            "",
+            json!({ "session_id": session_id }),
+            STATE_TIMEOUT,
+        )?;
+        Ok(v.get("scratch")
+            .and_then(Value::as_object)
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default())
     }
 }

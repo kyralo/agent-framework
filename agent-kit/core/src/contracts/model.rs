@@ -262,6 +262,10 @@ pub struct RunState {
     /// 评审门已消耗的修订次数，随检查点保存。
     #[serde(default)]
     pub revisions: u32,
+    /// 运行开始的 Unix 毫秒时间戳，随检查点保存：恢复后据此计算 `run_timeout_ms`
+    /// 的剩余时限，而不是把整个时限重新送给一次恢复的运行。旧检查点缺省 0（视为不限时）。
+    #[serde(default)]
+    pub started_at_ms: u64,
     pub failure: Option<String>,
 }
 

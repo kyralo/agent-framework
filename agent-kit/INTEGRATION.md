@@ -2,7 +2,7 @@
 
 > 面向要把 Agent Kit 用进自己项目的开发者。代码是唯一事实来源——本文所有接口、参数、环境变量均来自当前实现。
 >
-> 快速上手见 [QUICKSTART.md](QUICKSTART.md)；协议规范见 [docs/protocol.md](docs/protocol.md)；接口汇总见 [docs/interfaces.md](docs/interfaces.md)。
+> 快速上手见 [QUICKSTART.md](QUICKSTART.md)；协议规范见 [docs/reference/protocol.md](docs/reference/protocol.md)；接口汇总见 [docs/reference/interfaces.md](docs/reference/interfaces.md)。
 
 ---
 

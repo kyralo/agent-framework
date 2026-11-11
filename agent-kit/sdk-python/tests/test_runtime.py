@@ -348,3 +348,146 @@ class PermissionHookPipelineTest(unittest.TestCase):
         reply2 = plugin._dispatch(env2, CallContext("t", "r", ""))
         self.assertEqual(reply2.payload.get("ok"), True)
         self.assertEqual(seen, [("before", "forbidden"), ("after", "ok_tool")])
+
+    def test_hook_context_memory_suspend_dispatch(self):
+        """context/memory/suspend 三类挂点的线上形状(与内核 RemoteHook 转发对齐)。"""
+        from agentkit.spi import Hook
+
+        calls = []
+
+        class FullHook(Hook):
+            def on_tool(self, ctx, phase, tool, call_id, arguments=None,
+                        result_preview="", is_error=False):
+                return None
+
+            def on_context(self, ctx, messages=None, tools=None, status_bar=None):
+                calls.append("context")
+                # 只回 messages:内核按 merge 语义保留 tools/status_bar
+                return {"messages": [{"role": "system", "content": "[CTX]"}]}
+
+            def on_memory_write(self, ctx, source="", key="", value=""):
+                calls.append(f"memory_write:{source}")
+                return "privacy" if source == "model" else None
+
+            def on_memory_read(self, ctx, query="", results=None):
+                calls.append("memory_read")
+                return [r for r in (results or []) if "secret" not in r]
+
+            def on_suspend(self, ctx, reason=""):
+                calls.append("suspend")
+
+            def on_resume(self, ctx, approved=False):
+                calls.append("resume")
+
+        plugin = PluginRuntime("t", hooks=[FullHook()])
+        env1 = request_frame("q1", "hooks", "on_context",
+                             {"phase": "before", "messages": [{"role": "user", "content": "hi"}],
+                              "tools": [{"name": "x"}], "status_bar": "sb"})
+        r1 = plugin._dispatch(env1, CallContext("t", "r", ""))
+        self.assertEqual(r1.payload["messages"][0]["content"], "[CTX]")
+
+        env2 = request_frame("q2", "hooks", "on_memory_write",
+                             {"source": "model", "key": "email", "value": "a@b.c"})
+        r2 = plugin._dispatch(env2, CallContext("t", "r", ""))
+        self.assertEqual(r2.payload["intercept"], "privacy")
+
+        env3 = request_frame("q3", "hooks", "on_memory_write",
+                             {"source": "engine", "key": "k", "value": "v"})
+        r3 = plugin._dispatch(env3, CallContext("t", "r", ""))
+        self.assertTrue(r3.payload["ok"])
+
+        env4 = request_frame("q4", "hooks", "on_memory_read",
+                             {"query": "q", "results": ["ok line", "secret line"]})
+        r4 = plugin._dispatch(env4, CallContext("t", "r", ""))
+        self.assertEqual(r4.payload["results"], ["ok line"])
+
+        env5 = request_frame("q5", "hooks", "on_suspend", {"reason": "approval"})
+        r5 = plugin._dispatch(env5, CallContext("t", "r", ""))
+        self.assertTrue(r5.payload["ok"])
+
+        env6 = request_frame("q6", "hooks", "on_resume", {"approved": True})
+        r6 = plugin._dispatch(env6, CallContext("t", "r", ""))
+        self.assertTrue(r6.payload["ok"])
+
+        self.assertIn("memory_write:model", calls)
+        self.assertIn("memory_write:engine", calls)
+        self.assertIn("suspend", calls)
+        self.assertIn("resume", calls)
+
+    def test_seven_slot_extensions_register_and_dispatch(self):
+        """七槽位扩展:握手 implements + dispatch 线上形状。"""
+        from agentkit.spi import (
+            ContextAssembler, Evaluator, MemoryStore, Planner, Sandbox, StateStore, Tracer,
+        )
+
+        calls = []
+
+        class Ctx(ContextAssembler):
+            def assemble(self, system, history, memory_notes, budget_chars):
+                calls.append("context")
+                return [{"role": "system", "content": "[CTX]"}] + list(history or [])
+
+        class P(Planner):
+            def plan(self, goal):
+                calls.append("planner")
+                return ["step one", "step two"]
+
+        class T(Tracer):
+            def span(self, ctx, name, detail):
+                calls.append(f"tracer:{name}")
+
+        class E(Evaluator):
+            def evaluate(self, expected, actual):
+                calls.append("evals")
+                return {"passed": expected == actual, "detail": "match"}
+
+        class M(MemoryStore):
+            def remember(self, key, value):
+                calls.append(f"memory:{key}")
+
+            def recall(self, query):
+                calls.append("recall")
+                return ["a@b.c"]
+
+        class S(Sandbox):
+            def exec(self, command):
+                calls.append("sandbox")
+                return {"stdout": "hi\n", "stderr": "", "exit_code": 0}
+
+        class ST(StateStore):
+            def save_run(self, state):
+                calls.append("save_run")
+
+            def load_run(self, run_id):
+                calls.append("load_run")
+                return {"run_id": run_id}
+
+            def save_scratch(self, session_id, scratch):
+                calls.append("save_scratch")
+
+            def load_scratch(self, session_id):
+                return {"ns": {"k": "v"}}
+
+        plugin = PluginRuntime("t", planner=P(), tracer=T(), evaluator=E(),
+                               memory=M(), sandbox=S(), context=Ctx(), state_store=ST())
+        ctx = CallContext("t", "r", "")
+        r1 = plugin._dispatch(request_frame("q1", "planner", "plan", {"goal": "build"}), ctx)
+        self.assertEqual(r1.payload["steps"], ["step one", "step two"])
+        r2 = plugin._dispatch(request_frame("q2", "memory", "recall", {"query": "email"}), ctx)
+        self.assertEqual(r2.payload["notes"], ["a@b.c"])
+        r3 = plugin._dispatch(request_frame("q3", "evals", "evaluate", {"expected": "x", "actual": "x"}), ctx)
+        self.assertTrue(r3.payload["passed"])
+        r4 = plugin._dispatch(request_frame("q4", "sandbox", "exec", {"command": "echo hi"}), ctx)
+        self.assertEqual(r4.payload["stdout"], "hi\n")
+        r5 = plugin._dispatch(request_frame("q5", "context", "assemble",
+                                            {"system": None, "messages": [{"role": "user", "content": "hi"}],
+                                             "memory_notes": [], "budget_chars": 100}), ctx)
+        self.assertEqual(r5.payload["messages"][0]["content"], "[CTX]")
+        r6 = plugin._dispatch(request_frame("q6", "state_store", "load_run", {"run_id": "r-1"}), ctx)
+        self.assertEqual(r6.payload["state"]["run_id"], "r-1")
+        r7 = plugin._dispatch(request_frame("q7", "state_store", "save_run", {"state": {"run_id": "r-1"}}), ctx)
+        self.assertTrue(r7.payload["ok"])
+        r8 = plugin._dispatch(request_frame("q8", "tracer", "span", {"name": "llm", "detail": "d"}), ctx)
+        self.assertTrue(r8.payload["ok"])
+        self.assertEqual(calls[:4], ["planner", "recall", "evals", "sandbox"])
+        self.assertIn("tracer:llm", calls)

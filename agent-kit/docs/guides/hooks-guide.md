@@ -22,11 +22,13 @@
 
 隐私/审计策略常需区分谁写的:
 
-| source | 路径 | 触发时机 |
-|---|---|---|
-| `Model` | 模型经 `memory_write` 工具 | 模型主动记忆 |
-| `Engine` | 引擎自动记忆 | run 结束存 last_answer |
-| `Experience` | 经验自动沉淀 | 成功的非平凡 run |
+| source | 路径 | 触发时机 | 执行点 |
+|---|---|---|---|
+| `Model` | 模型经 `memory_write` 工具 | 模型主动记忆 | 工具内部(装配期注入 hooks) |
+| `Engine` | 引擎自动记忆 | run 结束存 last_answer | 引擎写入前 |
+| `Experience` | 经验自动沉淀 | 成功的非平凡 run | 引擎写入前 |
+
+三条路径全部强制经过 `on_memory_write`——任一 hook 拒绝即不落库。`memory_read` 工具的召回结果同样经 `on_memory_read` 出站过滤(按格式化行匹配,移除的条目不回给模型)。
 
 ## 执行顺序与并行语义
 
@@ -52,7 +54,19 @@
 
 ## 经管线接入(跨进程)
 
-扩展进程声明 `implements: [{slot: "hooks", mode: "intercept"}]` + manifest 注册后,引擎把每次挂点事件经管线发 `hooks.on_run` / `hooks.on_llm` / `hooks.on_tool` 请求到扩展。before 阶段回 `{"intercept": "reason"}` 即拦截;`on_llm` 回带 `messages` 的完整对象即改写请求。RemoteHook 整体 fail-open(扩展故障不阻断主流程)。
+扩展进程声明 `implements: [{slot: "hooks", mode: "intercept"}]` + manifest 注册后,引擎把**全部六类挂点**经管线转发到扩展:
+
+| 管线方法 | 对应本地挂点 | before 拦截/改写 |
+|---|---|---|
+| `hooks.on_run` | before_run/after_run | 回 `{"intercept": "reason"}` = 拦截任务 |
+| `hooks.on_llm` | before_llm/after_llm | 回 `{"intercept"}` = 拦截;回带 `messages` 的对象 = 整体改写 |
+| `hooks.on_tool` | before_tool/after_tool | 回 `{"intercept"}` = 拦截调用 |
+| `hooks.on_context` | on_context | 回带 `messages` 的对象 = 整体替换(system 注入只改首条) |
+| `hooks.on_memory_write` | on_memory_write | 回 `{"intercept"}` = 拒绝写入 |
+| `hooks.on_memory_read` | on_memory_read | 回 `{"results": [...]}` = 整体替换(脱敏/过滤) |
+| `hooks.on_suspend` / `on_resume` | on_suspend/on_resume | 仅通知 |
+
+整体 fail-open:传输故障按无操作处理;协议字段详见 [protocol.md](../reference/protocol.md)。**三语言 SDK 的分发覆盖**:六类挂点全部分发(onRun/onLlm/onTool/onContext/onMemoryWrite/onMemoryRead/onSuspend/onResume),本地 Rust hook 与管线扩展行为对等。
 
 ## 典型用法对照
 

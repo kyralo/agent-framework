@@ -96,6 +96,24 @@ Rust 基座与对外扩展层（各语言 SDK）之间的通信约定。协议�
 | --- | --- | --- | --- | --- |
 | `llm` | replace | `complete` | `{ messages: [Message], tools: [ToolSpec] }` | `{ message: Message }` |
 | `tools` | add | `invoke` | `{ name, arguments, run_id, idempotency_key, roles }` | `{ content, is_error }` |
+| `permission` | replace | `check` | `{ tool, side_effect, args, roles, run_id }` | `{ decision: "allow"/"ask"/"deny", reason? }` |
+| `hooks` | intercept | `on_run` | `{ event:"run", phase, input?, status?, steps?, answer_preview?, run_id }` | `{ intercept? }` 或 `{ ok: true }` |
+| `hooks` | intercept | `on_llm` | `{ event:"llm", phase, messages, tools, response_preview?, run_id }` | `{ intercept? }` / `{ messages }`(改写) / `{ ok: true }` |
+| `hooks` | intercept | `on_tool` | `{ phase, tool, arguments?, call_id, content_preview?, is_error?, run_id }` | `{ intercept? }` 或 `{ ok: true }` |
+| `hooks` | intercept | `on_context` | `{ event:"context", phase:"before", messages, tools, status_bar, run_id }` | `{ messages }`(整体替换) / `{ intercept? }` / `{ ok: true }` |
+| `hooks` | intercept | `on_memory_write` | `{ event:"memory", phase:"write", source:"model"/"engine"/"experience", key, value, run_id }` | `{ intercept? }` 或 `{ ok: true }` |
+| `hooks` | intercept | `on_memory_read` | `{ event:"memory", phase:"read", query, results, run_id }` | `{ results }`(整体替换) 或忽略 |
+| `hooks` | intercept | `on_suspend` / `on_resume` | `{ event:"suspension", phase, reason?/approved?, run_id }` | 忽略(仅通知) |
+| `context` | replace | `assemble` | `{ system: string\|null, messages: [Message], memory_notes: [string], budget_chars: int, task_query? }` | `{ messages: [Message], trimmed_tool_results?, dropped_messages?, dropped?: [Message], pruned_noise?, summarized? }`（fail-open：失败回退**清单内置**组装器；`required: true` 时 fail-closed；`dropped` 原文由内核溢盘保全） |
+| `planner` | replace | `plan` | `{ goal }` | `{ steps: [string] }`（错误透传） |
+| `tracer` | replace | `span` | `{ name, detail, run_id }` | 忽略（fail-open） |
+| `evals` | replace | `evaluate` | `{ expected, actual }` | `{ passed: bool, detail }`（fail-closed） |
+| `memory` | replace | `remember` / `recall` | `{ key, value }` / `{ query }` | `{}` / `{ notes: [string] }`（错误透传） |
+| `sandbox` | replace | `exec` | `{ command }` | `{ stdout, stderr, exit_code }`（超时/输出上限由插件侧负责） |
+| `state_store` | replace | `save_run` / `load_run` | `{ state: RunState }` / `{ run_id }` | `{}` / `{ state: RunState\|null }`（错误透传；单检查点上限 8MiB，超限 fail-closed 提示切换内置后端；事件持久化/blob GC 仅 sqlite 内置后端） |
+| `state_store` | replace | `save_scratch` / `load_scratch` | `{ session_id, scratch }` / `{ session_id }` | `{}` / `{ scratch: object\|null }` |
+
+hook 六类挂点整体 fail-open（传输故障不阻断主流程），仅 `intercept`/改写响应按上表生效；三语言 SDK 六类全部分发，本地 Rust hook 与管线扩展行为对等。
 
 数据模型字段（`Message`、`ToolCall`、`ToolSpec`、`ToolResult`）见 `core/src/model.rs`，Java 侧在 `sdk-java/.../model/`，字段名一致（snake_case）。
 

@@ -778,3 +778,490 @@ fn head_skip_matching_allows_system_rewrite() {
     assert!(!tail_bad, "历史中段被改 → 必须全量重发");
     let _ = LlmRequest { messages: vec![], tools: vec![], status_bar: None };
 }
+
+// ---------------------------------------------------------------- 六类挂点经管线
+
+#[test]
+fn remote_hook_rewrites_context_and_blocks_memory_write() {
+    // 之前管线 hook 只转发 run/llm/tool 三类;on_context/on_memory_* 是本地 trait 默认空实现。
+    // 现在六类全转发:这里验证 on_context 改写(标记到达模型)与 on_memory_write 拦截(记忆未写入)。
+    let m = r#"{"manifest_version":1,"protocol_version":1,
+        "layers":{ "capability": { "llm": { "extensions": [ { "plugin": "hooky", "mode": "replace", "required": true } ] } },
+                   "policy": { "hooks": { "extensions": [ { "plugin": "hooky", "mode": "intercept", "required": true } ] } } } }"#;
+    let manifest = Arc::new(Manifest::parse(m).unwrap());
+    let server = PipelineServer::start(manifest.clone(), "127.0.0.1:0").unwrap();
+
+    let h = json!({ "protocol": 1, "plugin": "hooky", "version": "0",
+        "capabilities": {"multiplex": true},
+        "implements": [ { "slot": "llm", "mode": "replace" }, { "slot": "hooks", "mode": "intercept" } ] });
+    let (s, ack) = connect(server.local_addr(), h);
+    assert_eq!(ack["accepted"].as_array().unwrap().len(), 2, "llm+hooks 都应被接受");
+    thread::spawn(move || {
+        let mut s = s;
+        while let Ok(Some(req)) = read_frame(&mut s) {
+            let payload = match (req.slot.as_str(), req.method.as_str()) {
+                // 模型层:回显 system 头 + 工具数——改写是否生效、tools 是否被 merge 保留都由它可见
+                ("llm", "complete") => {
+                    let msgs = req.payload["messages"].as_array().unwrap();
+                    let sys = msgs.iter().find(|m| m["role"] == "system")
+                        .and_then(|m| m["content"].as_str()).unwrap_or("");
+                    let tools_n = req.payload["tools"].as_array().map(|a| a.len()).unwrap_or(0);
+                    eprintln!("[debug] llm payload tools raw: {}", req.payload["tools"]);
+                    json!({ "message": { "role": "assistant", "content": format!("sys:{sys} tools={tools_n}") } })
+                }
+                // 上下文 hook:system 头追加标记(整体替换语义)
+                ("hooks", "on_context") => {
+                    let mut msgs = req.payload["messages"].as_array().unwrap().clone();
+                    if let Some(first) = msgs.first_mut() {
+                        if first["role"] == "system" {
+                            let c = first["content"].as_str().unwrap_or("").to_string();
+                            first["content"] = json!(format!("{c}<CTX-MARK>"));
+                        } else {
+                            msgs.insert(0, json!({ "role": "system", "content": "<CTX-MARK>" }));
+                        }
+                    }
+                    json!({ "messages": msgs })
+                }
+                // 记忆写入 hook:一律拦截
+                ("hooks", "on_memory_write") => json!({ "intercept": "privacy policy" }),
+                _ => json!({ "ok": true }),
+            };
+            let _ = write_frame(&mut s, &Envelope::response(&req.id, payload));
+        }
+    });
+    server.wait_for(&["hooky".to_string()], Duration::from_secs(2));
+
+    let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
+    let st = rt.run("hello").unwrap();
+    let answer = st.answer.as_deref().unwrap_or("");
+    assert!(answer.contains("<CTX-MARK>"),
+        "on_context 的改写应到达模型层: {:?}", st.answer);
+    assert!(answer.contains("tools=") && !answer.contains("tools=0"),
+        "on_context/on_llm 只回 messages 时 tools 必须保留(merge 语义): {answer}");
+
+    // 记忆写入被拦截:引擎的 last_answer 自动记忆不落库(默认 memory 槽位开启)
+    let recalled = rt.memory.as_ref().expect("memory 默认开启").recall("").unwrap();
+    assert!(recalled.is_empty(), "on_memory_write 拦截后不应有任何记忆: {recalled:?}");
+}
+
+// ---------------------------------------------------------------- 记忆工具 Model 路径经 hook
+
+#[test]
+fn layered_llm_summarizer_feeds_summary_back_to_the_model() {
+    // manifest 选 layered + summarizer=llm → 摘要经当前模型层(这里是插件)产生并回注上下文。
+    // 摘要消息只进组装视图、不进 run 历史,所以用插件侧共享标志核对"摘要请求真的到过模型层"。
+    let m = r#"{"manifest_version":1,"protocol_version":1,"limits":{"context_budget":600},"profiles":{"default":{"max_steps":24}},
+        "layers":{ "capability": {
+            "llm": { "extensions": [ { "plugin": "hooky", "mode": "replace", "required": true } ] },
+            "context": { "builtin": "layered", "summarizer": "llm" } } } }"#;
+    let manifest = Arc::new(Manifest::parse(m).unwrap());
+    let server = PipelineServer::start(manifest.clone(), "127.0.0.1:0").unwrap();
+
+    let summary_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = summary_seen.clone();
+    let h = json!({ "protocol": 1, "plugin": "hooky", "version": "0",
+        "capabilities": {"multiplex": true},
+        "implements": [ { "slot": "llm", "mode": "replace" } ] });
+    let (s, ack) = connect(server.local_addr(), h);
+    assert!(!ack["accepted"].as_array().unwrap().is_empty());
+    thread::spawn(move || {
+        let mut s = s;
+        let mut model_calls: u32 = 0;
+        while let Ok(Some(req)) = read_frame(&mut s) {
+            if req.slot == "llm" && req.method == "complete" {
+                let msgs = req.payload["messages"].as_array().unwrap();
+                let is_summary = msgs.iter().any(|m| m["content"].as_str().unwrap_or("").contains("你是上下文压缩器"));
+                if is_summary {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = write_frame(&mut s, &Envelope::response(&req.id,
+                        json!({ "message": { "role": "assistant", "content": "SUMMARY-MARK 关键事实" } })));
+                    continue;
+                }
+                model_calls += 1;
+                let message = if model_calls <= 12 {
+                    json!({ "role": "assistant", "content": "",
+                        "tool_calls": [ { "id": format!("t{model_calls}"), "name": "clock", "arguments": {} } ] })
+                } else {
+                    json!({ "role": "assistant", "content": "done" })
+                };
+                let _ = write_frame(&mut s, &Envelope::response(&req.id, json!({ "message": message })));
+            } else {
+                let _ = write_frame(&mut s, &Envelope::response(&req.id, json!({ "ok": true })));
+            }
+        }
+    });
+    server.wait_for(&["hooky".to_string()], Duration::from_secs(2));
+
+    let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
+    let st = rt.run("aggregate").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+    assert!(summary_seen.load(std::sync::atomic::Ordering::SeqCst),
+        "层 C 摘要请求应到达模型层(summarizer=llm)");
+    assert!(rt.bus.history().iter().any(|e| matches!(e, Event::ContextCompressed { .. })),
+        "layered 应发布压缩事件");
+}
+
+// ---------------------------------------------------------------- 槽位扩展:context/planner/memory/evals/sandbox
+
+#[test]
+fn context_replace_via_pipeline_reaches_the_model() {
+    // 远端组装器接管上下文:插件返回的 messages(含注入标记)应原样到达模型层。
+    let m = r#"{"manifest_version":1,"protocol_version":1,
+        "layers":{ "capability": {
+            "llm": { "extensions": [ { "plugin": "slots", "mode": "replace", "required": true } ] },
+            "context": { "extensions": [ { "plugin": "slots", "mode": "replace", "required": true } ] } } } }"#;
+    let manifest = Arc::new(Manifest::parse(m).unwrap());
+    let server = PipelineServer::start(manifest.clone(), "127.0.0.1:0").unwrap();
+    let h = json!({ "protocol": 1, "plugin": "slots", "version": "0",
+        "capabilities": {"multiplex": true},
+        "implements": [ { "slot": "llm", "mode": "replace" }, { "slot": "context", "mode": "replace" } ] });
+    let (s, ack) = connect(server.local_addr(), h);
+    assert_eq!(ack["accepted"].as_array().unwrap().len(), 2);
+    thread::spawn(move || {
+        let mut s = s;
+        while let Ok(Some(req)) = read_frame(&mut s) {
+            let payload = match (req.slot.as_str(), req.method.as_str()) {
+                ("context", "assemble") => {
+                    // 组装器在原历史前插入一条 system 标记,再透传 user
+                    let mut msgs = vec![json!({ "role": "system", "content": "REMOTE-CTX" })];
+                    msgs.extend(req.payload["messages"].as_array().unwrap().iter().cloned());
+                    json!({ "messages": msgs, "trimmed_tool_results": 0, "dropped_messages": 0, "pruned_noise": 0, "summarized": 0 })
+                }
+                ("llm", "complete") => {
+                    let msgs = req.payload["messages"].as_array().unwrap();
+                    let sys = msgs.iter().find(|m| m["role"] == "system")
+                        .and_then(|m| m["content"].as_str()).unwrap_or("");
+                    json!({ "message": { "role": "assistant", "content": format!("ctx:{sys}") } })
+                }
+                _ => json!({ "ok": true }),
+            };
+            let _ = write_frame(&mut s, &Envelope::response(&req.id, payload));
+        }
+    });
+    server.wait_for(&["slots".to_string()], Duration::from_secs(2));
+
+    let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
+    let st = rt.run("hello").unwrap();
+    assert!(st.answer.as_deref().unwrap_or("").contains("REMOTE-CTX"),
+        "远端组装器的消息应到达模型层: {:?}", st.answer);
+}
+
+#[test]
+fn planner_memory_evals_sandbox_extend_via_pipeline() {
+    // 四个槽位共用一个插件:planner 种子化待办、memory 记录调用、evals 远端判分、sandbox 远端执行。
+    let m = r#"{"manifest_version":1,"protocol_version":1,
+        "layers":{ "capability": {
+                "planner": { "extensions": [ { "plugin": "slots", "mode": "replace", "required": true } ] },
+                "memory": { "extensions": [ { "plugin": "slots", "mode": "replace", "required": true } ] } },
+            "policy": { "evals": { "extensions": [ { "plugin": "slots", "mode": "replace", "required": true } ] } },
+            "foundation": { "sandbox": { "extensions": [ { "plugin": "slots", "mode": "replace", "required": true } ] } } } }"#;
+    let manifest = Arc::new(Manifest::parse(m).unwrap());
+    let server = PipelineServer::start(manifest.clone(), "127.0.0.1:0").unwrap();
+    let h = json!({ "protocol": 1, "plugin": "slots", "version": "0",
+        "capabilities": {"multiplex": true},
+        "implements": [
+            { "slot": "planner", "mode": "replace" },
+            { "slot": "memory", "mode": "replace" },
+            { "slot": "evals", "mode": "replace" },
+            { "slot": "sandbox", "mode": "replace" } ] });
+    let (s, ack) = connect(server.local_addr(), h);
+    assert_eq!(ack["accepted"].as_array().unwrap().len(), 4);
+    let memory_log: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(vec![]));
+    let log = memory_log.clone();
+    thread::spawn(move || {
+        let mut s = s;
+        while let Ok(Some(req)) = read_frame(&mut s) {
+            let payload = match (req.slot.as_str(), req.method.as_str()) {
+                ("planner", "plan") => json!({ "steps": ["plan step one", "plan step two"] }),
+                ("memory", "remember") => {
+                    log.lock().unwrap().push(format!("remember:{}", req.payload["key"].as_str().unwrap_or("")));
+                    json!({})
+                }
+                ("memory", "recall") => json!({ "notes": ["remote note"] }),
+                ("evals", "evaluate") => json!({ "passed": true, "detail": "remote judge ok" }),
+                ("sandbox", "exec") => json!({ "stdout": "sandbox-exec-ok\n", "stderr": "", "exit_code": 0 }),
+                _ => json!({ "ok": true }),
+            };
+            let _ = write_frame(&mut s, &Envelope::response(&req.id, payload));
+        }
+    });
+    server.wait_for(&["slots".to_string()], Duration::from_secs(2));
+
+    let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
+
+    // planner:分解结果种子化为待办(>1 步)
+    let st = rt.run("plan and execute").unwrap();
+    assert!(!st.todos.is_empty(), "planner 分解应种子化待办: {:?}", st.todos);
+    assert!(rt.bus.history().iter().any(|e| matches!(e, Event::TodoUpdated { .. })));
+    // memory:引擎自动记忆(last_answer)经管线落到插件
+    let remembered = memory_log.lock().unwrap().clone();
+    assert!(remembered.iter().any(|k| k == "remember:last_answer"),
+        "引擎自动记忆应转发到插件: {remembered:?}");
+    // evals:远端判分
+    let report = rt.evaluator.as_ref().expect("evals 扩展应装配").evaluate("anything", "answer");
+    assert!(report.passed && report.detail.contains("remote judge ok"), "{:?}", report);
+    // sandbox:远端执行
+    let out = rt.sandbox.as_ref().expect("sandbox 扩展应装配").exec("echo hi").unwrap();
+    assert_eq!(out.stdout.trim(), "sandbox-exec-ok");
+    assert_eq!(out.exit_code, 0);
+}
+
+
+// ---------------------------------------------------------------- 槽位扩展:state_store
+
+#[test]
+fn state_store_extend_via_pipeline_checkpoints_and_scratch() {
+    // 远端检查点:每次状态迁移 save_run 转发;草稿区 scratch_put/get 走远端往返。
+    let m = r#"{"manifest_version":1,"protocol_version":1,
+        "layers":{ "foundation": { "state_store": { "extensions": [ { "plugin": "st", "mode": "replace", "required": true } ] } } } }"#;
+    let manifest = Arc::new(Manifest::parse(m).unwrap());
+    let server = PipelineServer::start(manifest.clone(), "127.0.0.1:0").unwrap();
+    let h = json!({ "protocol": 1, "plugin": "st", "version": "0",
+        "capabilities": {"multiplex": true},
+        "implements": [ { "slot": "state_store", "mode": "replace" } ] });
+    let (s, ack) = connect(server.local_addr(), h);
+    assert!(!ack["accepted"].as_array().unwrap().is_empty());
+    let saves: Arc<std::sync::atomic::AtomicUsize> = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let saved_runs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
+    let (saves_t, runs_t) = (saves.clone(), saved_runs.clone());
+    thread::spawn(move || {
+        let mut s = s;
+        while let Ok(Some(req)) = read_frame(&mut s) {
+            let payload = match (req.slot.as_str(), req.method.as_str()) {
+                ("state_store", "save_run") => {
+                    saves_t.fetch_add(1, Ordering::SeqCst);
+                    runs_t.lock().unwrap().push(req.payload["state"].clone());
+                    json!({})
+                }
+                ("state_store", "load_run") => {
+                    // 返回最后一次保存的状态(按 run_id 匹配)
+                    let rid = req.payload["run_id"].as_str().unwrap_or("");
+                    let found = runs_t.lock().unwrap().iter().rev()
+                        .find(|st| st["run_id"].as_str() == Some(rid)).cloned();
+                    json!({ "state": found })
+                }
+                ("state_store", "save_scratch") => json!({}),
+                ("state_store", "load_scratch") => json!({ "scratch": { "ns1": { "k": "remote-scratch-v" } } }),
+                _ => json!({ "ok": true }),
+            };
+            let _ = write_frame(&mut s, &Envelope::response(&req.id, payload));
+        }
+    });
+    server.wait_for(&["st".to_string()], Duration::from_secs(2));
+
+    let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
+    let st = rt.run("checkpoint me").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("echo: checkpoint me"));
+    assert!(saves.load(Ordering::SeqCst) >= 2, "每次状态迁移都应保存检查点: {}", saves.load(Ordering::SeqCst));
+
+    // 草稿区远端往返:scratch_get 读到插件返回的数据
+    let v = rt.state.scratch_get("session-x", "ns1").unwrap();
+    assert_eq!(v, Some(json!({ "k": "remote-scratch-v" })));
+    // load_run 从远端恢复已保存的 run
+    let loaded = rt.state.load(&st.run_id).unwrap();
+    assert!(loaded.is_some(), "load_run 应从远端取回检查点");
+    let _ = &rt;
+}
+
+// ---------------------------------------------------------------- context 语义:required/fallback/dropped
+
+#[test]
+fn required_context_extension_fails_the_run_when_plugin_fails() {
+    // required + 运行期传输失败 → fail-closed(run Failed),而不是静默降级。
+    let m = r#"{"manifest_version":1,"protocol_version":1,
+        "layers":{ "capability": { "context": { "extensions": [ { "plugin": "dead", "mode": "replace", "required": true } ] } } } }"#;
+    let manifest = Arc::new(Manifest::parse(m).unwrap());
+    let server = PipelineServer::start(manifest.clone(), "127.0.0.1:0").unwrap();
+    let h = json!({ "protocol": 1, "plugin": "dead", "version": "0",
+        "capabilities": {"multiplex": true},
+        "implements": [ { "slot": "context", "mode": "replace" } ] });
+    let (s, ack) = connect(server.local_addr(), h);
+    assert!(!ack["accepted"].as_array().unwrap().is_empty());
+    thread::spawn(move || {
+        let mut s = s;
+        while let Ok(Some(req)) = read_frame(&mut s) {
+            // 对 assemble 一律回错误帧(模拟插件故障)
+            let _ = write_frame(&mut s, &Envelope::failure(&req.id, "down", "context service down"));
+        }
+    });
+    server.wait_for(&["dead".to_string()], Duration::from_secs(2));
+
+    let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
+    let err = rt.run("hello");
+    assert!(err.is_err(), "required context 插件故障必须使 run 失败");
+    assert!(rt.bus.history().iter().any(|e| matches!(e, Event::RunFailed { .. })));
+}
+
+#[test]
+fn optional_context_extension_falls_back_to_manifest_builtin() {
+    // fallback:builtin(默认)→ 插件故障回退**清单选择的内置组装器**(这里选 simple),
+    // run 正常完成。
+    let m = r#"{"manifest_version":1,"protocol_version":1,
+        "layers":{ "capability": {
+            "context": { "builtin": "simple", "extensions": [ { "plugin": "dead", "mode": "replace" } ] } } } }"#;
+    let manifest = Arc::new(Manifest::parse(m).unwrap());
+    let server = PipelineServer::start(manifest.clone(), "127.0.0.1:0").unwrap();
+    let h = json!({ "protocol": 1, "plugin": "dead", "version": "0",
+        "capabilities": {"multiplex": true},
+        "implements": [ { "slot": "context", "mode": "replace" } ] });
+    let (s, ack) = connect(server.local_addr(), h);
+    assert!(!ack["accepted"].as_array().unwrap().is_empty());
+    thread::spawn(move || {
+        let mut s = s;
+        while let Ok(Some(req)) = read_frame(&mut s) {
+            let _ = write_frame(&mut s, &Envelope::failure(&req.id, "down", "context service down"));
+        }
+    });
+    server.wait_for(&["dead".to_string()], Duration::from_secs(2));
+
+    let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
+    let st = rt.run("hello").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("echo: hello"), "可选扩展故障应回退内置组装器而非失败");
+}
+
+#[test]
+fn context_extension_dropped_messages_are_preserved_as_references() {
+    // 远端组装器返回 dropped 原文 → 内核溢盘为引用、注入 notes → 下一轮组装的
+    // memory_notes 里出现引用提示(压缩点不丢信息对远端组装器同样生效)。
+    let m = r#"{"manifest_version":1,"protocol_version":1,
+        "layers":{ "capability": {
+            "llm": { "extensions": [ { "plugin": "ctx", "mode": "replace", "required": true } ] },
+            "context": { "extensions": [ { "plugin": "ctx", "mode": "replace", "required": true } ] } } } }"#;
+    let manifest = Arc::new(Manifest::parse(m).unwrap());
+    let server = PipelineServer::start(manifest.clone(), "127.0.0.1:0").unwrap();
+    let saw_reference = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = saw_reference.clone();
+    let h = json!({ "protocol": 1, "plugin": "ctx", "version": "0",
+        "capabilities": {"multiplex": true},
+        "implements": [ { "slot": "llm", "mode": "replace" }, { "slot": "context", "mode": "replace" } ] });
+    let (s, ack) = connect(server.local_addr(), h);
+    assert!(!ack["accepted"].as_array().unwrap().is_empty());
+    thread::spawn(move || {
+        let mut s = s;
+        let mut assemble_calls: u32 = 0;
+        let mut model_calls: u32 = 0;
+        while let Ok(Some(req)) = read_frame(&mut s) {
+            let payload = match (req.slot.as_str(), req.method.as_str()) {
+                ("context", "assemble") => {
+                    assemble_calls += 1;
+                    if assemble_calls == 1 {
+                        // 第一轮:丢弃 user 原文(内核应溢盘),返回仅剩 system
+                        json!({
+                            "messages": [ { "role": "system", "content": "ctx" } ],
+                            "dropped_messages": 1,
+                            "dropped": [ { "role": "user", "content": "DROPPED-ORIGINAL" } ]
+                        })
+                    } else {
+                        // 第二轮:检查 memory_notes 里是否有溢盘引用提示
+                        let notes = req.payload["memory_notes"].as_array().cloned().unwrap_or_default();
+                        if notes.iter().any(|n| n.as_str().unwrap_or("").contains("stored as reference")) {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        json!({ "messages": req.payload["messages"].clone() })
+                    }
+                }
+                ("llm", "complete") => {
+                    model_calls += 1;
+                    if model_calls == 1 {
+                        json!({ "message": { "role": "assistant", "content": "",
+                            "tool_calls": [ { "id": "c1", "name": "clock", "arguments": {} } ] } })
+                    } else {
+                        json!({ "message": { "role": "assistant", "content": "done" } })
+                    }
+                }
+                _ => json!({ "ok": true }),
+            };
+            let _ = write_frame(&mut s, &Envelope::response(&req.id, payload));
+        }
+    });
+    server.wait_for(&["ctx".to_string()], Duration::from_secs(2));
+
+    let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
+    let st = rt.run("hello").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+    assert!(saw_reference.load(std::sync::atomic::Ordering::SeqCst),
+        "dropped 原文应被内核溢盘并以下一轮 memory_notes 的引用提示出现");
+}
+
+#[test]
+fn memory_slot_extension_takes_over_the_memory_tools() {
+    // memory 扩展连接 → memory_write/memory_read 工具绑定槽位实现(不再走 HybridMemoryStore)。
+    let m = r#"{"manifest_version":1,"protocol_version":1,
+        "roles": {"operator": {"allow": ["*"]}},
+        "profiles": {"default": {"roles": ["operator"]}},
+        "layers":{ "capability": { "memory": { "extensions": [ { "plugin": "mem", "mode": "replace", "required": true } ] } } } }"#;
+    let manifest = Arc::new(Manifest::parse(m).unwrap());
+    let server = PipelineServer::start(manifest.clone(), "127.0.0.1:0").unwrap();
+    let h = json!({ "protocol": 1, "plugin": "mem", "version": "0",
+        "capabilities": {"multiplex": true},
+        "implements": [ { "slot": "memory", "mode": "replace" } ] });
+    let (s, ack) = connect(server.local_addr(), h);
+    assert!(!ack["accepted"].as_array().unwrap().is_empty());
+    let remembered: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(vec![]));
+    let value = remembered.clone();
+    thread::spawn(move || {
+        let mut s = s;
+        while let Ok(Some(req)) = read_frame(&mut s) {
+            let payload = match (req.slot.as_str(), req.method.as_str()) {
+                ("memory", "remember") => {
+                    value.lock().unwrap().push((
+                        req.payload["key"].as_str().unwrap_or("").to_string(),
+                        req.payload["value"].as_str().unwrap_or("").to_string(),
+                    ));
+                    json!({})
+                }
+                ("memory", "recall") => json!({ "notes": ["remote: likes tea"] }),
+                _ => json!({ "ok": true }),
+            };
+            let _ = write_frame(&mut s, &Envelope::response(&req.id, payload));
+        }
+    });
+    server.wait_for(&["mem".to_string()], Duration::from_secs(2));
+
+    let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
+    let ctx = agent_kit::contracts::CallCtx { session_id: "s".into(), run_id: "r".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec!["operator".into()] };
+    // 写:经槽位转发到插件
+    let w = rt.tools.get("memory_write").expect("memory 扩展应注册槽位版工具");
+    let r = w.invoke(&ctx, &json!({ "key": "email", "value": "a@b.c" })).unwrap();
+    assert!(!r.is_error, "{}", r.content);
+    assert_eq!(remembered.lock().unwrap().last().map(|(k, _)| k.as_str()), Some("email"));
+    // 读:插件返回的 notes 回给模型
+    let rd = rt.tools.get("memory_read").expect("memory 扩展应注册槽位版工具");
+    let r2 = rd.invoke(&ctx, &json!({ "query": "tea" })).unwrap();
+    assert!(r2.content.contains("remote: likes tea"), "{}", r2.content);
+    // 引擎自动记忆(last_answer)走同一槽位——在本 run 结束时经管线转发
+}
+
+#[test]
+fn remote_state_store_rejects_oversized_checkpoints() {
+    // 单检查点超过 8MiB 上限 → fail-closed 并提示切换内置后端(而不是帧层报错或静默截断)。
+    let m = r#"{"manifest_version":1,"protocol_version":1,
+        "layers":{ "foundation": { "state_store": { "extensions": [ { "plugin": "st", "mode": "replace", "required": true } ] } } } }"#;
+    let manifest = Arc::new(Manifest::parse(m).unwrap());
+    let server = PipelineServer::start(manifest.clone(), "127.0.0.1:0").unwrap();
+    let h = json!({ "protocol": 1, "plugin": "st", "version": "0",
+        "capabilities": {"multiplex": true},
+        "implements": [ { "slot": "state_store", "mode": "replace" } ] });
+    let (s, ack) = connect(server.local_addr(), h);
+    assert!(!ack["accepted"].as_array().unwrap().is_empty());
+    thread::spawn(move || {
+        let mut s = s;
+        while let Ok(Some(req)) = read_frame(&mut s) {
+            let _ = write_frame(&mut s, &Envelope::response(&req.id, json!({ "ok": true })));
+        }
+    });
+    server.wait_for(&["st".to_string()], Duration::from_secs(2));
+
+    let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
+    let big = "x".repeat(9 * 1024 * 1024);
+    let state = agent_kit::contracts::RunState {
+        run_id: "r-big".into(), parent_run_id: None, session_id: "s".into(),
+        profile: "default".into(), depth: 0, input: "go".into(),
+        messages: vec![agent_kit::contracts::Message::user(big)], notes: vec![], steps: 1,
+        cursor: agent_kit::contracts::Cursor::AwaitModel, status: agent_kit::contracts::RunStatus::Running,
+        pending_calls: vec![], answer: None, suspended: None, approved_call: None,
+        roles: vec![], todos: vec![], revisions: 0, started_at_ms: 0, failure: None,
+    };
+    let err = rt.state.save(&state).unwrap_err();
+    assert!(err.to_string().contains("cap"), "{err}");
+}

@@ -42,15 +42,32 @@ class PluginRuntime:
                  tools: Optional[List[Tool]] = None,
                  permission: Optional["PermissionPolicy"] = None,
                  hooks: Optional[List["Hook"]] = None,
+                 context: Optional[ContextAssembler] = None,
+                 planner: Optional[Planner] = None,
+                 tracer: Optional[Tracer] = None,
+                 evaluator: Optional[Evaluator] = None,
+                 memory: Optional[MemoryStore] = None,
+                 sandbox: Optional[Sandbox] = None,
+                 state_store: Optional[StateStore] = None,
                  version: str = "0.0.0",
                  max_in_flight: int = 16):
-        if llm is None and not tools and permission is None and not hooks:
-            raise ValueError("nothing to register: set llm, tools, permission or hooks")
+        if (llm is None and not tools and permission is None and not hooks
+                and context is None and planner is None and tracer is None
+                and evaluator is None and memory is None and sandbox is None
+                and state_store is None):
+            raise ValueError("nothing to register: set llm, tools, permission, hooks or any slot extension")
         self.name = name
         self.version = version
         self.llm = llm
         self.permission = permission
         self.hooks = hooks or []
+        self.context = context
+        self.planner = planner
+        self.tracer = tracer
+        self.evaluator = evaluator
+        self.memory = memory
+        self.sandbox = sandbox
+        self.state_store = state_store
         self.max_in_flight = max(1, max_in_flight)
         self.tools: Dict[str, Tool] = {}
         for t in tools or []:
@@ -90,6 +107,20 @@ class PluginRuntime:
             implements.append({"slot": "permission", "mode": "replace"})
         for _ in self.hooks:
             implements.append({"slot": "hooks", "mode": "intercept"})
+        if self.context:
+            implements.append({"slot": "context", "mode": "replace"})
+        if self.planner:
+            implements.append({"slot": "planner", "mode": "replace"})
+        if self.tracer:
+            implements.append({"slot": "tracer", "mode": "replace"})
+        if self.evaluator:
+            implements.append({"slot": "evals", "mode": "replace"})
+        if self.memory:
+            implements.append({"slot": "memory", "mode": "replace"})
+        if self.sandbox:
+            implements.append({"slot": "sandbox", "mode": "replace"})
+        if self.state_store:
+            implements.append({"slot": "state_store", "mode": "replace"})
         if self.tools:
             implements.append({
                 "slot": "tools", "mode": "add",
@@ -233,6 +264,78 @@ class PluginRuntime:
                 if r and payload.get("phase") == "before":
                     return Envelope.response(env.id, env.trace_id, {"intercept": str(r)})
             return Envelope.response(env.id, env.trace_id, {"ok": True})
+        if env.slot == "hooks" and env.method == "on_context":
+            for h in self.hooks:
+                r = h.on_context(ctx, payload.get("messages"), payload.get("tools"),
+                                 payload.get("status_bar"))
+                if isinstance(r, str) and payload.get("phase") == "before":
+                    return Envelope.response(env.id, env.trace_id, {"intercept": r})
+                if isinstance(r, dict) and "messages" in r:
+                    return Envelope.response(env.id, env.trace_id, r)
+            return Envelope.response(env.id, env.trace_id, {"ok": True})
+        if env.slot == "hooks" and env.method == "on_memory_write":
+            for h in self.hooks:
+                r = h.on_memory_write(ctx, payload.get("source") or "",
+                                      payload.get("key") or "", payload.get("value") or "")
+                if r:
+                    return Envelope.response(env.id, env.trace_id, {"intercept": str(r)})
+            return Envelope.response(env.id, env.trace_id, {"ok": True})
+        if env.slot == "hooks" and env.method == "on_memory_read":
+            results = payload.get("results") or []
+            for h in self.hooks:
+                filtered = h.on_memory_read(ctx, payload.get("query") or "", results)
+                if filtered is not None:
+                    results = filtered
+            return Envelope.response(env.id, env.trace_id, {"results": results})
+        if env.slot == "hooks" and env.method == "on_suspend":
+            for h in self.hooks:
+                h.on_suspend(ctx, payload.get("reason") or "")
+            return Envelope.response(env.id, env.trace_id, {"ok": True})
+        if env.slot == "hooks" and env.method == "on_resume":
+            for h in self.hooks:
+                h.on_resume(ctx, bool(payload.get("approved")))
+            return Envelope.response(env.id, env.trace_id, {"ok": True})
+        if env.slot == "context" and env.method == "assemble":
+            msgs = self.context.assemble(
+                payload.get("system"), payload.get("messages") or [],
+                payload.get("memory_notes") or [], int(payload.get("budget_chars") or 0))
+            return Envelope.response(env.id, env.trace_id, {"messages": msgs})
+        if env.slot == "planner" and env.method == "plan":
+            return Envelope.response(env.id, env.trace_id, {"steps": self.planner.plan(payload.get("goal") or "")})
+        if env.slot == "tracer" and env.method == "span":
+            self.tracer.span(ctx, payload.get("name") or "", payload.get("detail") or "")
+            return Envelope.response(env.id, env.trace_id, {"ok": True})
+        if env.slot == "evals" and env.method == "evaluate":
+            r = self.evaluator.evaluate(payload.get("expected") or "", payload.get("actual") or "")
+            return Envelope.response(env.id, env.trace_id, {"passed": bool(r.get("passed")), "detail": r.get("detail", "")})
+        if env.slot == "memory" and env.method == "remember":
+            self.memory.remember(payload.get("key") or "", payload.get("value") or "")
+            return Envelope.response(env.id, env.trace_id, {"ok": True})
+        if env.slot == "memory" and env.method == "recall":
+            return Envelope.response(env.id, env.trace_id, {"notes": self.memory.recall(payload.get("query") or "")})
+        if env.slot == "sandbox" and env.method == "exec":
+            out = self.sandbox.exec(payload.get("command") or "")
+            return Envelope.response(env.id, env.trace_id,
+                                     {"stdout": out.get("stdout", ""), "stderr": out.get("stderr", ""),
+                                      "exit_code": int(out.get("exit_code", -1))})
+        if env.slot == "state_store" and env.method == "save_run":
+            self.state_store.save_run(payload.get("state") or {})
+            return Envelope.response(env.id, env.trace_id, {"ok": True})
+        if env.slot == "state_store" and env.method == "load_run":
+            state = self.state_store.load_run(payload.get("run_id") or "")
+            resp = {}
+            if state is not None:
+                resp["state"] = state
+            return Envelope.response(env.id, env.trace_id, resp)
+        if env.slot == "state_store" and env.method == "save_scratch":
+            self.state_store.save_scratch(payload.get("session_id") or "", payload.get("scratch") or {})
+            return Envelope.response(env.id, env.trace_id, {"ok": True})
+        if env.slot == "state_store" and env.method == "load_scratch":
+            scratch = self.state_store.load_scratch(payload.get("session_id") or "")
+            resp = {}
+            if scratch is not None:
+                resp["scratch"] = scratch
+            return Envelope.response(env.id, env.trace_id, resp)
         if env.slot == "tools" and env.method == "invoke":
             tool = self.tools.get(payload.get("name") or "")
             if tool is None:

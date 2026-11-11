@@ -51,6 +51,13 @@ public final class PluginRuntime {
     private final Map<String, Tool> tools;
     private final com.agentkit.sdk.spi.PermissionPolicy permission;
     private final java.util.List<com.agentkit.sdk.spi.Hook> hooks;
+    private final com.agentkit.sdk.spi.ContextAssembler context;
+    private final com.agentkit.sdk.spi.Planner planner;
+    private final com.agentkit.sdk.spi.Tracer tracer;
+    private final com.agentkit.sdk.spi.Evaluator evaluator;
+    private final com.agentkit.sdk.spi.MemoryStore memory;
+    private final com.agentkit.sdk.spi.Sandbox sandbox;
+    private final com.agentkit.sdk.spi.StateStore stateStore;
     private final int maxInFlight;
 
     private Socket socket;
@@ -76,6 +83,13 @@ public final class PluginRuntime {
         this.tools = Map.copyOf(b.tools);
         this.permission = b.permission;
         this.hooks = List.copyOf(b.hooks);
+        this.context = b.context;
+        this.planner = b.planner;
+        this.tracer = b.tracer;
+        this.evaluator = b.evaluator;
+        this.memory = b.memory;
+        this.sandbox = b.sandbox;
+        this.stateStore = b.stateStore;
         this.maxInFlight = b.maxInFlight;
     }
 
@@ -89,6 +103,13 @@ public final class PluginRuntime {
         private LlmProvider llm;
         private com.agentkit.sdk.spi.PermissionPolicy permission;
         private final java.util.List<com.agentkit.sdk.spi.Hook> hooks = new java.util.ArrayList<>();
+        private com.agentkit.sdk.spi.ContextAssembler context;
+        private com.agentkit.sdk.spi.Planner planner;
+        private com.agentkit.sdk.spi.Tracer tracer;
+        private com.agentkit.sdk.spi.Evaluator evaluator;
+        private com.agentkit.sdk.spi.MemoryStore memory;
+        private com.agentkit.sdk.spi.Sandbox sandbox;
+        private com.agentkit.sdk.spi.StateStore stateStore;
         private final Map<String, Tool> tools = new LinkedHashMap<>();
         private int maxInFlight = 8;
 
@@ -119,6 +140,48 @@ public final class PluginRuntime {
             return this;
         }
 
+        /** 替换上下文组装器（replace 槽位；内核侧 fail-open 回退内置组装器）。 */
+        public Builder context(com.agentkit.sdk.spi.ContextAssembler context) {
+            this.context = context;
+            return this;
+        }
+
+        /** 替换任务规划器（replace 槽位；错误透传）。 */
+        public Builder planner(com.agentkit.sdk.spi.Planner planner) {
+            this.planner = planner;
+            return this;
+        }
+
+        /** 替换追踪器（replace 槽位；fail-open）。 */
+        public Builder tracer(com.agentkit.sdk.spi.Tracer tracer) {
+            this.tracer = tracer;
+            return this;
+        }
+
+        /** 替换评测器（replace 槽位；fail-closed）。 */
+        public Builder evaluator(com.agentkit.sdk.spi.Evaluator evaluator) {
+            this.evaluator = evaluator;
+            return this;
+        }
+
+        /** 替换记忆存储（replace 槽位；错误透传）。 */
+        public Builder memory(com.agentkit.sdk.spi.MemoryStore memory) {
+            this.memory = memory;
+            return this;
+        }
+
+        /** 替换沙箱（replace 槽位；内核注册 run_command 工具）。 */
+        public Builder sandbox(com.agentkit.sdk.spi.Sandbox sandbox) {
+            this.sandbox = sandbox;
+            return this;
+        }
+
+        /** 替换状态存储（replace 槽位；错误透传，实现须自行容灾）。 */
+        public Builder stateStore(com.agentkit.sdk.spi.StateStore stateStore) {
+            this.stateStore = stateStore;
+            return this;
+        }
+
         /** 向骨架新增一个工具。 */
         public Builder tool(Tool tool) {
             String toolName = tool.spec().name();
@@ -135,8 +198,8 @@ public final class PluginRuntime {
         }
 
         public PluginRuntime build() {
-            if (llm == null && tools.isEmpty() && permission == null && hooks.isEmpty()) {
-                throw new IllegalStateException("nothing to register: set llm(), tool(), permission() or hook()");
+            if (llm == null && tools.isEmpty() && permission == null && hooks.isEmpty() && context == null && planner == null && tracer == null && evaluator == null && memory == null && sandbox == null && stateStore == null) {
+                throw new IllegalStateException("nothing to register: set llm(), tool(), permission(), hook() or any slot extension");
             }
             return new PluginRuntime(this);
         }
@@ -192,6 +255,13 @@ public final class PluginRuntime {
         for (com.agentkit.sdk.spi.Hook h : hooks) {
             implementsArr.add(slotNode(com.agentkit.sdk.spi.Hook.class));
         }
+        if (context != null) implementsArr.add(slotNode(com.agentkit.sdk.spi.ContextAssembler.class));
+        if (planner != null) implementsArr.add(slotNode(com.agentkit.sdk.spi.Planner.class));
+        if (tracer != null) implementsArr.add(slotNode(com.agentkit.sdk.spi.Tracer.class));
+        if (evaluator != null) implementsArr.add(slotNode(com.agentkit.sdk.spi.Evaluator.class));
+        if (memory != null) implementsArr.add(slotNode(com.agentkit.sdk.spi.MemoryStore.class));
+        if (sandbox != null) implementsArr.add(slotNode(com.agentkit.sdk.spi.Sandbox.class));
+        if (stateStore != null) implementsArr.add(slotNode(com.agentkit.sdk.spi.StateStore.class));
         if (!tools.isEmpty()) {
             ObjectNode node = slotNode(Tool.class);
             ArrayNode specs = node.putArray("tools");
@@ -348,6 +418,36 @@ public final class PluginRuntime {
             if (d.reason() != null) out.put("reason", d.reason());
             return Envelope.response(req.id(), req.traceId(), out);
         }
+        if ("hooks".equals(req.slot()) && "on_run".equals(req.method())) {
+            JsonNode hp = req.payload();
+            for (com.agentkit.sdk.spi.Hook h : hooks) {
+                String r = h.onRun(ctx, hp.path("phase").asText(""),
+                        hp.path("input").asText(""), hp.path("status").asText(""),
+                        hp.path("steps").asInt(0), hp.path("answer_preview").asText(""));
+                if (r != null && "before".equals(hp.path("phase").asText())) {
+                    return Envelope.response(req.id(), req.traceId(),
+                            Json.MAPPER.createObjectNode().put("intercept", r));
+                }
+            }
+            return Envelope.response(req.id(), req.traceId(), Json.MAPPER.createObjectNode().put("ok", true));
+        }
+        if ("hooks".equals(req.slot()) && "on_llm".equals(req.method())) {
+            JsonNode hp = req.payload();
+            for (com.agentkit.sdk.spi.Hook h : hooks) {
+                Object r = h.onLlm(ctx, hp.path("phase").asText(""),
+                        hp.path("messages"), hp.path("tools"), hp.path("response_preview").asText(""));
+                if ("before".equals(hp.path("phase").asText())) {
+                    if (r instanceof String s) {
+                        return Envelope.response(req.id(), req.traceId(),
+                                Json.MAPPER.createObjectNode().put("intercept", s));
+                    }
+                    if (r instanceof ObjectNode o && o.has("messages")) {
+                        return Envelope.response(req.id(), req.traceId(), o);
+                    }
+                }
+            }
+            return Envelope.response(req.id(), req.traceId(), Json.MAPPER.createObjectNode().put("ok", true));
+        }
         if ("hooks".equals(req.slot()) && "on_tool".equals(req.method())) {
             JsonNode hp = req.payload();
             for (com.agentkit.sdk.spi.Hook h : hooks) {
@@ -370,6 +470,135 @@ public final class PluginRuntime {
             }
             ToolResult result = tool.invoke(ctx, req.payload().path("arguments"));
             return Envelope.response(req.id(), req.traceId(), Json.MAPPER.valueToTree(result));
+        }
+        if ("context".equals(req.slot()) && "assemble".equals(req.method())) {
+            JsonNode hp = req.payload();
+            List<Message> history = new java.util.ArrayList<>();
+            hp.path("messages").forEach(n -> history.add(Json.MAPPER.convertValue(n, Message.class)));
+            List<String> notes = new java.util.ArrayList<>();
+            hp.path("memory_notes").forEach(n -> notes.add(n.asText("")));
+            String system = hp.path("system").isTextual() ? hp.path("system").asText() : null;
+            List<Message> assembled = context.assemble(system, history, notes, hp.path("budget_chars").asLong(0));
+            ObjectNode out = Json.MAPPER.createObjectNode();
+            var arr = out.putArray("messages");
+            assembled.forEach(m -> arr.add(Json.MAPPER.valueToTree(m)));
+            // 压缩报告计数由 SDK 侧实现不产出(置 0)——需要上报压缩统计的扩展直接实现内核协议
+            return Envelope.response(req.id(), req.traceId(), out);
+        }
+        if ("planner".equals(req.slot()) && "plan".equals(req.method())) {
+            java.util.List<String> steps = planner.plan(req.payload().path("goal").asText(""));
+            ObjectNode out = Json.MAPPER.createObjectNode();
+            var arr = out.putArray("steps");
+            steps.forEach(arr::add);
+            return Envelope.response(req.id(), req.traceId(), out);
+        }
+        if ("tracer".equals(req.slot()) && "span".equals(req.method())) {
+            tracer.span(ctx, req.payload().path("name").asText(""), req.payload().path("detail").asText(""));
+            return Envelope.response(req.id(), req.traceId(), Json.MAPPER.createObjectNode().put("ok", true));
+        }
+        if ("evals".equals(req.slot()) && "evaluate".equals(req.method())) {
+            com.agentkit.sdk.spi.Evaluator.Report r = evaluator.evaluate(
+                    req.payload().path("expected").asText(""), req.payload().path("actual").asText(""));
+            ObjectNode out = Json.MAPPER.createObjectNode().put("passed", r.passed());
+            if (r.detail() != null) out.put("detail", r.detail());
+            return Envelope.response(req.id(), req.traceId(), out);
+        }
+        if ("memory".equals(req.slot()) && "remember".equals(req.method())) {
+            memory.remember(req.payload().path("key").asText(""), req.payload().path("value").asText(""));
+            return Envelope.response(req.id(), req.traceId(), Json.MAPPER.createObjectNode().put("ok", true));
+        }
+        if ("memory".equals(req.slot()) && "recall".equals(req.method())) {
+            java.util.List<String> notes = memory.recall(req.payload().path("query").asText(""));
+            ObjectNode out = Json.MAPPER.createObjectNode();
+            var arr = out.putArray("notes");
+            notes.forEach(arr::add);
+            return Envelope.response(req.id(), req.traceId(), out);
+        }
+        if ("sandbox".equals(req.slot()) && "exec".equals(req.method())) {
+            try {
+                com.agentkit.sdk.spi.Sandbox.ExecOutput o = sandbox.exec(req.payload().path("command").asText(""));
+                ObjectNode out = Json.MAPPER.createObjectNode()
+                        .put("stdout", o.stdout()).put("stderr", o.stderr()).put("exit_code", o.exitCode());
+                return Envelope.response(req.id(), req.traceId(), out);
+            } catch (Exception e) {
+                return Envelope.failure(req.id(), req.traceId(), "sandbox_error", String.valueOf(e.getMessage()));
+            }
+        }
+        if ("state_store".equals(req.slot()) && "save_run".equals(req.method())) {
+            stateStore.saveRun(req.payload().path("state"));
+            return Envelope.response(req.id(), req.traceId(), Json.MAPPER.createObjectNode().put("ok", true));
+        }
+        if ("state_store".equals(req.slot()) && "load_run".equals(req.method())) {
+            java.util.Optional<JsonNode> found = stateStore.loadRun(req.payload().path("run_id").asText(""));
+            ObjectNode out = Json.MAPPER.createObjectNode();
+            found.ifPresent(n -> out.set("state", n));
+            return Envelope.response(req.id(), req.traceId(), out);
+        }
+        if ("state_store".equals(req.slot()) && "save_scratch".equals(req.method())) {
+            stateStore.saveScratch(req.payload().path("session_id").asText(""), req.payload().path("scratch"));
+            return Envelope.response(req.id(), req.traceId(), Json.MAPPER.createObjectNode().put("ok", true));
+        }
+        if ("state_store".equals(req.slot()) && "load_scratch".equals(req.method())) {
+            JsonNode scratch = stateStore.loadScratch(req.payload().path("session_id").asText(""));
+            ObjectNode out = Json.MAPPER.createObjectNode();
+            if (scratch != null) out.set("scratch", scratch);
+            return Envelope.response(req.id(), req.traceId(), out);
+        }
+        if ("hooks".equals(req.slot()) && "on_context".equals(req.method())) {
+            JsonNode hp = req.payload();
+            for (com.agentkit.sdk.spi.Hook h : hooks) {
+                Object r = h.onContext(ctx, hp.path("messages"), hp.path("tools"), hp.path("status_bar").asText(""));
+                if ("before".equals(hp.path("phase").asText())) {
+                    if (r instanceof String s) {
+                        return Envelope.response(req.id(), req.traceId(),
+                                Json.MAPPER.createObjectNode().put("intercept", s));
+                    }
+                    if (r instanceof ObjectNode o && o.has("messages")) {
+                        return Envelope.response(req.id(), req.traceId(), o);
+                    }
+                }
+            }
+            return Envelope.response(req.id(), req.traceId(), Json.MAPPER.createObjectNode().put("ok", true));
+        }
+        if ("hooks".equals(req.slot()) && "on_memory_write".equals(req.method())) {
+            JsonNode hp = req.payload();
+            for (com.agentkit.sdk.spi.Hook h : hooks) {
+                String r = h.onMemoryWrite(ctx, hp.path("source").asText(""),
+                        hp.path("key").asText(""), hp.path("value").asText(""));
+                if (r != null) {
+                    return Envelope.response(req.id(), req.traceId(),
+                            Json.MAPPER.createObjectNode().put("intercept", r));
+                }
+            }
+            return Envelope.response(req.id(), req.traceId(), Json.MAPPER.createObjectNode().put("ok", true));
+        }
+        if ("hooks".equals(req.slot()) && "on_memory_read".equals(req.method())) {
+            JsonNode hp = req.payload();
+            java.util.List<String> initial = new java.util.ArrayList<>();
+            hp.path("results").forEach(n -> initial.add(n.asText("")));
+            java.util.List<String> results = initial;
+            for (com.agentkit.sdk.spi.Hook h : hooks) {
+                java.util.List<String> filtered = h.onMemoryRead(ctx, hp.path("query").asText(""), results);
+                if (filtered != null) {
+                    results = filtered;
+                }
+            }
+            ObjectNode out = Json.MAPPER.createObjectNode();
+            var arr = out.putArray("results");
+            results.forEach(arr::add);
+            return Envelope.response(req.id(), req.traceId(), out);
+        }
+        if ("hooks".equals(req.slot()) && "on_suspend".equals(req.method())) {
+            for (com.agentkit.sdk.spi.Hook h : hooks) {
+                h.onSuspend(ctx, req.payload().path("reason").asText(""));
+            }
+            return Envelope.response(req.id(), req.traceId(), Json.MAPPER.createObjectNode().put("ok", true));
+        }
+        if ("hooks".equals(req.slot()) && "on_resume".equals(req.method())) {
+            for (com.agentkit.sdk.spi.Hook h : hooks) {
+                h.onResume(ctx, req.payload().path("approved").asBoolean(false));
+            }
+            return Envelope.response(req.id(), req.traceId(), Json.MAPPER.createObjectNode().put("ok", true));
         }
         return Envelope.failure(req.id(), req.traceId(), "unsupported", req.slot() + "." + req.method());
     }

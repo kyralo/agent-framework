@@ -37,17 +37,17 @@ pub static SLOTS: &[SlotDef] = &[
     // 能力：模型、工具、上下文、记忆、规划
     SlotDef { layer: "capability", name: "llm", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["echo"], optional: false, wired: true },
     SlotDef { layer: "capability", name: "tools", cardinality: Cardinality::Multi, modes: ADD, builtins: &["clock"], optional: false, wired: true },
-    SlotDef { layer: "capability", name: "context", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["budget", "simple", "layered"], optional: false, wired: false },
-    SlotDef { layer: "capability", name: "memory", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["in_memory"], optional: true, wired: false },
-    SlotDef { layer: "capability", name: "planner", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["noop"], optional: true, wired: false },
+    SlotDef { layer: "capability", name: "context", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["budget", "simple", "layered"], optional: false, wired: true },
+    SlotDef { layer: "capability", name: "memory", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["in_memory"], optional: true, wired: true },
+    SlotDef { layer: "capability", name: "planner", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["noop"], optional: true, wired: true },
     // 策略：权限规则、hooks、追踪、评测
     SlotDef { layer: "policy", name: "permission", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["read_only", "rbac"], optional: false, wired: true },
     SlotDef { layer: "policy", name: "hooks", cardinality: Cardinality::Multi, modes: INTERCEPT, builtins: &["logging"], optional: true, wired: true },
-    SlotDef { layer: "policy", name: "tracer", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["stderr"], optional: true, wired: false },
-    SlotDef { layer: "policy", name: "evals", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["contains"], optional: true, wired: false },
+    SlotDef { layer: "policy", name: "tracer", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["stderr"], optional: true, wired: true },
+    SlotDef { layer: "policy", name: "evals", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["contains"], optional: true, wired: true },
     // 基础设施后端：状态存储、沙箱
-    SlotDef { layer: "foundation", name: "state_store", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["in_memory", "file", "sqlite"], optional: false, wired: false },
-    SlotDef { layer: "foundation", name: "sandbox", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["deny", "local"], optional: true, wired: false },
+    SlotDef { layer: "foundation", name: "state_store", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["in_memory", "file", "sqlite"], optional: false, wired: true },
+    SlotDef { layer: "foundation", name: "sandbox", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["deny", "local"], optional: true, wired: true },
 ];
 
 pub fn find(name: &str) -> Option<&'static SlotDef> {

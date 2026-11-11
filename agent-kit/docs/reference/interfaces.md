@@ -10,15 +10,15 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | capability | `llm` | `LlmProvider` | 单实现 | replace | `echo` | ✅ 已接通 |
 | capability | `tools` | `Tool` | 多实现 | add | `clock` | ✅ 已接通 |
-| capability | `context` | `ContextAssembler` | 单实现 | replace | `simple`、`budget` | 未接通 |
-| capability | `memory` | `MemoryStore` | 单实现 | replace | `in_memory` | 未接通 |
-| capability | `planner` | `Planner` | 单实现 | replace | `noop` | 未接通 |
-| policy | `permission` | `PermissionPolicy` | 单实现 | replace | `read_only` | 未接通 |
-| policy | `hooks` | `Hook` | 多实现 | intercept | `logging` | 未接通 |
-| policy | `tracer` | `Tracer` | 单实现 | replace | `stderr` | 未接通 |
-| policy | `evals` | `Evaluator` | 单实现 | replace | `contains` | 未接通 |
-| foundation | `state_store` | `StateStore` | 单实现 | replace | `in_memory`、`file` | 未接通 |
-| foundation | `sandbox` | `Sandbox` | 单实现 | replace | `deny`、`local` | 未接通 |
+| capability | `context` | `ContextAssembler` | 单实现 | replace | `simple`、`budget`、`layered` | ✅ 已接通（fail-open 回退内置组装器） |
+| capability | `memory` | `MemoryStore` | 单实现 | replace | `in_memory` | ✅ 已接通（错误按契约透传） |
+| capability | `planner` | `Planner` | 单实现 | replace | `noop` | ✅ 已接通（错误按契约透传） |
+| policy | `permission` | `PermissionPolicy` | 单实现 | replace | `read_only`、`rbac` | ✅ 已接通（fail-closed） |
+| policy | `hooks` | `Hook` | 多实现 | intercept | `logging` | ✅ 已接通（fail-open，六类挂点全转发） |
+| policy | `tracer` | `Tracer` | 单实现 | replace | `stderr` | ✅ 已接通（fail-open） |
+| policy | `evals` | `Evaluator` | 单实现 | replace | `contains` | ✅ 已接通（fail-closed） |
+| foundation | `state_store` | `StateStore` | 单实现 | replace | `in_memory`、`file`、`sqlite` | ✅ 已接通（错误透传；事件持久化/blob GC 仅 sqlite 内置后端） |
+| foundation | `sandbox` | `Sandbox` | 单实现 | replace | `deny`、`local` | ✅ 已接通（`local`/扩展注册内置 `run_command` 工具） |
 
 引擎自身（transport、supervisor、registry、guard、loop、state）不是槽位；接入层 `Frontend` 由运行环境选择（CLI / 控制连接），也不是槽位。
 
@@ -36,15 +36,15 @@
 | `ToolCall` | `id, name, arguments` | 一次工具调用；`id` 与 `run_id` 组成幂等键 |
 | `ToolSpec` | `name, description, parameters, side_effect, timeout_ms` | 工具自描述；`side_effect ∈ read/write/dangerous` 决定权限走向；`timeout_ms` 由引擎强制执行 |
 | `ToolResult` | `content, is_error` | 错误也以模型可读的文本回传，让模型自我修正 |
-| `LlmRequest` | `messages[], tools[]` | 一次模型调用：组装后的上下文 + 可见工具 |
+| `LlmRequest` | `messages[], tools[], status_bar?` | 一次模型调用：组装后的上下文 + 可见工具；状态栏为独立字段（不进历史，改写不破坏增量与缓存） |
 | `LlmResponse` | `message` | 模型返回的一条 assistant 消息 |
-| `CallCtx` | `session_id, run_id, call_id, trace_id` | 贯穿每次调用的上下文；`idempotency_key() = run_id:call_id` |
+| `CallCtx` | `session_id, run_id, call_id, trace_id, roles` | 贯穿每次调用的上下文；`idempotency_key() = run_id:call_id`；`roles` 为主体的 RBAC 角色 |
 | `ToolResult` | `content, is_error, reference?` | `reference`（id/size/checksum/kind）在结果超过 `limits.result_ref_bytes` 溢盘时由内核填写，历史留摘要，模型用内置 `read_reference` 工具按需读取 |
 | `RunState` | 见下 | 一次运行的完整状态，同时是检查点内容 |
 | `Cursor` | `await_model / run_tools{next} / done` | 内循环状态机游标，每次迁移存一次检查点 |
 | `Suspension` | `reason, call_id, tool, nonce` | 挂起信息；`run_id:nonce` 组成一次性恢复令牌 |
 
-`RunState`：`run_id, parent_run_id, session_id, profile, depth, input, messages, notes, steps, cursor, status, pending_calls, answer, suspended, approved_call, failure`。
+`RunState`：`run_id, parent_run_id, session_id, profile, depth, input, messages, notes, steps, cursor, status, pending_calls, answer, suspended, approved_call, roles, todos, revisions, started_at_ms, failure`（`roles/todos/revisions/started_at_ms` 带缺省值，旧检查点兼容）。
 
 ## capability.llm — `LlmProvider`
 
@@ -93,7 +93,8 @@ pub trait ContextAssembler: Send + Sync {
 - **语义**：把 profile 的 system prompt（可空）、消息历史与记忆笔记组装成发给模型的消息序列。第一条必须是 system 消息。`budget_chars` 由引擎按 `limits.context_budget` 每次传入（0 = `usize::MAX`）；触发压缩时引擎发布 `context_compressed` 事件。
 - **内置 `budget`（默认）**：两级压缩——先截断最旧的工具结果为占位符，仍超再用滚动窗口丢弃最旧消息（窗口起点永远落在 user/assistant 上，工具结果不悬空）；system 与最新消息优先保留，前缀稳定利于提示缓存。
 - **内置 `simple`**：不看预算，全量组装。
-- **Java**：`spi/ContextAssembler`（未接通管线，仅契约）。
+- **内置 `layered`**：分层管线——噪声删除 → 截断旧工具结果 → LLM 摘要 → 滚动窗口；摘要器经 `summarizer` 选项选择：`echo`（默认，抽取首行的确定性占位）或 `llm`（经当前模型层真实摘要，输出封顶 800 字符），如 `"context": {"builtin": "layered", "summarizer": "llm"}`。
+- **Java**：`spi/ContextAssembler`（经管线接通，`assemble` 带 `budgetChars`）。
 
 ## capability.memory — `MemoryStore`
 
@@ -178,6 +179,7 @@ pub trait StateStore: Send + Sync {
 - **语义**：状态归引擎，这里只管存取。草稿区受引擎限制（每命名空间 64 KiB、每会话 32 个）。
 - **内置 `in_memory`**：进程内，只保留每个运行的最新检查点；重启即丢失（默认）。
 - **内置 `file`**：**消息级增量追加**——消息按 (run, 下标) 在 `messages.jsonl` 只写一次，每次迁移在 `runs.jsonl` 追加一条轻量状态行（引用消息而非内联），每步写入量 O(新增消息) 而非 O(全部历史)；加载时重放日志重建。草稿区每会话一个 JSON 文件；基座重启后仍能 load/resume。
+- **内置 `sqlite`**：SQLite（WAL + 事务）持久化；事件总线逐事件落盘（`attribute`/`inspect` 的数据源）、blob GC 扫活跃引用；装配时保留直引供后端特定能力使用。
 
 ## foundation.sandbox — `Sandbox`
 
@@ -229,15 +231,15 @@ pub trait Frontend: Send + Sync {
 | --- | --- | --- |
 | `LlmProvider` | `com.agentkit.sdk.spi.LlmProvider`（`@Slot(name="llm", mode=REPLACE)`） | ✅ |
 | `Tool` | `spi.Tool`（`@Slot(name="tools", mode=ADD)`） | ✅ |
-| `ContextAssembler` | `spi.ContextAssembler` | 未接通 |
-| `MemoryStore` | `spi.MemoryStore` | 未接通 |
-| `PermissionPolicy` | `spi.PermissionPolicy` | 未接通 |
-| `Hook` | `spi.Hook` | 未接通 |
-| `Tracer` | `spi.Tracer` | 未接通 |
-| `Evaluator` | `spi.Evaluator` | 未接通 |
-| `StateStore` | `spi.StateStore` | 未接通 |
-| `Sandbox` | `spi.Sandbox` | 未接通 |
-| — | `spi.Planner` | 未接通 |
+| `ContextAssembler` | `spi.ContextAssembler` | ✅ |
+| `MemoryStore` | `spi.MemoryStore` | ✅ |
+| `PermissionPolicy` | `spi.PermissionPolicy` | ✅ |
+| `Hook` | `spi.Hook` | ✅ |
+| `Tracer` | `spi.Tracer` | ✅ |
+| `Evaluator` | `spi.Evaluator` | ✅ |
+| `StateStore` | `spi.StateStore` | ✅ |
+| `Sandbox` | `spi.Sandbox` | ✅ |
+| — | `spi.Planner` | ✅ |
 
 Python（`sdk-python/agentkit/`，仅标准库）与 TypeScript（`sdk-typescript/src/`，零运行时依赖）的 SDK 与 Java 侧一一对应：
 `protocol`（帧与 Envelope）、`models/model`（共享数据模型）、`spi`（抽象接口，含流式 DeltaEmitter 与取消状态 CallContext）、

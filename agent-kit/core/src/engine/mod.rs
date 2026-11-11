@@ -15,6 +15,7 @@ pub mod blobs;
 pub mod circuit;
 pub mod coding;
 pub mod events;
+pub mod exec;
 pub mod experience;
 pub mod files;
 pub mod guard;

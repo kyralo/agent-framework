@@ -42,13 +42,16 @@ pub trait Summarizer: Send + Sync {
 ///
 /// 并保持前缀稳定（system 与较早的消息不改写，压缩只发生在边界处）以利用提示缓存。
 pub trait ContextAssembler: Send + Sync {
+    /// # Errors
+    /// 组装失败（内置实现不会失败；管线扩展按槽位语义决定 fail-open 回退或
+    /// fail-closed 上抛——`required` 扩展的传输失败必须上抛，否则强语义形同虚设）。
     fn assemble(
         &self,
         system: Option<&str>,
         history: &[Message],
         memory_notes: &[String],
         budget_chars: usize,
-    ) -> Assembled;
+    ) -> crate::error::Result<Assembled>;
 }
 
 /// 组装上下文：带任务目标的完整参数（上下文感知压缩需要知道"为什么压缩"）。
@@ -60,5 +63,5 @@ pub trait TaskAwareAssembler: Send + Sync {
         memory_notes: &[String],
         budget_chars: usize,
         task_query: &str,
-    ) -> Assembled;
+    ) -> crate::error::Result<Assembled>;
 }

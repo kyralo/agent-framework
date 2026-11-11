@@ -11,6 +11,10 @@ export {
   assistant, assistantToolCalls, toolResultMessage, parseMessage, parseLlmRequest,
   normalizeSpec, toolOk, toolError,
 } from "./model";
-export { DeltaEmitter, LlmProvider, Tool, supportsStreaming, completeWith } from "./spi";
+export {
+  ContextAssembler, DeltaEmitter, Evaluator, Hook, LlmProvider, MemoryStore,
+  PermissionPolicy, Planner, Sandbox, StateStore, Tool, Tracer, Verdict,
+  supportsStreaming, completeWith,
+} from "./spi";
 export { PluginRuntime, PluginOptions } from "./runtime";
 export { AgentKit, AgentKitOptions, AgentException, ControlClient, RunResult, RunOptions } from "./entry";

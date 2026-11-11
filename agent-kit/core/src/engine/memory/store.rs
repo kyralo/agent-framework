@@ -28,6 +28,22 @@ fn mem_poisoned() -> AgentError {
     AgentError::Storage("memory store poisoned".to_string())
 }
 
+/// 跨连接写锁争用重试(与 defaults/sqlite_store 同语义):busy_timeout 对个别
+/// WAL 锁升级场景不生效,显式退避重试。
+fn on_locked<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut wait = std::time::Duration::from_millis(20);
+    for attempt in 0..10 {
+        match f() {
+            Err(crate::error::AgentError::Storage(m)) if m.contains("locked") && attempt < 9 => {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(std::time::Duration::from_millis(500));
+            }
+            other => return other,
+        }
+    }
+    unreachable!("retry loop always returns within 10 attempts")
+}
+
 impl HybridMemoryStore {
     pub fn new(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
@@ -38,6 +54,7 @@ impl HybridMemoryStore {
         let conn = Connection::open(&path)
             .map_err(|e| AgentError::Storage(format!("cannot open {}: {e}", path.display())))?;
         conn.execute_batch(r#"
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             CREATE TABLE IF NOT EXISTS memories (
                 id         TEXT PRIMARY KEY,
@@ -53,7 +70,8 @@ impl HybridMemoryStore {
             );
             CREATE INDEX IF NOT EXISTS idx_mem_format ON memories(format);
             CREATE INDEX IF NOT EXISTS idx_mem_tags ON memories(tags);
-        "#)
+        
+"#)
         .map_err(|e| AgentError::Storage(e.to_string()))?;
 
         let store = HybridMemoryStore {
@@ -93,38 +111,39 @@ impl HybridMemoryStore {
     // ---------------- 写入 ----------------
 
     pub fn store(&self, record: &MemoryRecord) -> Result<()> {
-        let conn = self.conn.lock().map_err(|_| mem_poisoned())?;
-        let content = serde_json::to_string(&record.content)?;
-        let backstory = record.backstory.as_deref();
-        let person = record.person.as_ref().map(|p| serde_json::to_string(p).unwrap_or_default());
-        let relationship = record.relationship.as_deref();
-        let tags = serde_json::to_string(&record.tags)?;
-
-        conn.execute(
-            "INSERT INTO memories (id, format, content, backstory, person, relationship, tags, created_at, updated_at, confidence)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET content = excluded.content,
-               backstory = excluded.backstory, person = excluded.person,
-               relationship = excluded.relationship, tags = excluded.tags,
-               updated_at = excluded.updated_at, confidence = excluded.confidence",
-            params![
-                record.id, format_str(record.format), content,
-                backstory, person, relationship, tags,
-                record.created_at, record.updated_at, record.confidence,
-            ],
-        )
-        .map_err(|e| AgentError::Storage(e.to_string()))?;
-
-        // Simple Note 更新索引
-        if record.format == MemoryFormat::SimpleNote {
-            if let Some(key) = record.content.get("key").and_then(Value::as_str) {
-                self.simple_index
-                    .lock()
-                    .map_err(|_| mem_poisoned())?
-                    .insert(key.to_string(), record.id.clone());
+        on_locked(|| {        let conn = self.conn.lock().map_err(|_| mem_poisoned())?;
+            let content = serde_json::to_string(&record.content)?;
+            let backstory = record.backstory.as_deref();
+            let person = record.person.as_ref().map(|p| serde_json::to_string(p).unwrap_or_default());
+            let relationship = record.relationship.as_deref();
+            let tags = serde_json::to_string(&record.tags)?;
+    
+            conn.execute(
+                "INSERT INTO memories (id, format, content, backstory, person, relationship, tags, created_at, updated_at, confidence)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET content = excluded.content,
+                   backstory = excluded.backstory, person = excluded.person,
+                   relationship = excluded.relationship, tags = excluded.tags,
+                   updated_at = excluded.updated_at, confidence = excluded.confidence",
+                params![
+                    record.id, format_str(record.format), content,
+                    backstory, person, relationship, tags,
+                    record.created_at, record.updated_at, record.confidence,
+                ],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+    
+            // Simple Note 更新索引
+            if record.format == MemoryFormat::SimpleNote {
+                if let Some(key) = record.content.get("key").and_then(Value::as_str) {
+                    self.simple_index
+                        .lock()
+                        .map_err(|_| mem_poisoned())?
+                        .insert(key.to_string(), record.id.clone());
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     // ---------------- 检索 ----------------

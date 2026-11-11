@@ -1,0 +1,49 @@
+# 能力清单（TOML 主格式；与 manifest.json 等价，供文档示例与 validate 冒烟）
+manifest_version = 1
+protocol_version = 1
+
+[pipeline]
+connect_timeout_ms = 15000
+
+[limits]
+total_steps = 16
+max_depth = 2
+llm_timeout_ms = 120000
+parallel_tools = 4
+
+[profiles.worker]
+system_prompt = "be brief"
+tools = []
+max_steps = 3
+
+[layers.capability.llm]
+builtin = "echo"
+
+[[layers.capability.llm.extensions]]
+plugin = "java-demo"
+mode = "replace"
+required = true
+fallback = "builtin"
+
+[layers.capability.tools]
+builtin = "clock"
+
+[[layers.capability.tools.extensions]]
+plugin = "java-demo"
+mode = "add"
+required = true
+
+[layers.capability.memory]
+enabled = true
+
+[layers.capability.planner]
+enabled = true
+
+[layers.policy.hooks]
+enabled = true
+
+[layers.policy.tracer]
+enabled = true
+
+[layers.policy.evals]
+enabled = true

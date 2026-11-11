@@ -140,7 +140,7 @@ cd sdk-java && mvn test
 
 ## 当前接通范围与已知限制
 
-- **管线已接通**：`llm`（replace）、`tools`（add）。其余槽位在 Rust 有 trait + 内置实例，Java 有 `spi` 接口，但注册扩展会被拒绝（`wired: false`）。
+- **管线已接通**：`llm`（replace）、`tools`（add）、`permission`（replace，fail-closed）、`hooks`（intercept，fail-open）。其余槽位在 Rust 有 trait + 内置实例，Java 有 `spi` 接口，但注册扩展会被校验拒绝（`wired: false`），错误信息会列出该槽位可用的内置实现。
 - **多路复用与增量历史**：插件在握手时声明 `capabilities.multiplex` 与 `max_in_flight` 即可同连接并发处理多个请求；声明 `capabilities.incremental_history` 后 llm 请求按"基准 id + 后缀"发送（每步线上字节 O(新增) 而非 O(全部历史)，SDK 缓存透明重建，miss 自动全量重发）；未声明的旧插件自动退回旧语义。内核超时后向声明了 `capabilities.cancel` 的插件发 `cancel` 帧，插件侧 `CallContext.cancelled()` 可提前退出。
 - **流式 + 实时推送**：模型层声明 `streaming()` 后可经 `DeltaEmitter` 发 `llm.delta` 增量事件；未声明的实现自动退化为"一次完整增量"。控制连接把每个事件作为 `event` 帧实时推给入口（等待 run 期间即可看到增量），响应里仍带完整集合。
 - **并行执行**：同一步内的只读工具与 `delegate` 子运行按 `limits.parallel_tools` 并行（权限与 hooks 前置检查保持顺序），写类工具串行作批次边界，结果按调用顺序写回。

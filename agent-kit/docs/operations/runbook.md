@@ -64,10 +64,10 @@ python3 scripts/real_scenario_test.py
 ## 评估
 
 ```bash
-agent-kit eval --task-set tasks.json --k 5 --manifest manifest.toml
+agent-kit eval --task-set tasks.json --k 5 --manifest manifest.eval.json
 ```
 
-任务集:`[{"name":"...", "input":"...", "expect":"子串|exact:全等", "profile":"default"}]`。输出 **Pass@k**(至少一次通过,能力上限)与 **Pass^k**(连续全对,业务可靠性——p=0.6 时 Pass@5≈99% 但 Pass^5 仅 7.8%)及平均步数。副作用操作应在可回滚环境采样,不能"重试直到成功"。
+任务集:`{"tasks":[{"name":"...", "input":"...", "expect":"子串|exact:|starts:|ends:|judge:<评判标准>", "profile":"default"}]}`(顶层裸数组也可;格式详见 [integration.md](../getting-started/integration.md))。输出 **Pass@k**(至少一次通过,能力上限)与 **Pass^k**(连续全对,业务可靠性——p=0.6 时 Pass@5≈99% 但 Pass^5 仅 7.8%)及平均步数/总 tokens。`judge:` 前缀经当前模型层判分——echo 内置下开放式任务无法通过,接真实模型层后才有意义;judge 复用被评模型(自评偏差,已知限制)。optional 插件未接入时 eval 会打 WARNING(评的是内置降级);副作用任务加 `--approve`,CI 加 `--json`,跑批加 `--state-dir` 隔离状态目录。副作用操作应在可回滚环境采样,不能"重试直到成功"。
 
 ## 故障排查
 

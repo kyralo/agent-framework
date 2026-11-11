@@ -94,6 +94,7 @@ mod tests {
             roles: vec![],
             todos: vec![],
             revisions: 0,
+            started_at_ms: 0,
             failure: None,
         }
     }

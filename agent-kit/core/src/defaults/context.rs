@@ -18,12 +18,12 @@ impl Default for SimpleAssembler {
 }
 
 impl ContextAssembler for SimpleAssembler {
-    fn assemble(&self, system: Option<&str>, history: &[Message], memory_notes: &[String], _budget_chars: usize) -> Assembled {
+    fn assemble(&self, system: Option<&str>, history: &[Message], memory_notes: &[String], _budget_chars: usize) -> crate::error::Result<Assembled> {
         let head = system_head(system.unwrap_or(&self.default_system), memory_notes);
         let mut messages = Vec::with_capacity(history.len() + 1);
         messages.push(head);
         messages.extend_from_slice(history);
-        Assembled::passthrough(messages)
+        Ok(Assembled::passthrough(messages))
     }
 }
 
@@ -39,7 +39,7 @@ const TRIM_MIN: usize = 64;
 pub struct BudgetAssembler;
 
 impl ContextAssembler for BudgetAssembler {
-    fn assemble(&self, system: Option<&str>, history: &[Message], memory_notes: &[String], budget_chars: usize) -> Assembled {
+    fn assemble(&self, system: Option<&str>, history: &[Message], memory_notes: &[String], budget_chars: usize) -> crate::error::Result<Assembled> {
         let head = system_head(system.unwrap_or("You are a helpful agent."), memory_notes);
         let budget = budget_chars.saturating_sub(head.content.len() + MSG_OVERHEAD).max(512);
 
@@ -72,14 +72,14 @@ impl ContextAssembler for BudgetAssembler {
         let mut messages = Vec::with_capacity(msgs.len() - start + 1);
         messages.push(head);
         messages.extend_from_slice(&msgs[start..]);
-        Assembled {
+        Ok(Assembled {
             messages,
             trimmed_tool_results: trimmed,
             dropped_messages: start.min(original_len),
             dropped: msgs.drain(..start).collect(),
             pruned_noise: 0,
             summarized: 0,
-        }
+        })
     }
 }
 
@@ -107,7 +107,7 @@ mod tests {
     #[test]
     fn simple_assembler_keeps_everything() {
         let a = SimpleAssembler::default();
-        let out = a.assemble(Some("custom"), &[Message::user("hi")], &["likes tea".to_string()], usize::MAX);
+        let out = a.assemble(Some("custom"), &[Message::user("hi")], &["likes tea".to_string()], usize::MAX).unwrap();
         assert_eq!(out.messages.len(), 2);
         assert!(out.messages[0].content.starts_with("custom"));
         assert!(out.messages[0].content.contains("likes tea"));
@@ -124,7 +124,7 @@ mod tests {
             Message::user("again"),
             Message::tool_result("c2", "y".repeat(100)),
         ];
-        let out = BudgetAssembler.assemble(None, &history, &[], 400);
+        let out = BudgetAssembler.assemble(None, &history, &[], 400).unwrap();
         assert_eq!(out.messages.len(), history.len() + 1, "截断不改条数");
         assert!(out.trimmed_tool_results >= 1);
         assert!(out.messages.iter().any(|m| m.role == Role::Tool && m.content.starts_with("[tool result trimmed")));
@@ -140,7 +140,7 @@ mod tests {
             Message::tool_result("c2", "b".repeat(300)),
             Message::assistant("done"),
         ];
-        let out = BudgetAssembler.assemble(None, &history, &[], 200);
+        let out = BudgetAssembler.assemble(None, &history, &[], 200).unwrap();
         assert_ne!(out.messages[1].role, Role::Tool, "窗口起点不能是悬空的工具结果");
         assert_eq!(out.messages.last().unwrap().content, "done", "最新的消息总是保留");
     }
@@ -148,7 +148,7 @@ mod tests {
     #[test]
     fn budget_keeps_everything_when_it_fits() {
         let history = vec![Message::user("hello"), Message::assistant("hi")];
-        let out = BudgetAssembler.assemble(None, &history, &[], 10_000);
+        let out = BudgetAssembler.assemble(None, &history, &[], 10_000).unwrap();
         assert_eq!(out.messages.len(), 3);
         assert!(!out.compressed());
     }
@@ -188,6 +188,65 @@ pub const COMPRESSED_MARK: &str = "[COMPRESSED]";
 ///
 /// 层 0 隔离：delegate 子运行天然隔离（引擎已实现，不在组装器内）。
 /// 层 1 截断：超长工具结果替换为占位符（保条数，配对关系不动）。
+/// 经当前模型层真实摘要（manifest `summarizer = "llm"` 时装配）：
+/// 任务查询 + 旧轮内容交给主模型压缩。输出封顶 [`LlmSummarizer::MAX_SUMMARY_CHARS`]——
+/// echo 类实现会把原文整段带回（压缩反而放大），封顶保证层 C 不劣化。
+pub struct LlmSummarizer {
+    llm: std::sync::Arc<dyn crate::contracts::LlmProvider>,
+    /// 成本观测:摘要调用发布 `LlmUsage` 事件(run_id 为空串——摘要层无 run 上下文)
+    /// 并递增共享 metrics,让 Prometheus 与 eval 的 token 统计涵盖压缩成本。
+    bus: std::sync::Arc<crate::engine::events::EventBus>,
+    metrics: std::sync::Arc<crate::engine::metrics::Metrics>,
+}
+
+impl LlmSummarizer {
+    pub const MAX_SUMMARY_CHARS: usize = 800;
+
+    pub fn new(
+        llm: std::sync::Arc<dyn crate::contracts::LlmProvider>,
+        bus: std::sync::Arc<crate::engine::events::EventBus>,
+        metrics: std::sync::Arc<crate::engine::metrics::Metrics>,
+    ) -> Self {
+        LlmSummarizer { llm, bus, metrics }
+    }
+}
+
+impl crate::contracts::Summarizer for LlmSummarizer {
+    fn summarize(&self, query: &str, content: &str) -> crate::error::Result<String> {
+        let ctx = crate::contracts::CallCtx {
+            session_id: String::new(),
+            run_id: String::new(),
+            call_id: String::new(),
+            trace_id: String::new(),
+            roles: vec![],
+        };
+        let req = crate::contracts::LlmRequest {
+            messages: vec![crate::contracts::Message::user(&format!(
+                "你是上下文压缩器。把以下历史内容压缩为要点摘要：保留与任务相关的关键事实、结论与未决问题，删除寒暄与重复。不超过 400 字，直接输出摘要正文。\n\n任务：{query}\n\n内容：\n{content}"
+            ))],
+            tools: vec![],
+            status_bar: None,
+        };
+        let started = std::time::Instant::now();
+        let resp = self.llm.complete(&ctx, &req)?;
+        self.metrics.llm_calls_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if resp.total_tokens > 0 {
+            self.metrics.llm_tokens_total.fetch_add(resp.total_tokens, std::sync::atomic::Ordering::Relaxed);
+            self.bus.publish(crate::contracts::Event::LlmUsage {
+                run_id: String::new(),
+                step: 0,
+                total_tokens: resp.total_tokens,
+                duration_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+        let mut out = resp.message.content;
+        if out.chars().count() > Self::MAX_SUMMARY_CHARS {
+            out = out.chars().take(Self::MAX_SUMMARY_CHARS).collect::<String>() + "…";
+        }
+        Ok(out)
+    }
+}
+
 /// 层 2 噪声删除：搜索结果中只被引用几行的低价值内容直接删——对噪声做摘要只是浪费 token。
 /// 层 3 上下文感知 LLM 摘要：把查询意图与已有信息纳入压缩决策
 ///      （书中实验：比无压缩省 76% token，150K→2K 仍保关键信息）。
@@ -286,7 +345,7 @@ impl crate::contracts::TaskAwareAssembler for LayeredAssembler {
         memory_notes: &[String],
         budget_chars: usize,
         task_query: &str,
-    ) -> Assembled {
+    ) -> crate::error::Result<Assembled> {
         let head = system_head(system.unwrap_or("You are a helpful agent."), memory_notes);
         let budget = budget_chars.saturating_sub(head.content.len() + MSG_OVERHEAD).max(512);
 
@@ -347,35 +406,35 @@ impl crate::contracts::TaskAwareAssembler for LayeredAssembler {
             let mut messages = Vec::with_capacity(msgs.len() + 1);
             messages.push(head);
             messages.extend_from_slice(&msgs);
-            return Assembled {
+            return Ok(Assembled {
                 messages,
                 trimmed_tool_results: trimmed,
                 dropped_messages: start.min(original_len),
                 dropped,
                 pruned_noise: pruned,
                 summarized,
-            };
+            });
         }
 
         // 未超预算：透传
         let mut messages = Vec::with_capacity(msgs.len() + 1);
         messages.push(head);
         messages.extend_from_slice(&msgs);
-        Assembled {
+        Ok(Assembled {
             messages,
             trimmed_tool_results: 0,
             dropped_messages: 0,
             dropped: vec![],
             pruned_noise: 0,
             summarized: 0,
-        }
+        })
     }
 }
 
 impl ContextAssembler for LayeredAssembler {
-    fn assemble(&self, system: Option<&str>, history: &[Message], notes: &[String], budget: usize) -> Assembled {
+    fn assemble(&self, system: Option<&str>, history: &[Message], notes: &[String], budget: usize) -> crate::error::Result<Assembled> {
         // 无任务目标时退化为 BudgetAssembler 行为（不调 LLM——没有查询意图的摘要是盲压缩）
-        BudgetAssembler.assemble(system, history, notes, budget)
+        Ok(BudgetAssembler.assemble(system, history, notes, budget)?)
     }
 }
 
@@ -416,14 +475,14 @@ mod layered_tests {
     #[test]
     fn under_budget_passes_through() {
         let a = LayeredAssembler::default();
-        let out = a.assemble_for_task(Some("sys"), &long_history(2, 50), &[], 100_000, "task");
+        let out = a.assemble_for_task(Some("sys"), &long_history(2, 50), &[], 100_000, "task").unwrap();
         assert!(!out.compressed(), "预算充足不压缩（自适应窗口）");
     }
 
     #[test]
     fn layer1_trims_before_anything_else() {
         let a = LayeredAssembler::default();
-        let out = a.assemble_for_task(Some("sys"), &long_history(6, 400), &[], 2_000, "task");
+        let out = a.assemble_for_task(Some("sys"), &long_history(6, 400), &[], 2_000, "task").unwrap();
         assert!(out.trimmed_tool_results > 0, "层1 截断应触发");
         assert_eq!(out.summarized, 0, "无 summarizer 时层3 不触发");
         assert_eq!(out.pruned_noise, 0, "非噪声不应被删");
@@ -436,7 +495,7 @@ mod layered_tests {
         msgs.extend(long_history(1, 50));
         let a = LayeredAssembler::default();
         // 预算压到层 1 截断后仍超——逼层 2 触发
-        let out = a.assemble_for_task(Some("sys"), &msgs, &[], 600, "task");
+        let out = a.assemble_for_task(Some("sys"), &msgs, &[], 600, "task").unwrap();
         assert!(out.pruned_noise >= 1, "重复行占比高的工具结果应被删: pruned={} trimmed={}", out.pruned_noise, out.trimmed_tool_results);
     }
 
@@ -444,7 +503,7 @@ mod layered_tests {
     fn layer3_summarizes_with_query_awareness() {
         let mut a = LayeredAssembler::default();
         a.summarizer = Some(Arc::new(ScriptSummarizer));
-        let out = a.assemble_for_task(Some("sys"), &long_history(20, 3000), &[], 700, "find founders");
+        let out = a.assemble_for_task(Some("sys"), &long_history(20, 3000), &[], 700, "find founders").unwrap();
         assert!(out.summarized > 0, "上下文感知摘要应触发");
         assert!(
             out.messages.iter().any(|m| m.content.contains("SUMMARY(query=find founders)")),
@@ -460,10 +519,10 @@ mod layered_tests {
         let history = long_history(20, 3000);
         // 连续触发直到熔断（小预算确保层 3 被调用）
         for _ in 0..3 {
-            let _ = a.assemble_for_task(Some("sys"), &history, &[], 700, "q");
+            let _ = a.assemble_for_task(Some("sys"), &history, &[], 700, "q").unwrap();
         }
         assert!(a.summarize_failures.load(Ordering::SeqCst) >= 2, "失败计数达到熔断阈值");
-        let out = a.assemble_for_task(Some("sys"), &history, &[], 700, "q");
+        let out = a.assemble_for_task(Some("sys"), &history, &[], 700, "q").unwrap();
         assert_eq!(out.summarized, 0, "熔断后不再尝试摘要");
     }
 
@@ -474,7 +533,7 @@ mod layered_tests {
         let mut history = long_history(20, 3000);
         // 已有一条带标记的摘要消息在头部
         history.insert(0, Message::system(format!("{} previous summary", COMPRESSED_MARK)));
-        let out = a.assemble_for_task(Some("sys"), &history, &[], 700, "q");
+        let out = a.assemble_for_task(Some("sys"), &history, &[], 700, "q").unwrap();
         // 已标记消息不重复处理（摘要次数不包含它）
         let marked = out.messages.iter().filter(|m| m.content.contains(COMPRESSED_MARK)).count();
         assert!(marked >= 1, "已有标记保留");

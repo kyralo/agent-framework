@@ -15,7 +15,7 @@ mod state_store;
 mod tools;
 mod tracer;
 
-pub use context::{BudgetAssembler, EchoSummarizer, LayeredAssembler, SimpleAssembler};
+pub use context::{BudgetAssembler, EchoSummarizer, LayeredAssembler, LlmSummarizer, SimpleAssembler};
 pub use evals::ContainsEvaluator;
 pub use frontend::{CliFrontend, PromptFrontend};
 pub use hooks::LoggingHook;

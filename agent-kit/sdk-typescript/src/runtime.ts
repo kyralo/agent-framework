@@ -23,6 +23,13 @@ export interface PluginOptions {
   permission?: import("./spi").PermissionPolicy;
   /** 拦截 hooks(intercept,fail-open)。 */
   hooks?: import("./spi").Hook[];
+  context?: import("./spi").ContextAssembler;
+  planner?: import("./spi").Planner;
+  tracer?: import("./spi").Tracer;
+  evaluator?: import("./spi").Evaluator;
+  memory?: import("./spi").MemoryStore;
+  sandbox?: import("./spi").Sandbox;
+  stateStore?: import("./spi").StateStore;
   /** 上报给内核的并发上限（内核据此限流）。 */
   maxInFlight?: number;
 }
@@ -34,6 +41,13 @@ export class PluginRuntime {
   readonly llm?: LlmProvider;
   readonly permission?: import("./spi").PermissionPolicy;
   readonly hooks: import("./spi").Hook[] = [];
+  readonly context?: import("./spi").ContextAssembler;
+  readonly planner?: import("./spi").Planner;
+  readonly tracer?: import("./spi").Tracer;
+  readonly evaluator?: import("./spi").Evaluator;
+  readonly memory?: import("./spi").MemoryStore;
+  readonly sandbox?: import("./spi").Sandbox;
+  readonly stateStore?: import("./spi").StateStore;
   readonly tools = new Map<string, Tool>();
 
   private sock?: net.Socket;
@@ -55,6 +69,13 @@ export class PluginRuntime {
     this.llm = opts.llm;
     this.permission = opts.permission;
     this.hooks.push(...(opts.hooks ?? []));
+    this.context = opts.context;
+    this.planner = opts.planner;
+    this.tracer = opts.tracer;
+    this.evaluator = opts.evaluator;
+    this.memory = opts.memory;
+    this.sandbox = opts.sandbox;
+    this.stateStore = opts.stateStore;
     for (const t of opts.tools ?? []) {
       const name = t.spec().name;
       if (this.tools.has(name)) {
@@ -62,8 +83,10 @@ export class PluginRuntime {
       }
       this.tools.set(name, t);
     }
-    if (!this.llm && this.tools.size === 0 && !this.permission && this.hooks.length === 0) {
-      throw new Error("nothing to register: set llm, tools, permission or hooks");
+    if (!this.llm && this.tools.size === 0 && !this.permission && this.hooks.length === 0
+        && !this.context && !this.planner && !this.tracer && !this.evaluator
+        && !this.memory && !this.sandbox && !this.stateStore) {
+      throw new Error("nothing to register: set llm, tools, permission, hooks or any slot extension");
     }
   }
 
@@ -161,6 +184,19 @@ export class PluginRuntime {
       const specs = [...this.tools.values()].map((t) => t.spec());
       implementsArr.push({ slot: "tools", mode: "add", tools: specs });
     }
+    if (this.permission) {
+      implementsArr.push({ slot: "permission", mode: "replace" });
+    }
+    if (this.hooks.length > 0) {
+      implementsArr.push({ slot: "hooks", mode: "intercept" });
+    }
+    if (this.context) implementsArr.push({ slot: "context", mode: "replace" });
+    if (this.planner) implementsArr.push({ slot: "planner", mode: "replace" });
+    if (this.tracer) implementsArr.push({ slot: "tracer", mode: "replace" });
+    if (this.evaluator) implementsArr.push({ slot: "evals", mode: "replace" });
+    if (this.memory) implementsArr.push({ slot: "memory", mode: "replace" });
+    if (this.sandbox) implementsArr.push({ slot: "sandbox", mode: "replace" });
+    if (this.stateStore) implementsArr.push({ slot: "state_store", mode: "replace" });
     const hello: any = {
       protocol: 1,
       role: "plugin",
@@ -291,6 +327,117 @@ export class PluginRuntime {
       }
       const result = await tool.invoke(ctx, payload.arguments);
       return responseEnvelope(env.id, env.trace_id, { content: result.content, is_error: result.is_error });
+    }
+    if (env.slot === "context" && env.method === "assemble" && this.context) {
+      const messages = this.context.assemble(
+        payload.system ?? null, payload.messages ?? [], payload.memory_notes ?? [],
+        Number(payload.budget_chars ?? 0));
+      return responseEnvelope(env.id, env.trace_id, { messages });
+    }
+    if (env.slot === "planner" && env.method === "plan" && this.planner) {
+      return responseEnvelope(env.id, env.trace_id, { steps: this.planner.plan(payload.goal ?? "") });
+    }
+    if (env.slot === "tracer" && env.method === "span" && this.tracer) {
+      this.tracer.span(ctx, payload.name ?? "", payload.detail ?? "");
+      return responseEnvelope(env.id, env.trace_id, { ok: true });
+    }
+    if (env.slot === "evals" && env.method === "evaluate" && this.evaluator) {
+      const r = this.evaluator.evaluate(payload.expected ?? "", payload.actual ?? "");
+      return responseEnvelope(env.id, env.trace_id, { passed: Boolean(r.passed), detail: r.detail ?? "" });
+    }
+    if (env.slot === "memory" && this.memory) {
+      if (env.method === "remember") {
+        this.memory.remember(payload.key ?? "", payload.value ?? "");
+        return responseEnvelope(env.id, env.trace_id, { ok: true });
+      }
+      if (env.method === "recall") {
+        return responseEnvelope(env.id, env.trace_id, { notes: this.memory.recall(payload.query ?? "") });
+      }
+    }
+    if (env.slot === "sandbox" && env.method === "exec" && this.sandbox) {
+      const out = this.sandbox.exec(payload.command ?? "");
+      return responseEnvelope(env.id, env.trace_id, {
+        stdout: out.stdout ?? "", stderr: out.stderr ?? "", exit_code: Number(out.exit_code ?? -1),
+      });
+    }
+    if (env.slot === "state_store" && this.stateStore) {
+      if (env.method === "save_run") {
+        this.stateStore.saveRun(payload.state ?? {});
+        return responseEnvelope(env.id, env.trace_id, { ok: true });
+      }
+      if (env.method === "load_run") {
+        const state = this.stateStore.loadRun(payload.run_id ?? "");
+        const resp: any = {};
+        if (state !== null && state !== undefined) resp.state = state;
+        return responseEnvelope(env.id, env.trace_id, resp);
+      }
+      if (env.method === "save_scratch") {
+        this.stateStore.saveScratch(payload.session_id ?? "", payload.scratch ?? {});
+        return responseEnvelope(env.id, env.trace_id, { ok: true });
+      }
+      if (env.method === "load_scratch") {
+        const scratch = this.stateStore.loadScratch(payload.session_id ?? "");
+        const resp: any = {};
+        if (scratch !== null && scratch !== undefined) resp.scratch = scratch;
+        return responseEnvelope(env.id, env.trace_id, resp);
+      }
+    }
+    if (env.slot === "permission" && env.method === "check" && this.permission) {
+      const verdict = this.permission.check(ctx, payload.tool ?? "", payload.side_effect ?? "read", payload.args);
+      return responseEnvelope(env.id, env.trace_id, { decision: verdict.decision, reason: verdict.reason });
+    }
+    if (env.slot === "hooks") {
+      const phase = payload.phase ?? "before";
+      for (const h of this.hooks) {
+        if (env.method === "on_run") {
+          const r = h.onRun?.(ctx, phase, payload.input ?? "", payload.status ?? "",
+            Number(payload.steps ?? 0), payload.answer_preview ?? "");
+          if (r && phase === "before") {
+            return responseEnvelope(env.id, env.trace_id, { intercept: String(r) });
+          }
+        } else if (env.method === "on_llm") {
+          const r = h.onLlm?.(ctx, phase, payload.messages, payload.tools, payload.response_preview ?? "");
+          if (phase === "before") {
+            if (typeof r === "string") {
+              return responseEnvelope(env.id, env.trace_id, { intercept: r });
+            }
+            if (r && typeof r === "object" && "messages" in r) {
+              return responseEnvelope(env.id, env.trace_id, r);
+            }
+          }
+        } else if (env.method === "on_tool") {
+          const r = h.onTool(ctx, phase, payload.tool ?? "", payload.call_id ?? "",
+            payload.arguments, payload.content_preview ?? "", Boolean(payload.is_error));
+          if (r && phase === "before") {
+            return responseEnvelope(env.id, env.trace_id, { intercept: String(r) });
+          }
+        } else if (env.method === "on_context") {
+          const r = h.onContext?.(ctx, payload.messages, payload.tools, payload.status_bar ?? null);
+          if (typeof r === "string" && phase === "before") {
+            return responseEnvelope(env.id, env.trace_id, { intercept: r });
+          }
+          if (r && typeof r === "object" && "messages" in r) {
+            return responseEnvelope(env.id, env.trace_id, r);
+          }
+        } else if (env.method === "on_memory_write") {
+          const r = h.onMemoryWrite?.(ctx, payload.source ?? "", payload.key ?? "", payload.value ?? "");
+          if (r) {
+            return responseEnvelope(env.id, env.trace_id, { intercept: String(r) });
+          }
+        } else if (env.method === "on_memory_read") {
+          let results = payload.results ?? [];
+          const r = h.onMemoryRead?.(ctx, payload.query ?? "", results);
+          if (Array.isArray(r)) {
+            results = r;
+          }
+          return responseEnvelope(env.id, env.trace_id, { results });
+        } else if (env.method === "on_suspend") {
+          h.onSuspend?.(ctx, payload.reason ?? "");
+        } else if (env.method === "on_resume") {
+          h.onResume?.(ctx, Boolean(payload.approved));
+        }
+      }
+      return responseEnvelope(env.id, env.trace_id, { ok: true });
     }
     return failureEnvelope(env.id, env.trace_id, "unsupported", `${env.slot}.${env.method}`);
   }

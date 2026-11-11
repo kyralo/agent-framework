@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -29,6 +30,7 @@ impl SqliteStateStore {
             .map_err(|e| AgentError::Storage(format!("cannot open {}: {e}", path.display())))?;
 
         conn.execute_batch(r#"
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
 
@@ -91,11 +93,13 @@ impl SqliteStateStore {
 
     /// 写入事件（可选，用于事件持久化）。
     pub fn save_event(&self, run_id: &str, event: &Value) -> Result<()> {
-        let conn = self.conn.lock().map_err(|_| poisoned())?;
-        let json = serde_json::to_string(event)?;
-        conn.execute("INSERT INTO events (run_id, event_json) VALUES (?, ?)", params![run_id, json])
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
-        Ok(())
+        on_locked(|| {
+            let conn = self.conn.lock().map_err(|_| poisoned())?;
+            let json = serde_json::to_string(event)?;
+            conn.execute("INSERT INTO events (run_id, event_json) VALUES (?, ?)", params![run_id, json])
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            Ok(())
+        })
     }
 
     /// 读取某运行的事件（回放用）。
@@ -136,6 +140,24 @@ impl SqliteStateStore {
     }
 }
 
+
+/// 跨连接/跨进程的写锁争用重试:`busy_timeout` 对个别 WAL 锁升级场景不生效,
+/// 这里对 "database is locked/table is locked" 做显式退避重试(生产场景:serve 期间
+/// 另起 inspect/attribute 读同一库也是常态)。
+fn on_locked<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut wait = Duration::from_millis(20);
+    for attempt in 0..10 {
+        match f() {
+            Err(AgentError::Storage(m)) if m.contains("locked") && attempt < 9 => {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(500));
+            }
+            other => return other,
+        }
+    }
+    unreachable!("retry loop always returns within 10 attempts")
+}
+
 impl StateStore for SqliteStateStore {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         // 注意:此处返回 self 会借用冲突——由 StateManager 侧直接 downcast Arc 更干净,
@@ -144,6 +166,7 @@ impl StateStore for SqliteStateStore {
     }
 
     fn save_run(&self, state: &RunState) -> Result<()> {
+        on_locked(|| {
         let conn = self.conn.lock().map_err(|_| poisoned())?;
         let json = serde_json::to_string(state)?;
         let status = format!("{:?}", state.status).to_lowercase();
@@ -167,6 +190,7 @@ impl StateStore for SqliteStateStore {
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(())
+        })
     }
 
     fn load_run(&self, run_id: &str) -> Result<Option<RunState>> {
@@ -182,6 +206,7 @@ impl StateStore for SqliteStateStore {
     }
 
     fn save_scratch(&self, session_id: &str, scratch: &BTreeMap<String, Value>) -> Result<()> {
+        on_locked(|| {
         let mut conn = self.conn.lock().map_err(|_| poisoned())?;
         let tx = conn.transaction().map_err(|e| AgentError::Storage(e.to_string()))?;
         tx.execute("DELETE FROM scratch WHERE session_id = ?", params![session_id])
@@ -196,6 +221,7 @@ impl StateStore for SqliteStateStore {
         }
         tx.commit().map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(())
+        })
     }
 
     fn load_scratch(&self, session_id: &str) -> Result<BTreeMap<String, Value>> {
@@ -242,6 +268,7 @@ mod tests {
             roles: vec![],
             todos: vec![],
             revisions: 0,
+            started_at_ms: 0,
             failure: None,
         }
     }

@@ -7,18 +7,20 @@ use super::store::HybridMemoryStore;
 
 use crate::error::Result;
 
-/// 写入前策略回调。
-pub type WritePolicy = std::sync::Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
-
 pub struct MemoryWriteTool {
     store: std::sync::Arc<HybridMemoryStore>,
-    /// 写入前策略回调(hook on_memory_write,source=Model);None 时不过策略。
-    pub on_write: Option<WritePolicy>,
+    /// hook 列表(source=Model):模型经本工具写入时逐个过 `on_memory_write`,
+    /// 任一拒绝即不落库。装配期注入——不接的话 Model 来源会绕过记忆隐私策略。
+    hooks: Vec<std::sync::Arc<dyn crate::contracts::Hook>>,
 }
 
 impl MemoryWriteTool {
     pub fn new(store: std::sync::Arc<HybridMemoryStore>) -> Self {
-        MemoryWriteTool { store, on_write: None }
+        MemoryWriteTool { store, hooks: vec![] }
+    }
+
+    pub fn with_hooks(store: std::sync::Arc<HybridMemoryStore>, hooks: Vec<std::sync::Arc<dyn crate::contracts::Hook>>) -> Self {
+        MemoryWriteTool { store, hooks }
     }
 }
 
@@ -49,7 +51,7 @@ impl crate::contracts::Tool for MemoryWriteTool {
         })).unwrap()
     }
 
-    fn invoke(&self, _ctx: &crate::contracts::CallCtx, args: &Value) -> Result<crate::contracts::ToolResult> {
+    fn invoke(&self, ctx: &crate::contracts::CallCtx, args: &Value) -> Result<crate::contracts::ToolResult> {
         let format = args.get("format").and_then(Value::as_str).unwrap_or("simple_note");
         let record = match format {
             "simple_note" => {
@@ -98,14 +100,14 @@ impl crate::contracts::Tool for MemoryWriteTool {
             }
             _ => return Ok(crate::contracts::ToolResult::error(format!("unknown format: {format}"))),
         };
-        // hook on_memory_write(source=Model):拒绝则不落库。
-        if let Some(allow) = &self.on_write {
-            let key = record.content.get("key").and_then(Value::as_str)
-                .or(record.content.get("text").and_then(Value::as_str))
-                .unwrap_or("");
-            let summary = record.search_text();
-            if !allow(key, &summary) {
-                return Ok(crate::contracts::ToolResult::error("blocked by memory policy hook"));
+        // hook on_memory_write(source=Model):任一 hook 拒绝则不落库。
+        let key = record.content.get("key").and_then(Value::as_str)
+            .or(record.content.get("text").and_then(Value::as_str))
+            .unwrap_or("");
+        let summary = record.search_text();
+        for hook in &self.hooks {
+            if let Err(e) = hook.on_memory_write(ctx, crate::contracts::MemorySource::Model, key, &summary) {
+                return Ok(crate::contracts::ToolResult::error(format!("blocked by memory policy hook: {e}")));
             }
         }
         self.store.store(&record)?;
@@ -115,11 +117,17 @@ impl crate::contracts::Tool for MemoryWriteTool {
 
 pub struct MemoryReadTool {
     store: std::sync::Arc<HybridMemoryStore>,
+    /// hook 列表:召回结果出站前逐个过 `on_memory_read`(可移除条目——出站脱敏/租户过滤)。
+    hooks: Vec<std::sync::Arc<dyn crate::contracts::Hook>>,
 }
 
 impl MemoryReadTool {
     pub fn new(store: std::sync::Arc<HybridMemoryStore>) -> Self {
-        MemoryReadTool { store }
+        MemoryReadTool { store, hooks: vec![] }
+    }
+
+    pub fn with_hooks(store: std::sync::Arc<HybridMemoryStore>, hooks: Vec<std::sync::Arc<dyn crate::contracts::Hook>>) -> Self {
+        MemoryReadTool { store, hooks }
     }
 }
 
@@ -143,7 +151,7 @@ impl crate::contracts::Tool for MemoryReadTool {
         })).unwrap()
     }
 
-    fn invoke(&self, _ctx: &crate::contracts::CallCtx, args: &Value) -> Result<crate::contracts::ToolResult> {
+    fn invoke(&self, ctx: &crate::contracts::CallCtx, args: &Value) -> Result<crate::contracts::ToolResult> {
         let top_k = args.get("top_k").and_then(Value::as_u64).unwrap_or(5).min(20) as usize;
 
         let results = if let Some(person) = args.get("person").and_then(Value::as_str) {
@@ -157,10 +165,9 @@ impl crate::contracts::Tool for MemoryReadTool {
             self.store.recall(query, top_k)?
         };
 
-        if results.is_empty() {
-            return Ok(crate::contracts::ToolResult::ok("no matching memories found"));
-        }
-        let text = results
+        // hook on_memory_read:出站过滤(脱敏/租户过滤)。hook 契约操作字符串行——
+        // 先把每条记录格式化成输出行,过 hook(可移除),再按存留行回填记录。
+        let mut lines: Vec<String> = results
             .iter()
             .map(|r| {
                 let mut line = format!("[{}] ", format_str(r.format));
@@ -184,6 +191,40 @@ impl crate::contracts::Tool for MemoryReadTool {
                 }
                 line
             })
+            .collect();
+        for hook in &self.hooks {
+            hook.on_memory_read(ctx, args.get("query").and_then(Value::as_str).unwrap_or(""), &mut lines);
+        }
+
+        if lines.is_empty() {
+            return Ok(crate::contracts::ToolResult::ok("no matching memories found"));
+        }
+        // hook 可能移除条目:只保留仍存在的行,并保持 hook 返回的顺序。
+        let kept: Vec<&String> = lines.iter().collect();
+        let text = results
+            .iter()
+            .filter_map(|r| {
+                let mut line = format!("[{}] ", format_str(r.format));
+                match r.format {
+                    MemoryFormat::SimpleNote => {
+                        line.push_str(&format!(
+                            "{} = {}",
+                            r.content.get("key").and_then(Value::as_str).unwrap_or("?"),
+                            r.content.get("value").and_then(Value::as_str).unwrap_or("?")
+                        ));
+                    }
+                    _ => {
+                        line.push_str(&serde_json::to_string(&r.content).unwrap_or_default());
+                        if let Some(rel) = &r.relationship {
+                            line.push_str(&format!(" (relationship: {rel})"));
+                        }
+                        if let Some(p) = &r.person {
+                            line.push_str(&format!(" (person: {} {})", p.name, p.role));
+                        }
+                    }
+                }
+                kept.iter().any(|k| **k == line).then_some(line)
+            })
             .collect::<Vec<_>>()
             .join("\n");
         Ok(crate::contracts::ToolResult::ok(text))
@@ -192,3 +233,93 @@ impl crate::contracts::Tool for MemoryReadTool {
 
 // ================================================================ 测试
 
+
+// ================================================================ 槽位扩展版记忆工具
+
+/// memory 槽位被扩展接管时的 `memory_write`：简单 key/value 语义直连槽位实现——
+/// json_card/advanced_card 是 HybridMemoryStore 专属格式，远端实现自行设计存储形状。
+/// Model 来源的写入仍逐个过 `on_memory_write` hook。
+pub struct SlotMemoryWriteTool {
+    store: std::sync::Arc<dyn crate::contracts::MemoryStore>,
+    hooks: Vec<std::sync::Arc<dyn crate::contracts::Hook>>,
+}
+
+impl SlotMemoryWriteTool {
+    pub fn new(store: std::sync::Arc<dyn crate::contracts::MemoryStore>, hooks: Vec<std::sync::Arc<dyn crate::contracts::Hook>>) -> Self {
+        SlotMemoryWriteTool { store, hooks }
+    }
+}
+
+impl crate::contracts::Tool for SlotMemoryWriteTool {
+    fn spec(&self) -> crate::contracts::ToolSpec {
+        serde_json::from_value(serde_json::json!({
+            "name": "memory_write",
+            "description": "Store a memory about the user (key/value).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string"},
+                    "value": {"type": "string"}
+                },
+                "required": ["key", "value"]
+            },
+            "side_effect": "write",
+            "timeout_ms": 5000
+        })).unwrap()
+    }
+
+    fn invoke(&self, ctx: &crate::contracts::CallCtx, args: &Value) -> Result<crate::contracts::ToolResult> {
+        let Some(key) = args.get("key").and_then(Value::as_str).filter(|k| !k.is_empty()) else {
+            return Ok(crate::contracts::ToolResult::error("memory_write requires a non-empty 'key'"));
+        };
+        let value = args.get("value").and_then(Value::as_str).unwrap_or("");
+        for hook in &self.hooks {
+            if let Err(e) = hook.on_memory_write(ctx, crate::contracts::MemorySource::Model, key, value) {
+                return Ok(crate::contracts::ToolResult::error(format!("blocked by memory policy hook: {e}")));
+            }
+        }
+        match self.store.remember(key, value) {
+            Ok(()) => Ok(crate::contracts::ToolResult::ok(format!("stored {key}"))),
+            Err(e) => Ok(crate::contracts::ToolResult::error(e.to_string())),
+        }
+    }
+}
+
+/// memory 槽位被扩展接管时的 `memory_read`：召回结果经 `on_memory_read` 出站过滤。
+pub struct SlotMemoryReadTool {
+    store: std::sync::Arc<dyn crate::contracts::MemoryStore>,
+    hooks: Vec<std::sync::Arc<dyn crate::contracts::Hook>>,
+}
+
+impl SlotMemoryReadTool {
+    pub fn new(store: std::sync::Arc<dyn crate::contracts::MemoryStore>, hooks: Vec<std::sync::Arc<dyn crate::contracts::Hook>>) -> Self {
+        SlotMemoryReadTool { store, hooks }
+    }
+}
+
+impl crate::contracts::Tool for SlotMemoryReadTool {
+    fn spec(&self) -> crate::contracts::ToolSpec {
+        serde_json::from_value(serde_json::json!({
+            "name": "memory_read",
+            "description": "Search user memories.",
+            "parameters": {
+                "type": "object",
+                "properties": { "query": {"type": "string"} }
+            },
+            "side_effect": "read",
+            "timeout_ms": 3000
+        })).unwrap()
+    }
+
+    fn invoke(&self, ctx: &crate::contracts::CallCtx, args: &Value) -> Result<crate::contracts::ToolResult> {
+        let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+        let mut results = self.store.recall(query)?;
+        for hook in &self.hooks {
+            hook.on_memory_read(ctx, query, &mut results);
+        }
+        if results.is_empty() {
+            return Ok(crate::contracts::ToolResult::ok("no matching memories found"));
+        }
+        Ok(crate::contracts::ToolResult::ok(results.join("\n")))
+    }
+}
