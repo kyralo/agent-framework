@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,8 +18,8 @@ use agent_kit::runtime::Runtime;
 use serde_json::{json, Value};
 
 fn main() {
-    let results = serde_json::Map::new();
-    let mut out = serde_json::Map::new();
+    let _results = serde_json::Map::new();
+    let _out = serde_json::Map::new();
 
     println!("{}", serde_json::to_string_pretty(&run_all()).unwrap());
 }
@@ -273,10 +273,6 @@ impl Script {
 }
 pub struct ScriptSeen(pub Mutex<Vec<LlmRequest>>);
 impl Script {
-    fn with_seen(msgs: Vec<Message>) -> (Arc<Self>, Arc<ScriptSeen>) {
-        let seen = Arc::new(ScriptSeen(Mutex::new(vec![])));
-        (Self::new_with_seen(msgs, seen.clone()), seen)
-    }
     fn new_with_seen(msgs: Vec<Message>, seen: Arc<ScriptSeen>) -> Arc<Self> {
         Arc::new(Self { queue: Mutex::new(msgs.into()), seen })
     }
@@ -470,12 +466,9 @@ fn bench_rbac() -> Value {
     use std::collections::BTreeMap;
 
     let mut table = BTreeMap::new();
-    let mut viewer = RoleDef::default();
-    viewer.allow = vec!["read".into()];
-    viewer.deny = vec!["write".into(), "dangerous".into()];
+    let viewer = RoleDef { allow: vec!["read".into()], deny: vec!["write".into(), "dangerous".into()], ..RoleDef::default() };
     table.insert("viewer".into(), viewer);
-    let mut admin = RoleDef::default();
-    admin.allow = vec!["*".into()];
+    let admin = RoleDef { allow: vec!["*".into()], ..RoleDef::default() };
     table.insert("admin".into(), admin);
 
     let policy = RbacPolicy::new(table);

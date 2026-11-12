@@ -11,6 +11,7 @@ docs/
 │   └── integration.md              接入文档(四条路径/内置能力/配置/FAQ)
 ├── architecture/                 架构
 │   ├── architecture.md             分层与进程模型(机制 vs 策略)
+│   ├── multi-agent.md              多 Agent 协作:原语/方案评估/路线图
 │   ├── engine-internals.md         引擎内部机制(模块地图逐个说明)
 │   └── diagrams/                   架构图 SVG
 │       ├── architecture.svg          四层架构

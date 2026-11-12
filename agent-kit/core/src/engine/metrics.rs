@@ -62,6 +62,25 @@ impl Metrics {
     }
 }
 
+/// Prometheus 抓取端点的最小 HTTP 语义：仅 `GET /metrics` 返回指标；
+/// 其他路径 404、非 GET 405——任意路径都返 200 会让探针/抓取器误判健康。
+pub fn http_response(request: &str, body: &str) -> String {
+    let mut parts = request.lines().next().unwrap_or("").split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+    if method != "GET" {
+        return "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\n\r\n".to_string();
+    }
+    if path != "/metrics" {
+        return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string();
+    }
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
 /// 启动 /metrics HTTP 端点（后台线程）。
 pub fn start_metrics_server(metrics: Arc<Metrics>, port: u16) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
@@ -71,17 +90,27 @@ pub fn start_metrics_server(metrics: Arc<Metrics>, port: u16) -> std::io::Result
             let Ok(mut stream) = stream else { continue };
             let metrics = metrics.clone();
             std::thread::spawn(move || {
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                let body = metrics.render();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let resp = http_response(&request, &metrics.render());
                 let _ = stream.write_all(resp.as_bytes());
             });
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::http_response;
+
+    #[test]
+    fn only_get_metrics_returns_200() {
+        assert!(http_response("GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n", "m").starts_with("HTTP/1.1 200"));
+        assert!(http_response("GET /favicon.ico HTTP/1.1\r\n\r\n", "m").starts_with("HTTP/1.1 404"));
+        assert!(http_response("POST /metrics HTTP/1.1\r\n\r\n", "m").starts_with("HTTP/1.1 405"));
+        // 查询串不影响路径判定
+        assert!(http_response("GET /metrics?x=1 HTTP/1.1\r\n\r\n", "m").starts_with("HTTP/1.1 200"));
+    }
 }

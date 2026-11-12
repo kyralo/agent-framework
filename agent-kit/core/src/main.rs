@@ -44,8 +44,11 @@ fn real_main() -> Result<()> {
     if flag(&args, "--log-format").map(|v| v == "json").unwrap_or(false)
         || std::env::var("AGENT_KIT_LOG_FORMAT").map(|v| v == "json").unwrap_or(false)
     {
-        eprintln!("{{\"ts\":{}\"level\":\"info\" \"msg\":\"structured_logging_enabled\"}}",
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis());
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        eprintln!("{}", agent_kit::engine::structured_log_line(ts, "info", "structured_logging_enabled"));
     }
 
     match args.first().map(|s| s.as_str()) {
@@ -165,7 +168,7 @@ fn inspect(manifest_path: &str, session_id: Option<&str>, run_id: Option<&str>) 
             println!("  {rid}  {status:<10} steps={steps}");
         }
     } else if let Some(rid) = run_id {
-        // 运行详情 + 事件回放
+        // 运行详情 + 事件回放。检查点在远端 state_store 时本地无 runs 数据——只有事件。
         if let Some(state) = store.load_run(rid)? {
             println!("运行 {rid}: status={:?} steps={} profile={} depth={}",
                 state.status, state.steps, state.profile, state.depth);
@@ -173,6 +176,8 @@ fn inspect(manifest_path: &str, session_id: Option<&str>, run_id: Option<&str>) 
                 println!("  parent: {p}");
             }
             println!("  messages: {}", state.messages.len());
+        } else {
+            println!("(本地无该运行的检查点: 检查点在远端 state_store,或该 run 由内存后端执行)");
         }
         println!("{}", "-".repeat(60));
         let events = store.load_events(rid)?;
@@ -227,4 +232,18 @@ fn run(manifest_path: &str, prompt: &str, expect: Option<&str>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod log_tests {
+    use agent_kit::engine::structured_log_line as json_log_line;
+
+    #[test]
+    fn structured_log_line_is_valid_json() {
+        let line = json_log_line(1700000000000, "info", "structured_logging_enabled");
+        let v: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(v["level"], "info");
+        assert_eq!(v["msg"], "structured_logging_enabled");
+        assert_eq!(v["ts"], 1700000000000u64);
+    }
 }

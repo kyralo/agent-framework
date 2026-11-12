@@ -142,8 +142,7 @@ mod tests {
     fn same_specificity_takes_the_stricter_verb() {
         let mut t = table();
         // 两个角色都对 write 有副作用级规则：一个 allow、一个 deny
-        let mut wide = RoleDef::default();
-        wide.allow = vec!["write".into()];
+        let wide = RoleDef { allow: vec!["write".into()], ..RoleDef::default() };
         t.insert("wide".into(), wide);
         let p = RbacPolicy::new(t);
         assert!(matches!(p.check(&ctx(&["operator", "wide"]), &spec("save", SideEffect::Write), &json!({})), Decision::Allow));

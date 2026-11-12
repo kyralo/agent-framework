@@ -222,6 +222,12 @@ class PluginRuntime:
 
     def _dispatch(self, env: Envelope, ctx: CallContext) -> Envelope:
         payload = env.payload or {}
+        # 内核在请求帧上带绝对 deadline_ms：已过期的请求直接拒绝，不再开始工作
+        # （内核只能在超时后发 cancel，插件侧自主检查能把无效工作挡在入口）。
+        if env.deadline_ms is not None and int(time.time() * 1000) > env.deadline_ms:
+            return Envelope.failure(env.id, env.trace_id, "deadline_exceeded",
+                                    "request deadline passed before dispatch")
+
         if env.slot == "llm" and env.method == "complete" and self.llm is not None:
             request = self._rebuild_history(env)
             if self.llm.streaming():

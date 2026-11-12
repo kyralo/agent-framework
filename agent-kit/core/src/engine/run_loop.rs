@@ -6,6 +6,7 @@
 //!
 //! 循环本身不含策略：用哪个模型、怎么组装上下文、权限怎么判，都来自槽位。
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -57,6 +58,211 @@ fn ctx_of(state: &RunState) -> CallCtx {
         call_id: String::new(),
         trace_id: state.session_id.clone(),
         roles: state.roles.clone(),
+    }
+}
+
+/// 异步 delegate 注册表：handle -> 状态与结果。内存态（进程重启即失），
+/// 异步委派定位为"尽力而为的后台子任务"；需要持久结果的用同步 delegate。
+pub struct AsyncDelegateRegistry {
+    entries: std::sync::Mutex<std::collections::BTreeMap<String, AsyncDelegateEntry>>,
+    next: AtomicU64,
+}
+
+/// 进程内在跑的异步 delegate 子运行数（跨 Runtime 实例共享——优雅关停据此排空）。
+static ASYNC_RUNNING: AtomicU64 = AtomicU64::new(0);
+
+/// 当前在跑的异步 delegate 子运行数：serve_base 的 draining 循环据此等待后台子运行。
+pub fn running_async_delegates() -> u64 {
+    ASYNC_RUNNING.load(Ordering::SeqCst)
+}
+
+#[derive(Debug, Clone)]
+pub struct AsyncDelegateEntry {
+    pub profile: String,
+    /// running / cancelling / cancelled / finished / failed
+    pub status: String,
+    pub answer: Option<String>,
+    pub error: Option<String>,
+    /// 子运行的 run_id（结束后回填；运行中未知——run_id 在 start() 内生成）
+    pub child_run_id: Option<String>,
+    /// 取消标记：delegate_result {cancel:true} 置位，子运行在下一步骤边界到点即停
+    pub cancel: Arc<AtomicBool>,
+    /// 创建序（淘汰按此排序）
+    pub seq: u64,
+}
+
+impl AsyncDelegateRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(AsyncDelegateRegistry {
+            entries: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            next: AtomicU64::new(0),
+        })
+    }
+
+    /// 注册表上限：finished/failed 的旧条目按创建序淘汰（running 不动）。
+    const MAX_ENTRIES: usize = 256;
+
+    /// 新建 handle 并返回与之配对的取消标记——调用方（delegate）必须把同一个
+    /// Arc 挂到子运行 Budget 上，否则 cancel 永远不会被观察到（历史缺陷）。
+    fn start_handle(&self, profile: &str) -> (String, Arc<AtomicBool>) {
+        let n = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let handle = format!("d-{n}");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut entries = self.entries.lock().expect("async delegates poisoned");
+        entries.insert(
+            handle.clone(),
+            AsyncDelegateEntry {
+                profile: profile.to_string(),
+                status: "running".into(),
+                answer: None,
+                error: None,
+                child_run_id: None,
+                seq: n,
+                cancel: cancel.clone(),
+            },
+        );
+        while entries.len() > Self::MAX_ENTRIES {
+            // 按创建序（seq）淘汰最旧的已结束条目——BTreeMap 按 handle 字符串序迭代
+            // （d-10 < d-2），不能直接用迭代序。
+            let oldest_finished = entries
+                .iter()
+                .filter(|(_, e)| e.status != "running" && e.status != "cancelling")
+                .min_by_key(|(_, e)| e.seq)
+                .map(|(k, _)| k.clone());
+            match oldest_finished {
+                Some(k) => { entries.remove(&k); }
+                None => break,
+            }
+        }
+        (handle, cancel)
+    }
+
+    fn finish(&self, handle: &str, child_run_id: Option<String>, answer: Option<String>, error: Option<String>) {
+        if let Some(e) = self.entries.lock().expect("async delegates poisoned").get_mut(handle) {
+            e.child_run_id = child_run_id;
+            // 取消判定（双通道）：① 本 handle 被请求过取消（flag 置位）且以错误收场；
+            // ② 嵌套异步——祖先 handle 被取消，本条目自己的 flag 没置位，但错误消息是
+            //    Budget 取消路径的固定文案"run cancelled by parent"。
+            //    字符串只匹配这一条固定消息，避免把恰好含 "cancelled" 的普通失败误标为已取消。
+            let cancelled = error.is_some()
+                && (e.cancel.load(Ordering::SeqCst)
+                    || error.as_deref().is_some_and(|m| m.contains("run cancelled by parent")));
+            e.status = if cancelled {
+                "cancelled".into()
+            } else if error.is_some() {
+                "failed".into()
+            } else {
+                "finished".into()
+            };
+            e.answer = answer;
+            e.error = error;
+        }
+    }
+
+    /// handle 级取消：置位子树取消标记，子运行在下一步骤边界到点即停。
+    fn request_cancel(&self, handle: &str) -> bool {
+        let mut entries = self.entries.lock().expect("async delegates poisoned");
+        match entries.get_mut(handle) {
+            Some(e) if e.status == "running" => {
+                e.status = "cancelling".into();
+                e.cancel.store(true, Ordering::SeqCst);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn get(&self, handle: &str) -> Option<AsyncDelegateEntry> {
+        self.entries.lock().expect("async delegates poisoned").get(handle).cloned()
+    }
+}
+
+impl Default for AsyncDelegateRegistry {
+    fn default() -> Self {
+        AsyncDelegateRegistry { entries: std::sync::Mutex::new(std::collections::BTreeMap::new()), next: AtomicU64::new(0) }
+    }
+}
+
+/// RAII 计数 guard：异步 delegate 线程体无论正常返回还是 panic 都递减——
+/// panic 泄漏计数会让 draining 白等 30 秒。
+struct AsyncRunningGuard;
+
+impl Drop for AsyncRunningGuard {
+    fn drop(&mut self) {
+        ASYNC_RUNNING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 测试钩子（#[doc(hidden)]，勿在生产代码使用）：置位后**下一次**异步 delegate 的
+/// 线程创建短路失败——spawn 失败路径（计数回退/条目标记 failed）无法用常规手段
+/// 触发，真实 EAGAIN 依赖系统资源状态。swap 语义自动复位。
+#[doc(hidden)]
+static FORCE_SPAWN_FAILURE: AtomicBool = AtomicBool::new(false);
+
+/// 置位下一次异步 delegate 的 spawn 失败（测试专用，见 FORCE_SPAWN_FAILURE）。
+#[doc(hidden)]
+pub fn force_next_spawn_failure() {
+    FORCE_SPAWN_FAILURE.store(true, Ordering::SeqCst);
+}
+
+/// delegate_result 内置工具：按 handle 查询异步 delegate 的状态与结果。
+pub struct DelegateResultTool {
+    registry: Arc<AsyncDelegateRegistry>,
+}
+
+impl DelegateResultTool {
+    pub fn new(registry: Arc<AsyncDelegateRegistry>) -> Self {
+        DelegateResultTool { registry }
+    }
+}
+
+impl Tool for DelegateResultTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "delegate_result".to_string(),
+            description: "Poll or cancel an async delegate by handle. Without cancel: status=running until the sub-agent finishes, then its final answer. With cancel=true: the sub-agent stops at its next step boundary.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "handle": { "type": "string", "description": "Handle returned by async delegate" },
+                    "cancel": { "type": "boolean", "description": "Set true to cancel the sub-agent at its next step boundary" }
+                },
+                "required": ["handle"]
+            }),
+            side_effect: SideEffect::Read,
+            timeout_ms: 2000,
+        }
+    }
+
+    fn invoke(&self, _ctx: &CallCtx, args: &Value) -> Result<ToolResult> {
+        let Some(handle) = args.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()) else {
+            return Ok(ToolResult::error("delegate_result requires a non-empty 'handle'"));
+        };
+        // handle 级取消：置位子树取消标记,子运行在下一步骤边界到点即停(协作式)
+        if args.get("cancel").and_then(Value::as_bool).unwrap_or(false) {
+            return match self.registry.request_cancel(handle) {
+                true => Ok(ToolResult::ok(format!("cancel requested: {handle} (stops at next step boundary)"))),
+                false => Ok(ToolResult::error(format!("handle '{handle}' is not running — nothing to cancel"))),
+            };
+        }
+        let Some(entry) = self.registry.get(handle) else {
+            return Ok(ToolResult::error(format!("unknown delegate handle '{handle}'")));
+        };
+        let run_info = entry
+            .child_run_id
+            .as_deref()
+            .map(|rid| format!(" child_run_id={rid}"))
+            .unwrap_or_default();
+        Ok(match entry.status.as_str() {
+            "running" | "cancelling" => {
+                ToolResult::ok(format!("status={} profile={}{}{}", entry.status, entry.profile, run_info,
+                    if entry.status == "cancelling" { " (cancel requested)" } else { "" }))
+            }
+            "cancelled" => ToolResult::error(format!(
+                "status=cancelled{} error: {}", run_info, entry.error.unwrap_or_default())),
+            "finished" => ToolResult::ok(format!("status=finished{} answer: {}", run_info, entry.answer.unwrap_or_default())),
+            _ => ToolResult::error(format!("status=failed{} error: {}", run_info, entry.error.unwrap_or_default())),
+        })
     }
 }
 
@@ -299,6 +505,7 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                 }
                 // Agent 状态栏（§2.6）：作为最后一条消息追加（不改已有前缀，KV Cache 友好），
                 // 每步生成、零模型调用成本。
+                let llm = rt.llm_for(&profile);
                 // 优先带任务目标的组装(上下文感知压缩需要"为什么压缩"——run 的 input 即查询意图);
                 // 非 layered 实现走普通 assemble。组装失败 = 该 run 失败(required 扩展的
                 // fail-closed 语义在这里落地)。
@@ -369,7 +576,7 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                         bus.publish(Event::LlmDelta { run_id: run_id.clone(), step, text: text.to_string() });
                         Ok(())
                     };
-                    match rt.llm.complete_stream(&ctx, &req, &mut on_delta) {
+                    match llm.complete_stream(&ctx, &req, &mut on_delta) {
                         Ok(r) => {
                             if r.total_tokens > 0 {
                                 rt.metrics.llm_tokens_total.fetch_add(r.total_tokens, std::sync::atomic::Ordering::Relaxed);
@@ -387,7 +594,7 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                 };
                 rt.metrics.llm_calls_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 hooks_after_llm(rt, &ctx, &req, &LlmResponse { message: msg.clone(), total_tokens: 0 });
-                rt.trace(&ctx, "llm", &format!("provider={} step={}", rt.llm.name(), state.steps));
+                rt.trace(&ctx, "llm", &format!("provider={} step={}", llm.name(), state.steps));
                 rt.bus.publish(Event::LlmResponded {
                     run_id: state.run_id.clone(),
                     step: state.steps,
@@ -433,6 +640,55 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                                 rt.state.save(state)?;
                                 continue;
                             }
+                        }
+                    }
+                    // profile.eval：答案产出后自动评测；require_pass 未通过 → 该 run 失败。
+                    // `judge:<标准>` 前缀走 LLM-as-judge（与 eval CLI 同语义），其余交 evaluator 槽位。
+                    if let Some(cfg) = &profile.eval {
+                        let (passed, detail) = if let Some(criteria) = cfg.expect.strip_prefix("judge:") {
+                            let judge_req = LlmRequest {
+                                messages: vec![Message::user(format!(
+                                    "你是严格的评审。根据评判标准判断回答是否合格。\n只输出 PASS 或 FAIL 开头，随后一行给出理由。\n\n任务输入：{}\n评判标准：{}\n回答：{}",
+                                    state.input, criteria.trim(), msg.content
+                                ))],
+                                tools: vec![],
+                                status_bar: None,
+                            };
+                            let started = std::time::Instant::now();
+                            match llm.complete(&ctx, &judge_req) {
+                                Ok(resp) => {
+                                    if resp.total_tokens > 0 {
+                                        rt.metrics.llm_calls_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        rt.metrics.llm_tokens_total.fetch_add(resp.total_tokens, std::sync::atomic::Ordering::Relaxed);
+                                        rt.bus.publish(Event::LlmUsage {
+                                            run_id: state.run_id.clone(),
+                                            step: state.steps,
+                                            total_tokens: resp.total_tokens,
+                                            duration_ms: started.elapsed().as_millis() as u64,
+                                        });
+                                    }
+                                    let passed = resp.message.content.trim().to_uppercase().starts_with("PASS");
+                                    (passed, format!("judge: {}", resp.message.content.lines().next().unwrap_or("")))
+                                }
+                                Err(e) => (false, format!("judge unavailable: {e}")),
+                            }
+                        } else {
+                            match rt.evaluator.as_ref() {
+                                Some(ev) => {
+                                    let r = ev.evaluate(&cfg.expect, &msg.content);
+                                    (r.passed, r.detail)
+                                }
+                                None => (false, "evals slot is disabled".to_string()),
+                            }
+                        };
+                        rt.bus.publish(Event::EvalCompleted {
+                            run_id: state.run_id.clone(),
+                            passed,
+                            detail: detail.clone(),
+                            answer_preview: crate::engine::preview(&msg.content, 120),
+                        });
+                        if cfg.require_pass && !passed {
+                            return fail(rt, state, AgentError::Stopped(format!("eval gate failed: {detail}")));
                         }
                     }
                     state.answer = Some(msg.content.clone());
@@ -745,6 +1001,81 @@ fn delegate(rt: &Runtime, state: &RunState, budget: &Budget, call: &ToolCall) ->
     if let Err(e) = rt.profile(&profile) {
         return ToolResult::error(e.to_string());
     }
+    // 异步委派：子运行在独立线程驱动（同一棵预算树），立即返回 handle；
+    // 结果经 delegate_result 工具轮询。尽力而为——进程退出时未完成的子运行被放弃。
+        // 注意:arg() 只取字符串参数;async 是布尔值,单独读取。
+    let is_async = call.arguments.get("async").and_then(Value::as_bool).unwrap_or(false);
+    if is_async {
+        // start_handle 返回与注册表条目**同一个**取消标记 Arc——
+        // delegate_result {cancel} 置位的就是子运行 Budget 监听的那一个（历史缺陷：两个不同 Arc）。
+        let (handle, cancel_flag) = rt.async_delegates.start_handle(&profile);
+        ASYNC_RUNNING.fetch_add(1, Ordering::SeqCst);
+        let rt2 = rt.clone();
+        let profile2 = profile.clone();
+        let input2 = input.clone();
+        let handle2 = handle.clone();
+        let budget2 = budget.clone().with_cancel(cancel_flag.clone());
+        let parent_id = state.run_id.clone();
+        let state_session = state.session_id.clone();
+        let parent_depth = state.depth;
+        let parent_roles = state.roles.clone();
+        // 线程体：与同步 delegate 完全同语义（会话共享、角色沿树传播、深度计入父链）。
+        let body = move || {
+            let _running = AsyncRunningGuard; // panic-safe:正常/panic 都递减
+            // 与同步 delegate 完全同语义:会话共享(黑板/草稿区跨父子)、角色沿树传播、
+            // 深度计入父链(max_depth 对异步链同样生效)。
+            let req = RunRequest {
+                input: input2,
+                profile: Some(profile2.clone()),
+                session_id: Some(state_session.clone()),
+                roles: vec![],
+                parent: Some(Parent {
+                    run_id: parent_id,
+                    depth: parent_depth + 1,
+                    budget: budget2,
+                    roles: parent_roles,
+                }),
+            };
+            match start(&rt2, req) {
+                Ok(c) if c.status == RunStatus::Finished => {
+                    rt2.async_delegates.finish(&handle2, Some(c.run_id), c.answer, None);
+                }
+                Ok(c) => {
+                    rt2.async_delegates.finish(&handle2, Some(c.run_id), None, Some(format!("child ended in status {:?}", c.status)));
+                }
+                Err(e) => {
+                    rt2.async_delegates.finish(&handle2, None, None, Some(e.to_string()));
+                }
+            }
+        };
+        // Builder::spawn 而非 thread::spawn：线程创建失败（资源耗尽）时回退——
+        // 计数回退 + 条目标记 failed + 返回错误结果，而不是 panic 把父运行炸掉。
+        // FORCE_SPAWN_FAILURE 是测试钩子（见其文档）；生产路径一次 swap(false) 即过。
+        // JoinHandle 立即丢弃（detached），与旧实现一致。
+        let spawned: std::io::Result<()> = if FORCE_SPAWN_FAILURE.swap(false, Ordering::SeqCst) {
+            Err(std::io::Error::new(std::io::ErrorKind::ResourceBusy, "simulated spawn failure (test hook)"))
+        } else {
+            std::thread::Builder::new()
+                .name(format!("async-delegate-{handle}"))
+                .spawn(body)
+                .map(|_| ())
+        };
+        if let Err(e) = spawned {
+            // spawn 失败没有线程体,RAII guard 不会兜底——必须在这里回退计数,
+            // 否则 draining 会白等满 30 秒 grace。
+            ASYNC_RUNNING.fetch_sub(1, Ordering::SeqCst);
+            rt.async_delegates.finish(&handle, None, None, Some(format!("thread spawn failed: {e}")));
+            return ToolResult::error(format!("async delegate '{handle}' could not start: thread spawn failed ({e})"));
+        }
+        rt.bus.publish(Event::DelegateStarted {
+            run_id: state.run_id.clone(),
+            handle: handle.clone(),
+            profile: profile.clone(),
+        });
+        return ToolResult::ok(format!(
+            "async delegate started: handle={handle} profile={profile}; poll with delegate_result {{\"handle\":\"{handle}\"}}"
+        ));
+    }
     let child = start(
         rt,
         RunRequest {
@@ -847,5 +1178,42 @@ fn hooks_on_memory_write(rt: &Runtime, ctx: &CallCtx, source: crate::contracts::
 fn hooks_on_memory_read(rt: &Runtime, ctx: &CallCtx, query: &str, results: &mut Vec<String>) {
     for hook in &rt.hooks {
         hook.on_memory_read(ctx, query, results);
+    }
+}
+
+#[cfg(test)]
+mod delegate_registry_tests {
+    use super::*;
+
+    /// finish 的取消判定：flag 置位 → cancelled；嵌套祖先取消（错误消息为 Budget
+    /// 的固定文案）→ cancelled；普通失败 → failed；取消请求后抢先跑完 → finished。
+    #[test]
+    fn finish_classifies_cancelled_failed_finished() {
+        let reg = AsyncDelegateRegistry::default();
+
+        // ① 本 handle 被请求取消 + 错误收场 → cancelled
+        let (h1, _) = reg.start_handle("p");
+        assert!(reg.request_cancel(&h1), "running 条目应可取消");
+        reg.finish(&h1, None, None, Some("run cancelled by parent".into()));
+        assert_eq!(reg.get(&h1).unwrap().status, "cancelled");
+
+        // ② 未请求取消 + 普通错误 → failed（旧实现按"错误含 cancelled"判,会把
+        //    恰好含该词的失败误标;现在只认 flag 或 Budget 固定文案）
+        let (h2, _) = reg.start_handle("p");
+        reg.finish(&h2, None, None, Some("upstream reported: operation cancelled by remote".into()));
+        assert_eq!(reg.get(&h2).unwrap().status, "failed");
+
+        // ③ 嵌套异步:祖先 handle 被取消,本条目 flag 未置位,但错误是 Budget 取消文案 → cancelled
+        let (h3, _) = reg.start_handle("p");
+        reg.finish(&h3, None, None, Some("run cancelled by parent".into()));
+        assert_eq!(reg.get(&h3).unwrap().status, "cancelled");
+
+        // ④ 取消请求后子运行抢先跑完（竞争窗口）→ finished,错误为空
+        let (h4, _) = reg.start_handle("p");
+        assert!(reg.request_cancel(&h4));
+        reg.finish(&h4, Some("r-1".into()), Some("answer".into()), None);
+        let e4 = reg.get(&h4).unwrap();
+        assert_eq!(e4.status, "finished");
+        assert_eq!(e4.answer.as_deref(), Some("answer"));
     }
 }

@@ -305,6 +305,10 @@ export class PluginRuntime {
 
   private async dispatch(env: Envelope, ctx: CallContext): Promise<Envelope> {
     const payload = (env.payload ?? {}) as any;
+    // 内核在请求帧上带绝对 deadline_ms：已过期直接拒绝，不开始工作。
+    if (typeof env.deadline_ms === "number" && Date.now() > env.deadline_ms) {
+      return failureEnvelope(env.id, env.trace_id, "deadline_exceeded", "request deadline passed before dispatch");
+    }
     if (env.slot === "llm" && env.method === "complete" && this.llm) {
       const request = this.rebuildHistory(payload);
       if (supportsStreaming(this.llm)) {

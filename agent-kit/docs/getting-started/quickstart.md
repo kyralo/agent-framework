@@ -122,7 +122,22 @@ result = kit.run("Write a spec for a REST API", profile="writer")
 ```toml
 [layers.capability.tools]
 builtin = "mcp"
+
+[layers.capability.tools.config]
+command = "npx"                     # MCP server 启动命令
+args = ["-y", "@modelcontextprotocol/server-everything"]
+default_side_effect = "write"       # 未列出的工具按写类走审批（read/write/dangerous）
+# side_effects = { search = "read", fetch = "read" }   # 按工具名覆盖
 ```
+
+> MCP 工具默认按 `write` 副作用处理（server 可能修改外部状态）；只读工具请在
+> `side_effects` 里显式标 `read`，否则 read_only 策略会要求审批。
+
+## 示例清单的权威顺序
+
+- **生产示例**：`ops-agent-py/manifest.toml`、`ops-agent-ts/manifest.toml`、`ops-agent-demo/manifest.toml`（RBAC + sqlite + 真实插件）。
+- **SDK / 测试夹具**：`manifest.py.json`、`manifest.ts.json`、`manifest.paradigm-*.json`（最小演示，不含 RBAC/持久化）。
+- 两者用途不同，不要互相替代；学习生产配置以 `ops-agent-*` 为准。
 
 ## 4 分钟：持久化与监控
 

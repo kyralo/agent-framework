@@ -138,19 +138,27 @@ pub fn serve_base(manifest_path: &str, listen: Option<&str>, exit_on_stdin_eof: 
     }
     server.wait_shutdown();
 
-    // 优雅关停：等在途运行完成（上限 30 秒）。
+    // 优雅关停：等在途运行与后台异步 delegate 子运行完成（上限 30 秒）。
     let grace = Duration::from_secs(30);
     let deadline = Instant::now() + grace;
-    while shutdown.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+    let in_flight = || {
+        shutdown.in_flight.load(Ordering::SeqCst) + crate::engine::run_loop::running_async_delegates()
+    };
+    while in_flight() > 0 && Instant::now() < deadline {
         eprintln!(
-            "[serve] draining: {} in-flight run(s), waiting ({}s left)",
+            "[serve] draining: {} in-flight run(s) (async delegates: {}), waiting ({}s left)",
             shutdown.in_flight.load(Ordering::SeqCst),
+            crate::engine::run_loop::running_async_delegates(),
             (deadline - Instant::now()).as_secs()
         );
         std::thread::sleep(Duration::from_millis(200));
     }
-    if shutdown.in_flight.load(Ordering::SeqCst) > 0 {
-        eprintln!("[serve] grace period expired, {} run(s) still in flight, forcing exit", shutdown.in_flight.load(Ordering::SeqCst));
+    if in_flight() > 0 {
+        eprintln!(
+            "[serve] grace period expired, {} run(s) still in flight (async delegates: {}), forcing exit",
+            shutdown.in_flight.load(Ordering::SeqCst),
+            crate::engine::run_loop::running_async_delegates()
+        );
     }
     Ok(())
 }

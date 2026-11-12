@@ -1,6 +1,6 @@
 //! guard：把"规则必须生效"这件事做在引擎里。规则的内容来自清单（profile、limits）或扩展（权限策略）。
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,10 +10,15 @@ use crate::contracts::{CallCtx, Decision, PermissionPolicy, RunState, ToolSpec};
 use crate::engine::registry::manifest::Profile;
 
 /// 整棵运行树共享的预算：总步数与总时限。子运行克隆它，扣的是同一份。
+/// 取消标记是**组合**的（Vec）：异步 delegate 在父预算上叠加自己的 handle 标记，
+/// 克隆沿树携带全部祖先标记——嵌套异步委派（root → d-1 → d-2）时 cancel d-1，
+/// d-2 的预算里同样有 d-1 的标记，整棵子树到点即停。
+/// （历史缺陷：替换语义 `cancel = Some(new)` 丢掉祖先标记，嵌套时取消只停一层。）
 #[derive(Clone)]
 pub struct Budget {
     remaining_steps: Arc<AtomicU32>,
     deadline: Option<Instant>,
+    cancels: Vec<Arc<AtomicBool>>,
 }
 
 impl Budget {
@@ -22,7 +27,15 @@ impl Budget {
         Budget {
             remaining_steps: Arc::new(AtomicU32::new(total_steps)),
             deadline: (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms)),
+            cancels: Vec::new(),
         }
+    }
+
+    /// 给这棵子树**叠加**一个取消标记：guard 在步骤边界检查，任一标记置位即停
+    /// （协作式——已开始的工具调用不中断）。
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancels.push(cancel);
+        self
     }
 
     pub fn spend_step(&self) {
@@ -34,6 +47,9 @@ impl Budget {
     }
 
     fn exhausted(&self) -> Option<String> {
+        if self.cancels.iter().any(|f| f.load(Ordering::SeqCst)) {
+            return Some("run cancelled by parent".to_string());
+        }
         if self.remaining_steps() == 0 {
             return Some("run tree step budget exhausted".to_string());
         }

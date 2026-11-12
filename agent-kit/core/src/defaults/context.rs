@@ -221,7 +221,7 @@ impl crate::contracts::Summarizer for LlmSummarizer {
             roles: vec![],
         };
         let req = crate::contracts::LlmRequest {
-            messages: vec![crate::contracts::Message::user(&format!(
+            messages: vec![crate::contracts::Message::user(format!(
                 "你是上下文压缩器。把以下历史内容压缩为要点摘要：保留与任务相关的关键事实、结论与未决问题，删除寒暄与重复。不超过 400 字，直接输出摘要正文。\n\n任务：{query}\n\n内容：\n{content}"
             ))],
             tools: vec![],
@@ -434,7 +434,7 @@ impl crate::contracts::TaskAwareAssembler for LayeredAssembler {
 impl ContextAssembler for LayeredAssembler {
     fn assemble(&self, system: Option<&str>, history: &[Message], notes: &[String], budget: usize) -> crate::error::Result<Assembled> {
         // 无任务目标时退化为 BudgetAssembler 行为（不调 LLM——没有查询意图的摘要是盲压缩）
-        Ok(BudgetAssembler.assemble(system, history, notes, budget)?)
+        BudgetAssembler.assemble(system, history, notes, budget)
     }
 }
 
@@ -442,7 +442,7 @@ impl ContextAssembler for LayeredAssembler {
 #[cfg(test)]
 mod layered_tests {
     use super::*;
-    use crate::contracts::{Assembled, ContextAssembler, TaskAwareAssembler};
+    use crate::contracts::TaskAwareAssembler;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
@@ -465,7 +465,7 @@ mod layered_tests {
             .flat_map(|i| {
                 vec![
                     Message::assistant_tool_calls(vec![]),
-                    Message::tool_result(&format!("c{i}"), &format!("turn {} result {}", i, "x".repeat(size))),
+                    Message::tool_result(format!("c{i}"), format!("turn {} result {}", i, "x".repeat(size))),
                 ]
             })
             .chain(std::iter::once(Message::assistant("done")))
@@ -501,8 +501,7 @@ mod layered_tests {
 
     #[test]
     fn layer3_summarizes_with_query_awareness() {
-        let mut a = LayeredAssembler::default();
-        a.summarizer = Some(Arc::new(ScriptSummarizer));
+        let a = LayeredAssembler { summarizer: Some(Arc::new(ScriptSummarizer)), ..LayeredAssembler::default() };
         let out = a.assemble_for_task(Some("sys"), &long_history(20, 3000), &[], 700, "find founders").unwrap();
         assert!(out.summarized > 0, "上下文感知摘要应触发");
         assert!(
@@ -513,9 +512,11 @@ mod layered_tests {
 
     #[test]
     fn layer3_circuit_breaker_stops_after_failures() {
-        let mut a = LayeredAssembler::default();
-        a.max_summarize_failures = 2;
-        a.summarizer = Some(Arc::new(FailSummarizer));
+        let a = LayeredAssembler {
+            max_summarize_failures: 2,
+            summarizer: Some(Arc::new(FailSummarizer)),
+            ..LayeredAssembler::default()
+        };
         let history = long_history(20, 3000);
         // 连续触发直到熔断（小预算确保层 3 被调用）
         for _ in 0..3 {
@@ -528,8 +529,7 @@ mod layered_tests {
 
     #[test]
     fn compressed_mark_prevents_resummarizing() {
-        let mut a = LayeredAssembler::default();
-        a.summarizer = Some(Arc::new(ScriptSummarizer));
+        let a = LayeredAssembler { summarizer: Some(Arc::new(ScriptSummarizer)), ..LayeredAssembler::default() };
         let mut history = long_history(20, 3000);
         // 已有一条带标记的摘要消息在头部
         history.insert(0, Message::system(format!("{} previous summary", COMPRESSED_MARK)));

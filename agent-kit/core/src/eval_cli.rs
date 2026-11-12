@@ -12,7 +12,9 @@
 //!
 //! `expect` 支持内置评测器的规则前缀（`contains:`/`exact:`/`starts:`/`ends:`，缺省 `contains`）
 //! 与 `judge:<评判标准>` 前缀——LLM-as-judge 经当前模型层打分，严格口径：回答不以 PASS
-//! 开头即 FAIL。judge 复用被评模型（自评偏差，已知限制）；echo 内置下开放式任务无法通过，属预期。
+//! 开头即 FAIL。judge 复用被评模型（自评偏差，已知限制）；profile.llm 路由后，run_loop 的
+//! 评测门用该 profile 的模型而本 CLI 用全局主模型——分层配置下两者不一致，属已知差异。
+//! echo 内置下开放式任务无法通过，属预期。
 //!
 //! 装配语义与 `run` 命令完全一致：清单声明了扩展才起管线等待接入；required 插件缺失 → 装配
 //! 失败；optional 缺失 → 降级内置并打覆盖面 WARNING（此时评的是内置，结果不代表配置的模型/工具）。
@@ -125,7 +127,7 @@ fn verify(rt: &Runtime, task: &EvalTask, answer: &str, judge_tokens: &AtomicU64)
             roles: vec![],
         };
         let req = LlmRequest {
-            messages: vec![Message::user(&format!(
+            messages: vec![Message::user(format!(
                 "你是严格的评审。根据评判标准判断回答是否合格。\n只输出 PASS 或 FAIL 开头，随后一行给出理由。\n\n任务输入：{}\n评判标准：{}\n回答：{}",
                 task.input, criteria.trim(), answer
             ))],

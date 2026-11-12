@@ -1,6 +1,8 @@
 package com.agentkit.sdk.runtime;
 
+import com.agentkit.sdk.protocol.Json;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -183,6 +185,143 @@ public final class AgentKit implements AutoCloseable {
     /** 批准（或拒绝）一个挂起的运行并让它继续。 */
     public RunResult resume(String resumeToken, boolean approve) throws IOException {
         return control.resume(resumeToken, approve);
+    }
+
+    /** 评测判分回调：criteria 为 expect 里 judge: 后的标准，answer 为被评答案。 */
+    public interface EvalJudge {
+        boolean judge(String criteria, String answer);
+    }
+
+    /** 规则判分结果：pass + how（how 与 Python/TS 对齐——匹配到的前缀名，缺省 "contains"）。 */
+    private record Verdict(boolean pass, String how) {}
+
+    /** 单个评测任务的规则判分（与内核 evaluator 前缀规则同语义）。how 按**实际匹配**的前缀报告——
+     *  未知前缀（如 "foo:bar"）不匹配任何规则前缀，落到缺省 contains，报 "contains" 而非伪前缀 "foo"。 */
+    private static Verdict verify(String expect, String answer) {
+        String a = answer.trim();
+        for (String[] p : new String[][]{
+                {"exact:", "exact"}, {"starts:", "starts"}, {"ends:", "ends"}, {"contains:", "contains"}}) {
+            if (expect.startsWith(p[0])) {
+                String needle = expect.substring(p[0].length());
+                boolean pass = switch (p[1]) {
+                    case "exact" -> a.equals(needle.trim());
+                    case "starts" -> a.startsWith(needle);
+                    case "ends" -> a.endsWith(needle);
+                    default -> a.contains(needle);
+                };
+                return new Verdict(pass, p[1]);
+            }
+        }
+        return new Verdict(a.contains(expect), "contains");
+    }
+
+    /** 单次运行的判分与元信息（runs 数组的元素）。 */
+    record RunOutcome(boolean pass, int steps, String status, String how) {}
+
+    /** 单任务 k 次运行判分（同时产出 runs 明细）。 */
+    private static java.util.List<RunOutcome> runTask(RunFn runFn, String input, String expect,
+                                                      String profile, int k, EvalJudge judge) throws IOException {
+        java.util.List<RunOutcome> outcomes = new java.util.ArrayList<>();
+        for (int i = 0; i < k; i++) {
+            RunResult rr = runFn.run(input, profile);
+            String answer = rr.answer() == null ? "" : rr.answer();
+            Verdict v;
+            if (expect.startsWith("judge:")) {
+                // judge 回调缺失 → 该次判失败（与 Python/TS 语义一致），不抛异常
+                if (judge == null) {
+                    v = new Verdict(false, "judge requested but no judge callable provided");
+                } else {
+                    // judge 抛异常 → 只挂当次运行（与 Python/TS 一致），不中断整个评测批次
+                    try {
+                        v = new Verdict(judge.judge(expect.substring("judge:".length()).trim(), answer), "judge");
+                    } catch (Exception e) {
+                        v = new Verdict(false, "judge error: " + e);
+                    }
+                }
+            } else {
+                v = verify(expect, answer);
+            }
+            outcomes.add(new RunOutcome(v.pass(), rr.steps(), rr.status(), v.how()));
+        }
+        return outcomes;
+    }
+
+    /**
+     * 入口侧批量评测：对每个任务跑 k 次，按 expect 判分并聚合 Pass@k / Pass^k。
+     *
+     * @param tasks 每项含 name?/input/expect/profile?（Map 形式，字段同内核任务集）
+     * @param k     每任务采样次数
+     * @param judge judge: 前缀的判分回调；无 judge 任务时可传 null
+     * @return {"summary": {...}, "tasks": [...]}（JsonNode）
+     */
+    public JsonNode evaluate(java.util.List<java.util.Map<String, Object>> tasks,
+                             int k, EvalJudge judge) throws IOException {
+        return evaluate(tasks, k, judge, null);
+    }
+
+    /**
+     * 同上，另带默认 profile：任务未声明（或空串，三语言一致的约定）profile 时
+     * 用它——与 Python/TS 的 evaluate(tasks, k, judge, profile) 对齐，
+     * "评的是目标 agent"的前提。
+     */
+    public JsonNode evaluate(java.util.List<java.util.Map<String, Object>> tasks,
+                             int k, EvalJudge judge, String profile) throws IOException {
+        return evaluateWith(
+                (input, taskProfile) -> run(input, new RunOptions(taskProfile, null, null)),
+                tasks, k, judge, profile);
+    }
+
+    /** 运行函数注入点：测试用桩替换真实 run（编排逻辑本身不依赖基座）。 */
+    @FunctionalInterface
+    interface RunFn {
+        RunResult run(String input, String profile) throws IOException;
+    }
+
+    static JsonNode evaluateWith(RunFn runFn, java.util.List<java.util.Map<String, Object>> tasks,
+                                 int k, EvalJudge judge) throws IOException {
+        return evaluateWith(runFn, tasks, k, judge, null);
+    }
+
+    static JsonNode evaluateWith(RunFn runFn, java.util.List<java.util.Map<String, Object>> tasks,
+                                 int k, EvalJudge judge, String defaultProfile) throws IOException {
+        if (k < 1) {
+            throw new IllegalArgumentException("k must be >= 1");
+        }
+        ObjectNode summary = Json.MAPPER.createObjectNode();
+        com.fasterxml.jackson.databind.node.ArrayNode taskArr = Json.MAPPER.createArrayNode();
+        int anyPass = 0;
+        int allPass = 0;
+        int totalRuns = 0;
+        for (java.util.Map<String, Object> t : tasks) {
+            String name = String.valueOf(t.getOrDefault("name", ""));
+            String input = String.valueOf(t.getOrDefault("input", ""));
+            String expect = String.valueOf(t.getOrDefault("expect", ""));
+            // 空串视同未设置（与 Python 的 `or`、TS 的 `||` 对齐），回退调用方默认
+            Object taskProfile = t.get("profile");
+            String profile = (taskProfile == null || String.valueOf(taskProfile).isEmpty())
+                    ? defaultProfile : String.valueOf(taskProfile);
+            var outcomes = runTask(runFn, input, expect, profile, k, judge);
+            boolean pak = outcomes.stream().anyMatch(RunOutcome::pass);
+            boolean phk = outcomes.stream().allMatch(RunOutcome::pass);
+            anyPass += pak ? 1 : 0;
+            allPass += phk ? 1 : 0;
+            totalRuns += k;
+            ObjectNode node = taskArr.addObject();
+            node.put("name", name).put("input", input).put("expect", expect);
+            var runsArr = node.putArray("runs");
+            for (var o : outcomes) {
+                runsArr.addObject().put("pass", o.pass()).put("steps", o.steps())
+                        .put("status", o.status()).put("how", o.how());
+            }
+            node.put("pass_at_k", pak ? 1.0 : 0.0).put("pass_hat_k", phk ? 1.0 : 0.0);
+        }
+        double n = tasks.isEmpty() ? 1.0 : tasks.size();
+        summary.put("tasks", tasks.size()).put("runs", totalRuns)
+                .put("pass_at_k", anyPass / n).put("pass_hat_k", allPass / n);
+        ObjectNode out = Json.MAPPER.createObjectNode();
+        out.set("summary", summary);
+        out.set("tasks", taskArr);
+        return out;
     }
 
     /** 会话草稿区：外循环的编排状态放在这里，由基座一起做检查点。 */

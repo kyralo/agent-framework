@@ -5,7 +5,7 @@ import socket
 import threading
 import unittest
 
-from agentkit.entry import AgentException, ControlClient, RunResult
+from agentkit.entry import AgentException, AgentKit, ControlClient, RunResult
 from agentkit.protocol import Envelope, Kind, read_frame, write_frame
 
 
@@ -100,6 +100,56 @@ class ControlClientTest(unittest.TestCase):
         self.assertTrue(r.suspended())
         self.assertFalse(r.finished())
         self.assertEqual(r.resume_token, "r:n")
+
+
+class AgentKitEvaluateTest(unittest.TestCase):
+    """AgentKit.evaluate：入口侧评测编排（不拉起基座，run 打桩）。"""
+
+    def test_evaluate_aggregates_pass_metrics(self):
+        import unittest.mock as mock
+        answers = iter(["echo: hello", "echo: hello", "wrong", "wrong"])
+        # profile 透传是"评的是目标 agent"的前提——历史缺陷正是 profile 被丢掉
+        seen_profiles = []
+
+        def fake_run(input_text, profile=None):
+            seen_profiles.append(profile)
+            rr = mock.MagicMock()
+            rr.answer = next(answers)
+            rr.steps = 2
+            rr.status = "finished"
+            return rr
+
+        with mock.patch.object(AgentKit, "run", side_effect=fake_run):
+            kit = AgentKit.__new__(AgentKit)
+            judge_calls = []
+            report = kit.evaluate(
+                [
+                    {"name": "rule", "input": "hello", "expect": "exact:echo: hello", "profile": ""},
+                    {"name": "open", "input": "poem", "expect": "judge:须押韵", "profile": "writer"},
+                ],
+                k=2,
+                judge=lambda criteria, answer: judge_calls.append(criteria) or (answer == "echo: hello"),
+            )
+        self.assertEqual(report["summary"]["pass_at_k"], 0.5)
+        self.assertEqual(report["summary"]["pass_hat_k"], 0.5)
+        self.assertEqual(report["summary"]["tasks"], 2)
+        self.assertEqual(report["summary"]["runs"], 4)
+        # profile 透传:空串视同未设置(与 TS || / Java isEmpty 一致),声明了的用任务自己的
+        self.assertEqual(seen_profiles, [None, None, "writer", "writer"])
+        t1 = report["tasks"][0]
+        self.assertTrue(all(r["pass"] for r in t1["runs"]))
+        t2 = report["tasks"][1]
+        self.assertEqual(len(judge_calls), 2)
+        # judge 回调按答案判分:task2 的两次回答都是 wrong → 全挂
+        self.assertFalse(t2["runs"][0]["pass"])
+        self.assertFalse(t2["runs"][1]["pass"])
+        self.assertEqual(t2["pass_at_k"], 0.0)
+        self.assertEqual(t2["pass_hat_k"], 0.0)
+
+    def test_evaluate_requires_k_ge_one(self):
+        kit = AgentKit.__new__(AgentKit)
+        with self.assertRaises(ValueError):
+            kit.evaluate([{"input": "x", "expect": "x"}], k=0)
 
 
 if __name__ == "__main__":

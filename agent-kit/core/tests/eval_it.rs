@@ -18,7 +18,7 @@ fn write_temp(name: &str, content: &str) -> PathBuf {
     path
 }
 
-fn run_eval(manifest: &str, task_set: &PathBuf, extra: &[&str]) -> std::process::Output {
+fn run_eval(manifest: &str, task_set: &std::path::Path, extra: &[&str]) -> std::process::Output {
     let mut args = vec!["eval", "--task-set", task_set.to_str().unwrap(), "--manifest", manifest];
     args.extend_from_slice(extra);
     Command::new(BIN).args(args).output().expect("spawn agent-kit eval")

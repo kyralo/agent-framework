@@ -47,6 +47,10 @@ pub struct ExtensionConfig {
     /// 例: ["backup-openai", "local-ollama"];链尾自动追加 builtin(fallback=builtin 时)。
     #[serde(default)]
     pub fallback_to: Vec<String>,
+    /// llm 槽位专用：命名模型标签——profile.llm 按此引用。带 model 的扩展不占
+    /// 单实现基数（与 fallback_to 链节点同类），主模型是不带 model 的那个扩展。
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 fn yes() -> bool {
@@ -66,11 +70,15 @@ pub struct ModuleConfig {
     /// `llm`(经当前模型层真实摘要)。其他槽位忽略。
     #[serde(default)]
     pub summarizer: Option<String>,
+    /// 内置实现自己的配置（当前仅 tools.builtin = "mcp" 使用：
+    /// `{command, args, default_side_effect, side_effects: {tool: effect}}`）。
+    #[serde(default)]
+    pub config: Option<serde_json::Value>,
 }
 
 impl Default for ModuleConfig {
     fn default() -> Self {
-        ModuleConfig { enabled: true, builtin: None, extensions: vec![], summarizer: None }
+        ModuleConfig { enabled: true, builtin: None, extensions: vec![], summarizer: None, config: None }
     }
 }
 
@@ -181,6 +189,23 @@ pub struct Profile {
     /// 压缩策略的任务相关性（§2.7.5）。
     #[serde(default)]
     pub compression: Option<CompressionMode>,
+    /// 运行结束自动评测：expect 交 evaluator 判分，事件 `eval_completed` 供流水线/回归门消费；
+    /// require_pass 为真时未通过会使该 run 失败。
+    #[serde(default)]
+    pub eval: Option<EvalCfg>,
+    /// 该 profile 使用的模型（llm 槽位带 `model` 标签的扩展名，或 "builtin"）。
+    /// 未声明时用全局主模型。
+    #[serde(default)]
+    pub llm: Option<String>,
+}
+
+/// profile 级自动评测配置。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvalCfg {
+    pub expect: String,
+    #[serde(default)]
+    pub require_pass: bool,
 }
 
 /// 压缩任务相关性策略：不同任务类型应保留不同维度的信息。
@@ -216,7 +241,7 @@ fn default_profile_steps() -> u32 {
 
 impl Default for Profile {
     fn default() -> Self {
-        Profile { system_prompt: None, tools: None, max_steps: 8, roles: vec![], review: None, compression: None }
+        Profile { system_prompt: None, tools: None, max_steps: 8, roles: vec![], review: None, compression: None, eval: None, llm: None }
     }
 }
 
@@ -247,6 +272,7 @@ pub struct Resolved {
     pub builtin: String,
     pub extensions: Vec<ExtensionConfig>,
     pub summarizer: Option<String>,
+    pub config: Option<serde_json::Value>,
 }
 
 impl Manifest {
@@ -302,6 +328,7 @@ impl Manifest {
             builtin: cfg.builtin.unwrap_or_else(|| def.builtins[0].to_string()),
             extensions: cfg.extensions,
             summarizer: cfg.summarizer,
+            config: cfg.config,
         }
     }
 
@@ -355,6 +382,22 @@ impl Manifest {
                     errs.push(format!("profiles.{name} references unknown role '{r}'"));
                 }
             }
+            if let Some(ev) = &p.eval {
+                if ev.expect.trim().is_empty() {
+                    errs.push(format!("profiles.{name}.eval.expect must not be empty"));
+                }
+                if !self.resolve("evals").enabled {
+                    errs.push(format!("profiles.{name}.eval requires the evals slot to be enabled"));
+                }
+            }
+            if let Some(model) = &p.llm {
+                let declared = self.layers.get("capability").and_then(|m| m.get("llm"))
+                    .map(|cfg| cfg.extensions.iter().any(|e| e.model.as_deref() == Some(model.as_str())))
+                    .unwrap_or(false);
+                if model != "builtin" && !declared {
+                    errs.push(format!("profiles.{name}.llm references undeclared model '{model}'"));
+                }
+            }
             if let Some(review) = &p.review {
                 if self.profile(&review.critic).is_none() {
                     errs.push(format!("profiles.{name}.review.critic references unknown profile '{}'", review.critic));
@@ -391,6 +434,39 @@ impl Manifest {
                         ));
                     }
                 }
+                if name == "tools" && cfg.builtin.as_deref() == Some("mcp") {
+                    match &cfg.config {
+                        Some(cfgv) => {
+                            if cfgv.get("command").and_then(serde_json::Value::as_str).filter(|c| !c.trim().is_empty()).is_none() {
+                                errs.push(format!("{layer}.{name}: builtin 'mcp' requires config.command (string)"));
+                            }
+                            if let Some(args) = cfgv.get("args") {
+                                if !args.is_array() {
+                                    errs.push(format!("{layer}.{name}: config.args must be an array of strings"));
+                                } else if args.as_array().unwrap().iter().any(|a| !a.is_string()) {
+                                    errs.push(format!("{layer}.{name}: config.args elements must all be strings"));
+                                }
+                            }
+                            if let Some(effects) = cfgv.get("side_effects") {
+                                if !effects.is_object() {
+                                    errs.push(format!("{layer}.{name}: config.side_effects must be an object"));
+                                } else if let Some(map) = effects.as_object() {
+                                    for (tool, effect) in map {
+                                        if !matches!(effect.as_str(), Some("read" | "write" | "dangerous")) {
+                                            errs.push(format!("{layer}.{name}: side_effects.{tool} must be read/write/dangerous"));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(default) = cfgv.get("default_side_effect").and_then(serde_json::Value::as_str) {
+                                if !matches!(default, "read" | "write" | "dangerous") {
+                                    errs.push(format!("{layer}.{name}: config.default_side_effect must be read/write/dangerous"));
+                                }
+                            }
+                        }
+                        None => errs.push(format!("{layer}.{name}: builtin 'mcp' requires a config table")),
+                    }
+                }
                 if let Some(sum) = &cfg.summarizer {
                     if name != "context" {
                         errs.push(format!("{layer}.{name}: 'summarizer' is a context-slot option"));
@@ -413,8 +489,26 @@ impl Manifest {
                         def.builtins.join("/")
                     ));
                 }
-                if def.cardinality == Cardinality::Single && cfg.extensions.len() > 1 {
-                    errs.push(format!("{layer}.{name} is a single-implementation slot, got {} extensions", cfg.extensions.len()));
+                // 单实现槽位：不带 model 标签的扩展最多一个（llm 的命名模型不占基数）。
+                let named_models: Vec<&String> = cfg.extensions.iter().filter_map(|e| e.model.as_ref()).collect();
+                let unnamed = cfg.extensions.len() - named_models.len();
+                if def.cardinality == Cardinality::Single && unnamed > 1 {
+                    errs.push(format!("{layer}.{name} is a single-implementation slot, got {unnamed} unnamed extensions"));
+                }
+                if name == "llm" {
+                    let mut seen_models = std::collections::BTreeSet::new();
+                    for m in &named_models {
+                        if !seen_models.insert(m.as_str()) {
+                            errs.push(format!("{layer}.{name}: model '{m}' declared twice"));
+                        }
+                        // 保留名："builtin" 在 llm_for 里短路到内置 echo——
+                        // 声明成扩展标签只会得到一个永远选不中的静默死配置。
+                        if *m == "builtin" {
+                            errs.push(format!("{layer}.{name}: model 'builtin' is reserved (it always routes to the builtin echo model; use another label)"));
+                        }
+                    }
+                } else if !named_models.is_empty() {
+                    errs.push(format!("{layer}.{name}: 'model' is an llm-slot option"));
                 }
                 let mut seen = BTreeSet::new();
                 for ext in &cfg.extensions {
@@ -500,6 +594,25 @@ mod tests {
             }
         }"#;
         assert!(with(l).is_ok());
+    }
+
+    #[test]
+    fn mcp_builtin_requires_config_and_valid_effects() {
+        let missing = r#"{"capability":{"tools":{"builtin":"mcp"}}}"#;
+        let msg = with(missing).unwrap_err().to_string();
+        assert!(msg.contains("builtin 'mcp' requires a config table"), "{msg}");
+
+        let ok = r#"{"capability":{"tools":{"builtin":"mcp","config":{
+            "command":"npx","args":["-y","server"],
+            "default_side_effect":"write","side_effects":{"search":"read"}
+        }}}}"#;
+        assert!(with(ok).is_ok());
+
+        let bad = r#"{"capability":{"tools":{"builtin":"mcp","config":{
+            "command":"npx","side_effects":{"search":"nope"}
+        }}}}"#;
+        let msg = with(bad).unwrap_err().to_string();
+        assert!(msg.contains("side_effects.search must be read/write/dangerous"), "{msg}");
     }
 
     #[test]

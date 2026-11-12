@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use agent_kit::contracts::Event;
 use agent_kit::defaults::CliFrontend;
 use agent_kit::manifest::Manifest;
 use agent_kit::pipeline::codec::{read_frame, write_frame};
@@ -94,6 +93,5 @@ fn model_memory_write_goes_through_hooks() {
         "memory_write 的 Model 来源应被 hook 拒绝: {joined}");
     assert!(st.answer.as_deref().unwrap_or("").contains("no matching memories found"),
         "被拒的写入不应落库(memory_read 应查无记录): {:?}", st.answer);
+    std::fs::remove_dir_all(&state_dir).ok();
 }
-
-// ---------------------------------------------------------------- LlmSummarizer 经装配

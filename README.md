@@ -124,7 +124,7 @@ cd sdk-java && mvn test
 | --- | --- |
 | 分层与模块 | `layers.<layer>.<module>`，层名与模块名见 `core/src/slots.rs` |
 | 启用 | `enabled` 默认 `true`；只有可选模块（memory、planner、sandbox、tracer、hooks、evals）可关闭 |
-| 内置实例 | `builtin` 选内置实现（如 context 的 `simple`/`budget`、state_store 的 `in_memory`/`file`、sandbox 的 `deny`/`local`），缺省取槽位表第一个；全部接口与内置实现见 [docs/interfaces.md](docs/interfaces.md) |
+| 内置实例 | `builtin` 选内置实现（如 context 的 `simple`/`budget`、state_store 的 `in_memory`/`file`、sandbox 的 `deny`/`local`），缺省取槽位表第一个；全部接口与内置实现见 [docs/reference/interfaces.md](agent-kit/docs/reference/interfaces.md) |
 | 扩展模式 | `replace`（单实现槽位）、`add`（多实现槽位，如 tools）、`intercept`（hooks） |
 | 冲突 | 单实现槽位注册多个扩展 → 启动校验报错；多实现槽位工具重名 → 装配报错 |
 | 降级 | `fallback: builtin`（默认）或 `fail`；`required: true` 表示插件必须在入口接入时已连上，否则控制连接握手失败 |

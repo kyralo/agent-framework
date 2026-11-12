@@ -6,8 +6,9 @@
 //! 与文件三件套同享 `AGENT_KIT_WORKDIR` 白名单与 RBAC 治理。
 
 use serde_json::{json, Value};
+use std::sync::Arc;
 
-use crate::contracts::{CallCtx, SideEffect, Tool, ToolResult, ToolSpec};
+use crate::contracts::{CallCtx, Sandbox, SideEffect, Tool, ToolResult, ToolSpec};
 use crate::error::{AgentError, Result};
 
 fn workdir() -> std::path::PathBuf {
@@ -16,20 +17,59 @@ fn workdir() -> std::path::PathBuf {
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default())
 }
 
-/// 执行 git 命令(限工作区,输出截断)。
-fn git(args: &[&str]) -> Result<String> {
-    let out = std::process::Command::new("git")
-        .args(args)
-        .current_dir(workdir())
-        .output()
-        .map_err(|e| AgentError::Tool(format!("cannot run git: {e}")))?;
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(AgentError::Tool(format!("git {:?} failed: {}", args, err.trim())));
+/// POSIX 单引号转义:模型可控的参数(git commit -m、ref)进 `sh -c` 前必须引用,
+/// 否则参数内容就是任意 shell 注入。
+pub fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// coding 工具的命令执行入口:`sandbox` 为 Some（清单 `sandbox.builtin = "local"` 或
+/// 已连接沙箱扩展）时命令经 `Sandbox::exec`（工作区 cd + 沙箱超时/输出上限）；
+/// None（deny 或未配沙箱）时直接执行（现状行为,RBAC/审批管控）。
+/// 文件三件套与 code_search 不经此处:前者是 fs 操作(路径约束即边界),后者不执行命令。
+#[derive(Clone)]
+pub struct CodingExec {
+    sandbox: Option<Arc<dyn Sandbox>>,
+}
+
+impl CodingExec {
+    pub fn new(sandbox: Option<Arc<dyn Sandbox>>) -> Self {
+        CodingExec { sandbox }
     }
-    if !err_is_empty(&out.stderr) {
-        text.push_str(&format!("\n[stderr] {}", String::from_utf8_lossy(&out.stderr)));
+
+    pub fn git(&self, args: &[&str]) -> Result<String> {
+        let quoted = args.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ");
+        // 工作区路径同样进 shell:含引号/$/反引号的 AGENT_KIT_WORKDIR 也是注入向量
+        let cmd = format!("cd {} && git {}", sh_quote(&workdir().to_string_lossy()), quoted);
+        match &self.sandbox {
+            Some(sb) => {
+                let out = sb.exec(&cmd).map_err(|e| AgentError::Tool(e.to_string()))?;
+                coding_output(&out.stdout, &out.stderr, out.exit_code, args)
+            }
+            None => {
+                let out = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(workdir())
+                    .output()
+                    .map_err(|e| AgentError::Tool(format!("cannot run git: {e}")))?;
+                coding_output(
+                    &String::from_utf8_lossy(&out.stdout),
+                    &String::from_utf8_lossy(&out.stderr),
+                    out.status.code().unwrap_or(-1),
+                    args,
+                )
+            }
+        }
+    }
+}
+
+fn coding_output(stdout: &str, stderr: &str, exit_code: i32, args: &[&str]) -> Result<String> {
+    if exit_code != 0 {
+        return Err(AgentError::Tool(format!("git {:?} failed: {}", args, stderr.trim())));
+    }
+    let mut text = stdout.to_string();
+    if !stderr.trim().is_empty() {
+        text.push_str(&format!("\n[stderr] {stderr}"));
     }
     if text.len() > 32 * 1024 {
         text.truncate(32 * 1024);
@@ -38,11 +78,15 @@ fn git(args: &[&str]) -> Result<String> {
     Ok(text)
 }
 
-fn err_is_empty(b: &[u8]) -> bool {
-    std::str::from_utf8(b).map(|s| s.trim().is_empty()).unwrap_or(true)
+pub struct GitStatus {
+    pub exec: Arc<CodingExec>,
 }
 
-pub struct GitStatus;
+impl GitStatus {
+    pub fn new(exec: Arc<CodingExec>) -> Self {
+        GitStatus { exec }
+    }
+}
 
 impl Tool for GitStatus {
     fn spec(&self) -> ToolSpec {
@@ -55,14 +99,22 @@ impl Tool for GitStatus {
         }
     }
     fn invoke(&self, _c: &CallCtx, _a: &Value) -> Result<ToolResult> {
-        match git(&["status", "--short", "--branch"]) {
+        match self.exec.git(&["status", "--short", "--branch"]) {
             Ok(t) => Ok(ToolResult::ok(t)),
             Err(e) => Ok(ToolResult::error(e.to_string())),
         }
     }
 }
 
-pub struct GitDiff;
+pub struct GitDiff {
+    pub exec: Arc<CodingExec>,
+}
+
+impl GitDiff {
+    pub fn new(exec: Arc<CodingExec>) -> Self {
+        GitDiff { exec }
+    }
+}
 
 impl Tool for GitDiff {
     fn spec(&self) -> ToolSpec {
@@ -84,14 +136,22 @@ impl Tool for GitDiff {
         if let Some(r) = args.get("ref").and_then(Value::as_str) {
             cmd.push(r);
         }
-        match git(&cmd) {
+        match self.exec.git(&cmd) {
             Ok(t) => Ok(ToolResult::ok(t)),
             Err(e) => Ok(ToolResult::error(e.to_string())),
         }
     }
 }
 
-pub struct GitCommit;
+pub struct GitCommit {
+    pub exec: Arc<CodingExec>,
+}
+
+impl GitCommit {
+    pub fn new(exec: Arc<CodingExec>) -> Self {
+        GitCommit { exec }
+    }
+}
 
 impl Tool for GitCommit {
     fn spec(&self) -> ToolSpec {
@@ -109,7 +169,7 @@ impl Tool for GitCommit {
         if msg.trim().is_empty() {
             return Ok(ToolResult::error("message must not be empty"));
         }
-        match (git(&["add", "-A"]), git(&["commit", "-m", msg])) {
+        match (self.exec.git(&["add", "-A"]), self.exec.git(&["commit", "-m", msg])) {
             (Ok(_), Ok(out)) => Ok(ToolResult::ok(out)),
             (_, Err(e)) | (Err(e), _) => Ok(ToolResult::error(e.to_string())),
         }

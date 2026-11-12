@@ -30,7 +30,7 @@ fn bench_pipeline_roundtrip() {
     let (stream, _) = connect_plugin(addr, hello_bench(false));
     thread::spawn(move || serve_echo(stream));
     server.wait_for(&["bench".to_string()], Duration::from_secs(2));
-    let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
+    let _rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
     let conn = server.plugin("bench").unwrap();
 
     let mut samples = vec![];
@@ -48,7 +48,7 @@ fn bench_pipeline_roundtrip() {
 
 fn bench_wire_bytes(incremental: bool) -> u64 {
     const STEPS: usize = 10;
-    let tool_result = "x".repeat(2000);
+    let _tool_result = "x".repeat(2000);
 
     let (manifest, server, addr) = start_bench();
     let (stream, _) = connect_plugin(addr, hello_bench(incremental));

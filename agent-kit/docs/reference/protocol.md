@@ -79,7 +79,7 @@ Rust 基座与对外扩展层（各语言 SDK）之间的通信约定。协议�
 **运行结果**：`{ run_id, session_id, status, answer, steps, events, resume_token, suspended_reason }`
 
 - `status`：`finished`、`suspended`、`failed`；挂起时 `answer` 为 `null`，`resume_token` 有值，令牌只能用一次。
-- `events`：这一次调用期间发布的事件，含子运行。每个事件带 `run_id`；`run_started` 另带 `parent_run_id`、`session_id`、`profile`。类型：`run_started`、`llm_delta`、`context_compressed`、`todo_updated`、`review_looped`、`llm_responded`、`tool_started`、`tool_finished`、`run_suspended`、`run_resumed`、`run_finished`、`run_failed`。
+- `events`：这一次调用期间发布的事件，含子运行。每个事件带 `run_id`；`run_started` 另带 `parent_run_id`、`session_id`、`profile`。类型：`run_started`、`llm_delta`、`context_compressed`、`todo_updated`、`review_looped`、`eval_completed`、`llm_responded`、`tool_started`、`tool_finished`、`run_suspended`、`run_resumed`、`run_finished`、`run_failed`。
 - **实时事件推送**：run/resume 期间产生的每个事件会作为 `event` 帧（`id` 为空，`payload` 即事件本身）立即写到控制连接——入口在等待响应期间就能看到 `llm_delta` 等增量。旧入口按 id 匹配响应、跳过事件帧即可，完全向后兼容；响应的 `events` 字段仍带完整集合。
 - `llm_delta`：模型输出的流式增量（带 `step` 与 `text`）。非流式的模型层也会发一条完整文本，前端订阅同一种事件即可。
 - `run` 的 `profile` 缺省为 `default`；`session_id` 缺省为新会话，给定则接入已有会话（共享草稿区）。
@@ -110,7 +110,9 @@ Rust 基座与对外扩展层（各语言 SDK）之间的通信约定。协议�
 | `evals` | replace | `evaluate` | `{ expected, actual }` | `{ passed: bool, detail }`（fail-closed） |
 | `memory` | replace | `remember` / `recall` | `{ key, value }` / `{ query }` | `{}` / `{ notes: [string] }`（错误透传） |
 | `sandbox` | replace | `exec` | `{ command }` | `{ stdout, stderr, exit_code }`（超时/输出上限由插件侧负责） |
-| `state_store` | replace | `save_run` / `load_run` | `{ state: RunState }` / `{ run_id }` | `{}` / `{ state: RunState\|null }`（错误透传；单检查点上限 8MiB，超限 fail-closed 提示切换内置后端；事件持久化/blob GC 仅 sqlite 内置后端） |
+| `state_store` | replace | `save_run` / `load_run` | `{ state: RunState }` / `{ run_id }` | `{}` / `{ state: RunState\|null }`（错误透传；单检查点上限 8MiB，超限 fail-closed 提示切换内置后端；远端后端启用本地 sqlite 事件日志供 inspect/attribute 回放，blob GC 仍跳过） |
+
+> delegate 工具的 `async = true` 变体在内核线程池外驱动子运行并返回 handle——它是引擎机制（同一棵预算树、同一事件流），不是协议层寻址；`delegate_result` 是内置查询工具。
 | `state_store` | replace | `save_scratch` / `load_scratch` | `{ session_id, scratch }` / `{ session_id }` | `{}` / `{ scratch: object\|null }` |
 
 hook 六类挂点整体 fail-open（传输故障不阻断主流程），仅 `intercept`/改写响应按上表生效；三语言 SDK 六类全部分发，本地 Rust hook 与管线扩展行为对等。
@@ -120,7 +122,7 @@ hook 六类挂点整体 fail-open（传输故障不阻断主流程），仅 `int
 ## 调用语义（plugin 连接）
 
 - **多路复用**：内核每个插件连接有一个专门的读线程，按请求 id 分发响应；`call` 只在写帧时短暂持锁。插件声明 `multiplex` 能力后可并发处理多个在途请求，内核按 `max_in_flight` 限流；未声明则保持串行。连接断开时内核唤醒所有等待者并返回错误，晚到的响应按 id 直接丢弃。
-- **超时**：引擎强制执行——工具按 `ToolSpec.timeout_ms`，模型按清单 `limits.llm_timeout_ms`。请求帧带绝对 `deadline_ms`，插件可据此提前放弃长任务。
+- **超时**：引擎强制执行——工具按 `ToolSpec.timeout_ms`，模型按清单 `limits.llm_timeout_ms`。请求帧带绝对 `deadline_ms`；三语言 SDK 在 dispatch 入口检查，已过期请求直接回 `deadline_exceeded`，不开始工作（内核超时后的 `cancel` 帧仍是兜底）。
 - **取消**：内核超时或放弃某个调用后，向声明了 `cancel` 能力的插件发 `cancel` 帧（`id` 为要取消的请求 id）。SDK 侧 `CallContext.cancelled()` / `checkCancelled()` 暴露取消状态；取消后晚到的响应按 id 丢弃，不再造成连接状态错位。
 - **流式**：声明了 `streaming` 的模型层可在 `response` 之前发若干 `event` 帧（`id` 为所属请求 id，`method` 为 `llm.delta`，`payload` 为 `{seq, text}`）；调用仍以一个完整的 `response` 收尾。未声明的模型层自动退化为"一次完整增量"。
 - **增量历史传输**（`incremental_history`）：内核为每个插件连接维护消息快照。追加式增长时 `llm.complete` 请求只发新增后缀：`{ "history_base": {"id": "<基准线id>", "count": <基准条数>}, "messages": [仅新增…] }`；定义性全量发送同样带 `history_base`（`count == messages.length`），SDK 据此建缓存并透明重建全量交给业务模型层。前缀不再匹配（上下文被压缩改写、换运行）时内核自动开新基准线全量重发；SDK 缓存未命中回错误码 `history_miss`，内核全量重发一次。

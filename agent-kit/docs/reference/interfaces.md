@@ -9,7 +9,7 @@
 | 层 | 槽位 | trait | 基数 | 扩展模式 | 内置实现 | 管线 |
 | --- | --- | --- | --- | --- | --- | --- |
 | capability | `llm` | `LlmProvider` | 单实现 | replace | `echo` | ✅ 已接通 |
-| capability | `tools` | `Tool` | 多实现 | add | `clock` | ✅ 已接通 |
+| capability | `tools` | `Tool` | 多实现 | add | `clock`、`mcp`、`read_reference`、`todo_write`、`file_read`、`file_edit`、`file_write`、`team_note_write`、`team_note_read`、`tool_detail`、`retrieval_add`、`retrieval_search`、`memory_write`、`memory_read`、`skill_load`、`git_status`、`git_diff`、`git_commit`、`code_search` | ✅ 已接通 |
 | capability | `context` | `ContextAssembler` | 单实现 | replace | `simple`、`budget`、`layered` | ✅ 已接通（fail-open 回退内置组装器） |
 | capability | `memory` | `MemoryStore` | 单实现 | replace | `in_memory` | ✅ 已接通（错误按契约透传） |
 | capability | `planner` | `Planner` | 单实现 | replace | `noop` | ✅ 已接通（错误按契约透传） |
@@ -74,8 +74,9 @@ pub trait Tool: Send + Sync {
 }
 ```
 
-- **语义**：多实现槽位，内置与各插件的工具并存，名字不能冲突（`delegate` 为引擎保留）。`invoke` 可能被并发调用（同一步的只读工具并行）；错误应转成 `ToolResult::error` 而不是中断运行。
-- **内置 `clock`**：返回当前 Unix 时间（秒），只读。
+- **语义**：多实现槽位，内置与各插件的工具并存，名字不能冲突（`delegate` 为引擎保留）。`invoke` 可能被并发调用（同一步的只读工具并行）；错误应转成 `ToolResult::error` 而不是中断运行。`tools.builtin` 字段仅用于能力声明/校验——内置工具按环境变量与清单配置自动注册，不做“只选一个”的筛选。
+- **内置工具**：`clock`（时间）、`read_reference`（溢盘取回）、`todo_write`（规划待办）、`file_read`/`file_edit`/`file_write`（文件三件套）、`team_note_write`/`team_note_read`（团队笔记）、`tool_detail`（索引模式取详情）；按环境变量可选注册 `retrieval_add`/`retrieval_search`、`memory_write`/`memory_read`、`skill_load`、`git_status`/`git_diff`/`git_commit`/`code_search`。
+- **内置 `mcp`**：`builtin = "mcp"` + `config = { command, args, default_side_effect?, side_effects? }` 启动 MCP stdio server 并注册其发现的工具；副作用默认 `write`，可按工具名覆盖。
 - **Java**：`spi/Tool`；握手时按 `spec()` 生成工具清单。
 
 ## capability.context — `ContextAssembler`

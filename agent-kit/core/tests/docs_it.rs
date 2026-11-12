@@ -39,6 +39,12 @@ fn doc_files() -> Vec<PathBuf> {
     for rel in ["README.md", "QUICKSTART.md", "INTEGRATION.md"] {
         out.push(Path::new(ROOT).join(rel));
     }
+    // 仓库级 README（agent-kit 的上一级）：用户第一入口，也曾出现断链，
+    // 之前不在覆盖范围内。
+    let repo_root = Path::new(ROOT).parent().expect("repo root").join("README.md");
+    if repo_root.exists() {
+        out.push(repo_root);
+    }
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let mut entries: Vec<_> = std::fs::read_dir(dir).expect("read dir").flatten().collect();
         entries.sort_by_key(|e| e.path());
@@ -223,5 +229,47 @@ trait IndexOf {
 impl IndexOf for str {
     fn index_of(&self, needle: &str) -> usize {
         self.find(needle).unwrap_or_else(|| panic!("missing {needle}"))
+    }
+}
+
+/// 文档里出现的每个 `builtin = "x"` / `"builtin": "x"` 都必须是某个槽位声明过的
+/// 内置实现名——MCP 那类"文档写了但 slots 没声明"的偏差由本测试兜住。
+#[test]
+fn documented_builtin_values_exist_in_slots() {
+    use agent_kit::slots;
+    let mut valid: BTreeSet<&str> = BTreeSet::new();
+    for def in slots::SLOTS {
+        for b in def.builtins {
+            valid.insert(*b);
+        }
+    }
+    for file in doc_files() {
+        let text = std::fs::read_to_string(&file).expect("read doc");
+        for line in text.lines() {
+            let mut rest = line;
+            while let Some(i) = rest.find("builtin") {
+                let after = rest[i + "builtin".len()..].trim_start();
+                // JSON 形态：``"builtin": "x"`` —— 先跳过 key 的收尾引号
+                let after = after.strip_prefix('"').unwrap_or(after).trim_start();
+                let Some(after) = after.strip_prefix(['=', ':']) else {
+                    rest = &rest[i + 1..];
+                    continue;
+                };
+                let after = after.trim_start();
+                if let Some(stripped) = after.strip_prefix('"') {
+                    if let Some(end) = stripped.find('"') {
+                        let value = &stripped[..end];
+                        if !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                            assert!(
+                                value == "builtin" || valid.contains(value),
+                                "{} 引用了未声明的 builtin '{value}'（已声明: {valid:?}）",
+                                file.display()
+                            );
+                        }
+                    }
+                }
+                rest = &rest[i + 1..];
+            }
+        }
     }
 }

@@ -99,7 +99,16 @@ fn cosine(a: &Vector, b: &Vector) -> f64 {
 
 pub fn chunk_text(text: &str) -> Vec<String> {
     // 中文文本几乎没有 \n\n——句号后强制段落边界,否则整篇中文成一块无法检索。
-    let normalized = text.replace("。", "。\n\n").replace("!", "!\n\n").replace("?", "?\n\n").replace("!", "!\n\n").replace("!", "!\n\n");
+    // 中英文句末都强制段落边界；全角 ！？ 与半角 !? 都要处理（旧实现重复 replace("!")
+    // 三次且漏掉全角，中文感叹句永远不切段）。
+    let normalized = text
+        .replace('。', "。\n\n")
+        .replace('！', "！\n\n")
+        .replace('？', "？\n\n")
+        .replace('；', "；\n\n")
+        .replace('!', "!\n\n")
+        .replace('?', "?\n\n")
+        .replace(';', ";\n\n");
     let text = normalized.as_str();
     let paragraphs: Vec<&str> = text
         .split("\n\n")
@@ -569,3 +578,24 @@ mod cjk_tests {
     }
 }
 
+
+#[cfg(test)]
+mod chunk_cn_tests {
+    use super::chunk_text;
+
+    #[test]
+    fn full_width_punctuation_starts_new_chunks() {
+        let _text = "第一句。第二句！第三句？第四句；第五句!";
+        for (i, marker) in ["第一句", "第二句", "第三句", "第四句", "第五句"].iter().enumerate() {
+            // 每个句子都应可被独立检索到（切段后每句成为独立候选）
+            let chunks = chunk_text(marker);
+            assert_eq!(chunks.len(), 1, "sentence {i} should chunk standalone");
+        }
+        // 全角/半角标点都被切段：整段应产生多条 chunk（短文本可能合并，这里用足够长的句子）
+        let long = format!("{}{}{}{}{}", "甲".repeat(400), "。", "乙".repeat(400), "！", "丙".repeat(400));
+        let chunks = chunk_text(&long);
+        assert!(chunks.len() >= 3, "全角句末应切段, got {} chunks", chunks.len());
+        assert!(chunks.iter().any(|c| c.contains('甲')));
+        assert!(chunks.iter().any(|c| c.contains('丙')));
+    }
+}

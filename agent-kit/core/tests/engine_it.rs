@@ -634,7 +634,7 @@ fn profile_roles_assign_and_denied_tools_are_hidden() {
 #[test]
 fn run_request_roles_allow_ask_and_resume() {
     // operator：write 放行、dangerous 询问。
-    let rt = rbac_runtime("");
+    let _rt = rbac_runtime("");
     let mut rt = Runtime::build(
         &rbac_manifest(""),
         None,
@@ -939,9 +939,9 @@ fn prometheus_counters_increment_on_real_runs() {
 
     let st = rt.run("what time is it").unwrap();   // EchoLlm → clock 工具 → tool result
 
-    assert!(rt.metrics.runs_total.load(Ordering::Relaxed) >= before_runs + 1, "runs_total(共享实例,并发下至少+1)");
+    assert!(rt.metrics.runs_total.load(Ordering::Relaxed) > before_runs, "runs_total(共享实例,并发下至少+1)");
     assert!(rt.metrics.llm_calls_total.load(Ordering::Relaxed) >= before_llm + 2, "两步模型调用");
-    assert!(rt.metrics.tool_calls_total.load(Ordering::Relaxed) >= before_tools + 1, "clock 工具");
+    assert!(rt.metrics.tool_calls_total.load(Ordering::Relaxed) > before_tools, "clock 工具");
     assert!(rt.bus.published.load(Ordering::Relaxed) > 0, "事件发布计数");
     let _ = st;
 }
@@ -1106,7 +1106,7 @@ fn hooks_fire_on_every_lifecycle_point() {
     assert!(ev.iter().any(|e| e == "after_tool:clock"), "after_tool 触发");
     assert!(ev.iter().any(|e| e.starts_with("after_run:Finished")), "after_run 触发");
     // 顺序:before_run 最先,after_run 最后
-    assert_eq!(ev.first().unwrap().starts_with("before_run"), true);
+    assert!(ev.first().unwrap().starts_with("before_run"));
 }
 
 #[test]
@@ -1457,4 +1457,742 @@ fn sandbox_deny_leaves_no_exec_tool() {
 
     let default = builtin("");
     assert!(default.tools.get("run_command").is_none(), "默认清单不应注册 run_command");
+}
+
+// ---------------------------------------------------------------- profile.eval 自动评测门
+
+#[test]
+fn profile_eval_publishes_event_and_keeps_run_finished() {
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "profiles":{"default":{"eval":{"expect":"exact:echo: hello"}}}}"#).unwrap();
+    let rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    let st = rt.run("hello").unwrap();
+    assert_eq!(st.status, RunStatus::Finished);
+    assert!(rt.bus.history().iter().any(|e| matches!(e, Event::EvalCompleted { passed: true, .. })),
+        "应发布 eval_completed(passed=true)");
+}
+
+#[test]
+fn profile_eval_require_pass_fails_the_run() {
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "profiles":{"default":{"eval":{"expect":"exact:expected","require_pass":true}}}}"#).unwrap();
+    let rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    let err = rt.run("hello").unwrap_err();
+    assert!(err.to_string().contains("eval gate failed"), "{err}");
+    assert!(rt.bus.history().iter().any(|e| matches!(e, Event::EvalCompleted { passed: false, .. })));
+    assert!(rt.bus.history().iter().any(|e| matches!(e, Event::RunFailed { .. })));
+}
+
+#[test]
+fn profile_eval_requires_evals_slot() {
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "layers":{"policy":{"evals":{"enabled":false}}},
+            "profiles":{"default":{"eval":{"expect":"x","require_pass":true}}}}"#).unwrap();
+    let err = m.validate().unwrap_err();
+    assert!(err.to_string().contains("requires the evals slot"), "{err}");
+}
+
+// ---------------------------------------------------------------- 每 profile 模型路由
+
+#[test]
+fn profile_llm_routes_to_named_model() {
+    // manifest 声明命名模型 "sub"（插件未接 → 装配降级），测试注入 Script 验证路由：
+    // profile sub 的运行用 sub 模型，default 仍走主模型。
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "profiles":{"default":{"max_steps":8},"sub":{"llm":"sub","max_steps":8}},
+            "layers":{"capability":{"llm":{"extensions":[
+                {"plugin":"main","mode":"replace"},
+                {"plugin":"other","mode":"replace","model":"sub"}]}}}}"#).unwrap();
+    m.validate().unwrap();
+    let mut rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+
+    struct NamedLlm {
+        name: String,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl LlmProvider for NamedLlm {
+        fn name(&self) -> &str { &self.name }
+        fn complete(&self, _c: &CallCtx, req: &LlmRequest) -> agent_kit::error::Result<LlmResponse> {
+            let input = req.messages.iter().rev().find(|m| m.role == Role::User)
+                .map(|m| m.content.clone()).unwrap_or_default();
+            self.seen.lock().unwrap().push(input);
+            Ok(LlmResponse { message: Message::assistant(format!("via:{}", self.name)), total_tokens: 0 })
+        }
+    }
+
+    let main_seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let sub_seen = Arc::new(std::sync::Mutex::new(vec![]));
+    rt.llm = Arc::new(NamedLlm { name: "main".into(), seen: main_seen.clone() });
+    rt.llm_models.insert("sub".into(), Arc::new(NamedLlm { name: "sub".into(), seen: sub_seen.clone() }));
+
+    // default profile → 主模型
+    let st = rt.run("for-main").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("via:main"));
+    // sub profile → 命名模型
+    let st2 = rt.run_with_profile("for-sub", "sub").unwrap();
+    assert_eq!(st2.answer.as_deref(), Some("via:sub"));
+    assert!(main_seen.lock().unwrap().iter().any(|i| i == "for-main"));
+    assert!(sub_seen.lock().unwrap().iter().any(|i| i == "for-sub"));
+    assert!(!sub_seen.lock().unwrap().iter().any(|i| i == "for-main"));
+}
+
+#[test]
+fn profile_llm_undeclared_model_is_rejected() {
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "profiles":{"default":{"llm":"ghost"}},
+            "layers":{"capability":{"llm":{"extensions":[{"plugin":"main","mode":"replace"}]}}}}"#).unwrap();
+    let err = m.validate().unwrap_err();
+    assert!(err.to_string().contains("undeclared model 'ghost'"), "{err}");
+}
+
+#[test]
+fn duplicate_named_model_is_rejected() {
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "layers":{"capability":{"llm":{"extensions":[
+                {"plugin":"a","mode":"replace","model":"sub"},
+                {"plugin":"b","mode":"replace","model":"sub"}]}}}}"#).unwrap();
+    let err = m.validate().unwrap_err();
+    assert!(err.to_string().contains("model 'sub' declared twice"), "{err}");
+}
+
+#[test]
+fn reserved_builtin_model_label_is_rejected() {
+    // "builtin" 在 llm_for 里短路到内置 echo——声明成扩展标签是一个
+    // 永远选不中的静默死配置,validate 必须直接拒绝。
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "layers":{"capability":{"llm":{"extensions":[
+                {"plugin":"main","mode":"replace"},
+                {"plugin":"echo-ext","mode":"replace","model":"builtin"}]}}}}"#).unwrap();
+    let err = m.validate().unwrap_err();
+    assert!(err.to_string().contains("model 'builtin' is reserved"), "{err}");
+    // profile.llm = "builtin" 仍然合法（显式选内置 echo 的文档语义）
+    let ok = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "profiles":{"default":{"llm":"builtin"}},
+            "layers":{"capability":{"llm":{"extensions":[{"plugin":"main","mode":"replace"}]}}}}"#).unwrap();
+    ok.validate().unwrap();
+}
+
+// ---------------------------------------------------------------- 异步 delegate 与定向 team_note
+
+/// 等待/打开闩锁的两个工具：让子运行阻塞在确定的位置，消除异步时序竞争。
+struct Latch {
+    state: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    open: bool,
+    /// 等待线超时标志：超时返回错误只是解挂运行，测试末尾断言未置位——
+    /// 把"闩锁因回归永远不开"从静默解挂变成显式失败。
+    timed_out: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Tool for Latch {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: if self.open { "latch_open".into() } else { "latch_wait".into() },
+            description: String::new(),
+            parameters: json!({"type": "object"}),
+            side_effect: SideEffect::Read,
+            timeout_ms: 0, // 不限时:闩锁等待由测试控制
+        }
+    }
+
+    fn invoke(&self, _c: &CallCtx, _a: &serde_json::Value) -> agent_kit::error::Result<ToolResult> {
+        let (mutex, cv) = &*self.state;
+        if self.open {
+            {
+                let mut opened = mutex.lock().unwrap();
+                *opened = true;
+                cv.notify_all();
+            } // 先放锁:等待者立即唤醒收尾(µs 级),随后的 sleep 换取测试确定性
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Ok(ToolResult::ok("latch open"))
+        } else {
+            // 限时等待:逻辑回归(闩锁永远不开)时显式失败而非挂死 CI
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut opened = mutex.lock().unwrap();
+            while !*opened {
+                let remaining = dl.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    self.timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(ToolResult::error("latch_wait timed out (5s) — waiting line never released"));
+                }
+                let (guard, _) = cv.wait_timeout(opened, remaining).unwrap();
+                opened = guard;
+            }
+            Ok(ToolResult::ok("latch passed"))
+        }
+    }
+}
+
+/// 具名闩锁：多条等待线（嵌套委派的父子各自阻塞点）需要独立工具名——
+/// Latch 只有 latch_wait/latch_open 两个固定名,注册第二个会撞名。
+struct NamedLatch {
+    name: String,
+    state: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    open: bool,
+    /// 等待线超时标志（语义同 Latch.timed_out）。
+    timed_out: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Tool for NamedLatch {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.clone(),
+            description: String::new(),
+            parameters: json!({"type": "object"}),
+            side_effect: SideEffect::Read,
+            timeout_ms: 0, // 不限时:闩锁等待由测试控制
+        }
+    }
+
+    fn invoke(&self, _c: &CallCtx, _a: &serde_json::Value) -> agent_kit::error::Result<ToolResult> {
+        let (mutex, cv) = &*self.state;
+        if self.open {
+            {
+                let mut opened = mutex.lock().unwrap();
+                *opened = true;
+                cv.notify_all();
+            } // 先放锁,再 sleep 300ms:等待者立即唤醒走到下一步骤边界并 finish,
+            // 父随后的 delegate_result 轮询稳定看到 cancelled(而非 cancelling)
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Ok(ToolResult::ok("latch open"))
+        } else {
+            // 限时等待:逻辑回归时显式失败而非挂死 CI
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut opened = mutex.lock().unwrap();
+            while !*opened {
+                let remaining = dl.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    self.timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(ToolResult::error(format!("{} timed out (5s) — waiting line never released", self.name)));
+                }
+                let (guard, _) = cv.wait_timeout(opened, remaining).unwrap();
+                opened = guard;
+            }
+            Ok(ToolResult::ok("latch passed"))
+        }
+    }
+}
+
+/// 会合工具：阻塞直到异步 delegate 注册表出现指定 handle。嵌套取消测试的
+/// 前置条件——父 cancel d-1 必须发生在孙委派(d-2)注册**之后**,否则取消标记
+/// 先到、子运行第一步即停,根本不会产生 d-2,断言就变成纯粹的调度彩票。
+struct WaitForHandle {
+    registry: Arc<agent_kit::engine::run_loop::AsyncDelegateRegistry>,
+    handle: String,
+}
+
+impl Tool for WaitForHandle {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: format!("wait_{}", self.handle),
+            description: String::new(),
+            parameters: json!({"type": "object"}),
+            side_effect: SideEffect::Read,
+            timeout_ms: 0,
+        }
+    }
+
+    fn invoke(&self, _c: &CallCtx, _a: &serde_json::Value) -> agent_kit::error::Result<ToolResult> {
+        let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if self.registry.get(&self.handle).is_some() {
+                return Ok(ToolResult::ok(format!("{} registered", self.handle)));
+            }
+            if std::time::Instant::now() >= dl {
+                return Ok(ToolResult::error(format!("timed out waiting for '{}' to be registered", self.handle)));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+}
+
+/// 两个异步 delegate 测试互斥：running_async_delegates() 是**进程级**计数,
+/// cargo 默认并行跑测试,一个测试的在途子运行会污染另一个的"归零"断言。
+static ASYNC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 等待进程级异步计数归零——finish() 写状态与线程退出时的 RAII 递减之间
+/// 有 µs 级窗口,父运行的最后一次轮询可能先看到 cancelled 而计数尚为 1。
+fn wait_async_delegates_drained(timeout_ms: u64) -> bool {
+    let dl = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        if agent_kit::engine::run_loop::running_async_delegates() == 0 {
+            return true;
+        }
+        if std::time::Instant::now() >= dl {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn async_delegate_runs_in_background_and_delegate_result_polls() {
+    let _async_serial = ASYNC_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "profiles":{"default":{"max_steps":12},"sub":{"llm":"sub","max_steps":8}},
+            "layers":{"capability":{"llm":{"extensions":[
+                {"plugin":"main","mode":"replace"},
+                {"plugin":"other","mode":"replace","model":"sub"}]}}}}"#).unwrap();
+    let mut rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+
+    // 父/子模型各自独立 Script——队列互不竞争,时序确定
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("a1", "delegate", json!({"profile":"sub","input":"do it","async":true}))]),
+        Message::assistant_tool_calls(vec![call("a2", "delegate_result", json!({"handle":"d-1"}))]),
+        Message::assistant_tool_calls(vec![call("a3", "latch_open", json!({}))]),
+        Message::assistant_tool_calls(vec![call("a4", "delegate_result", json!({"handle":"d-1"}))]),
+        Message::assistant("done"),
+    ]);
+    rt.llm_models.insert("sub".into(), Script::new(vec![
+        Message::assistant_tool_calls(vec![call("s1", "latch_wait", json!({}))]),
+        Message::assistant("child answer"),
+    ]));
+
+    let latch = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let latch_timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    rt.tools.register(Arc::new(Latch { state: latch.clone(), open: false, timed_out: latch_timed_out.clone() })).unwrap();
+    rt.tools.register(Arc::new(Latch { state: latch.clone(), open: true, timed_out: latch_timed_out.clone() })).unwrap();
+
+    let st = rt.run("go async").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+    let answers: Vec<String> = st.messages.iter()
+        .filter(|m| m.tool_call_id.is_some())
+        .map(|m| m.content.clone())
+        .collect();
+    assert!(answers.iter().any(|a| a.contains("handle=d-1") && a.contains("status=running") || a.contains("async delegate started")),
+        "第一响应应是 started: {answers:?}");
+    assert!(answers.iter().any(|a| a.contains("status=running")), "闩锁未开时 delegate_result 应为 running: {answers:?}");
+    // 进程级 running 计数在子运行被阻塞期间 ≥1（spawn 前 fetch_add、finish 后递减——
+    // serve_base draining 据此排空）；此处运行已结束，断言归零。
+    assert!(answers.iter().any(|a| a.contains("status=finished") && a.contains("child answer")),
+        "闩锁打开后应取回子运行答案: {answers:?}");
+    assert!(rt.bus.history().iter().any(|e| matches!(e, Event::DelegateStarted { handle, profile, .. } if handle == "d-1" && profile == "sub")));
+    assert!(wait_async_delegates_drained(2000), "子运行完成后计数应归零");
+    assert!(!latch_timed_out.load(std::sync::atomic::Ordering::SeqCst),
+        "闩锁超时=等待线未释放,本测试的时序前提被破坏");
+}
+
+#[test]
+fn delegate_result_unknown_handle_is_an_error() {
+    let rt = builtin("");
+    let tool = rt.tools.get("delegate_result").expect("delegate_result 内置注册");
+    let ctx = CallCtx { session_id: "s".into(), run_id: "r".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let r = tool.invoke(&ctx, &json!({ "handle": "d-999" })).unwrap();
+    assert!(r.is_error && r.content.contains("unknown delegate handle"), "{}", r.content);
+}
+
+#[test]
+fn spawn_failure_rolls_back_counter_and_marks_entry_failed() {
+    let _async_serial = ASYNC_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    // spawn 失败路径:fetch_add 之后线程创建报错——没有线程体,RAII guard 不会
+    // 兜底,必须显式回退计数（否则 draining 白等 30s grace）并把条目标记 failed。
+    // 真实 EAGAIN 无法稳定触发,经 FORCE_SPAWN_FAILURE 测试钩子注入。
+    // delegate 是引擎保留名（Exec::Delegate 特殊分发,不在注册表）,经 Script 驱动。
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "profiles":{"default":{"max_steps":8}}}"#).unwrap();
+    let mut rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("a1", "delegate", json!({"profile":"default","input":"x","async":true}))]),
+        Message::assistant("done"),
+    ]);
+    agent_kit::engine::run_loop::force_next_spawn_failure();
+    let st = rt.run("spawn failure test").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("done"), "父运行应带着错误结果继续");
+    let results: Vec<String> = st.messages.iter().filter(|mm| mm.tool_call_id.is_some()).map(|mm| mm.content.clone()).collect();
+    assert!(results.iter().any(|a| a.contains("thread spawn failed")), "{results:?}");
+    assert_eq!(agent_kit::engine::run_loop::running_async_delegates(), 0,
+        "spawn 失败必须回退进程级计数（没有线程体,RAII guard 不会兜底）");
+    let e = rt.async_delegates.get("d-1").expect("条目在 spawn 之前已创建");
+    assert_eq!(e.status, "failed", "spawn 失败的条目应标记 failed: {}", e.status);
+    assert!(e.error.as_deref().unwrap().contains("thread spawn failed"), "{:?}", e.error);
+}
+
+#[test]
+fn team_notes_support_targeted_messages_with_inbox() {
+    let rt = builtin("");
+    let ctx = CallCtx { session_id: "s".into(), run_id: "r1".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let w = rt.tools.get("team_note_write").unwrap();
+    let r = rt.tools.get("team_note_read").unwrap();
+
+    w.invoke(&ctx, &json!({ "text": "broadcast note" })).unwrap();
+    let d1 = w.invoke(&ctx, &json!({ "text": "for reviewer only", "to": "reviewer" })).unwrap();
+    assert!(d1.content.contains("delivered to 'reviewer'"), "{}", d1.content);
+    w.invoke(&ctx, &json!({ "text": "for r2 only", "to": "r2" })).unwrap();
+
+    // 无 for:只看广播板(定向条目在收件人私有收件箱,不出现)
+    let all = r.invoke(&ctx, &json!({})).unwrap();
+    assert!(all.content.contains("broadcast note"), "{}", all.content);
+    assert!(!all.content.contains("for reviewer only"), "{}", all.content);
+    assert!(!all.content.contains("for r2 only"), "{}", all.content);
+
+    // for=reviewer:广播 + reviewer 的收件箱
+    let rev = r.invoke(&ctx, &json!({ "for": "reviewer" })).unwrap();
+    assert!(rev.content.contains("broadcast note"), "{}", rev.content);
+    assert!(rev.content.contains("for reviewer only"), "{}", rev.content);
+    assert!(!rev.content.contains("for r2 only"), "{}", rev.content);
+
+    // for=r2:广播 + r2 的收件箱(互不可见)
+    let r2 = r.invoke(&ctx, &json!({ "for": "r2" })).unwrap();
+    assert!(r2.content.contains("for r2 only"), "{}", r2.content);
+    assert!(!r2.content.contains("for reviewer only"), "{}", r2.content);
+
+    // 空收件箱的第三方:只有广播
+    let other = r.invoke(&ctx, &json!({ "for": "someone-else" })).unwrap();
+    assert!(other.content.contains("broadcast note") && !other.content.contains("for reviewer only"),
+        "{}", other.content);
+}
+
+#[test]
+fn coding_tools_route_through_sandbox_when_local() {
+    // sandbox:local → coding 的 git 命令经 Sandbox::exec(工作区 cd + sh -c);
+    // deny/未配 → 直接执行。两形态都应真的执行成功。
+    use agent_kit::engine::coding::{CodingExec, GitStatus};
+
+    // 1) 沙箱路由形态
+    let sb: Arc<dyn Sandbox> = Arc::new(agent_kit::defaults::LocalSandbox::new(std::time::Duration::from_secs(5)));
+    let exec = CodingExec::new(Some(sb));
+    let tool = GitStatus::new(Arc::new(exec));
+    let ctx = CallCtx { session_id: "s".into(), run_id: "r".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let out = tool.invoke(&ctx, &json!({})).unwrap();
+    // 工作区可能不是 git 仓库——路由失败(128)与成功都算"经沙箱执行",关键是不能 panic
+    assert!(!out.content.is_empty());
+
+    // 2) 直连形态(无沙箱)在真实 git 仓库下可用
+    let direct = CodingExec::new(None);
+    let t2 = GitStatus::new(Arc::new(direct));
+    let r2 = t2.invoke(&ctx, &json!({})).unwrap();
+    assert!(!r2.content.is_empty());
+}
+
+#[test]
+fn coding_commit_message_is_shell_quoted() {
+    use agent_kit::engine::coding::sh_quote;
+    // 模型可控的 commit message 进 sh -c 前必须转义——注入向量被引用拦下
+    assert_eq!(sh_quote("hello"), "'hello'");
+    assert_eq!(sh_quote("it's"), r"'it'\''s'");
+    assert_eq!(sh_quote("a; rm -rf /"), r"'a; rm -rf /'");
+    let injected = sh_quote("x'; rm -rf / #");
+    // POSIX 转义把嵌入单引号变为 '\'' 序列——整段仍被单引号包裹,rm 不会作为命令执行
+    let q = '\'';
+    assert!(injected.starts_with(q) && injected.ends_with(q), "整段应被单引号包裹: {injected}");
+    let expected = "x'\\''; rm -rf / #";
+    assert_eq!(injected, format!("'{expected}'"), "嵌入单引号应被 POSIX 转义序列中和");
+}
+
+// ---------------------------------------------------------------- 委派链路的模型分层:agent 主模型,subagent 另一模型
+
+#[test]
+fn delegate_to_subagent_routes_to_the_subagent_model() {
+    // agent(default)用主模型,delegate 到的 subagent(sub profile)用它的命名模型——
+    // 委派链路上的模型分层:父走 main,子走 sub,互不串扰。
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "profiles":{"default":{"max_steps":12},"sub":{"llm":"cheap","max_steps":8}},
+            "layers":{"capability":{"llm":{"extensions":[
+                {"plugin":"main","mode":"replace"},
+                {"plugin":"cheap-plugin","mode":"replace","model":"cheap"}]}}}}"#).unwrap();
+    let mut rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    struct RoutedLlm {
+        name: String,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+        /// 主模型第一次调用发起 delegate,第二次收尾;子模型直接给最终答案。
+        calls: AtomicU64,
+    }
+    impl LlmProvider for RoutedLlm {
+        fn name(&self) -> &str { &self.name }
+        fn complete(&self, _c: &CallCtx, req: &LlmRequest) -> agent_kit::error::Result<LlmResponse> {
+            let input = req.messages.iter().rev().find(|m| m.role == Role::User)
+                .map(|m| m.content.clone()).unwrap_or_default();
+            self.seen.lock().unwrap().push(input);
+            if self.name == "cheap" {
+                Ok(LlmResponse { message: Message::assistant("sub-agent done"), total_tokens: 0 })
+            } else {
+                let n = self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+                if n == 0 {
+                    Ok(LlmResponse { message: Message::assistant_tool_calls(vec![
+                        ToolCall { id: "d1".into(), name: "delegate".into(),
+                            arguments: json!({"profile":"sub","input":"delegate work"}) } ]), total_tokens: 0 })
+                } else {
+                    Ok(LlmResponse { message: Message::assistant("parent final"), total_tokens: 0 })
+                }
+            }
+        }
+    }
+
+    let main_seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let cheap_seen = Arc::new(std::sync::Mutex::new(vec![]));
+    rt.llm = Arc::new(RoutedLlm { name: "main".into(), seen: main_seen.clone(), calls: AtomicU64::new(0) });
+    rt.llm_models.insert("cheap".into(), Arc::new(RoutedLlm { name: "cheap".into(), seen: cheap_seen.clone(), calls: AtomicU64::new(0) }));
+
+    let st = rt.run("delegate work").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("parent final"));
+    // 父只看到自己的输入;子代理的输入只出现在 cheap 模型的请求里
+    assert!(main_seen.lock().unwrap().iter().any(|i| i == "delegate work"));
+    assert!(cheap_seen.lock().unwrap().iter().any(|i| i == "delegate work"),
+        "子代理应把任务输入发给 cheap 模型");
+
+    // cheap 模型只收到子任务,不收到父的最终收尾轮
+    assert_eq!(cheap_seen.lock().unwrap().len(), 1);
+}
+
+// ---------------------------------------------------------------- handle 级取消生效（历史缺陷：两个不同 Arc 导致取消是死代码）
+
+#[test]
+fn delegate_result_cancel_stops_the_subtree_at_next_boundary() {
+    let _async_serial = ASYNC_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    // 历史 P0：start_handle 在注册表条目里造了一个 cancel Arc，Budget 上挂的是
+    // 另一个 Arc——cancel 置位后子运行毫无感知。修复后两者必须是同一个 Arc。
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "profiles":{"default":{"max_steps":16},"sub":{"llm":"sub","max_steps":16}},
+            "layers":{"capability":{"llm":{"extensions":[
+                {"plugin":"main","mode":"replace"},
+                {"plugin":"other","mode":"replace","model":"sub"}]}}}}"#).unwrap();
+    let mut rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+
+    // 时序用闩锁钉死:子运行阻塞在 latch_wait,父 cancel 后打开闩锁——
+    // 子运行在下一个步骤边界失败;若取消失效,子运行会跑到收尾轮(finished)。
+    // (旧版用两个 200ms 的 slow 互相赛跑,窗口是照片级终点;闩锁零竞争。)
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("a1", "delegate", json!({"profile":"sub","input":"long work","async":true}))]),
+        Message::assistant_tool_calls(vec![call("a2", "delegate_result", json!({"handle":"d-1","cancel":true}))]),
+        Message::assistant_tool_calls(vec![call("a3", "latch_open", json!({}))]),
+        Message::assistant_tool_calls(vec![call("a4", "delegate_result", json!({"handle":"d-1"}))]),
+        Message::assistant("done"),
+    ]);
+    rt.llm_models.insert("sub".into(), Script::new(vec![
+        Message::assistant_tool_calls(vec![call("s1", "latch_wait", json!({}))]),
+        Message::assistant("should never happen"),
+    ]));
+    let latch = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let latch_timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    rt.tools.register(Arc::new(NamedLatch { name: "latch_wait".into(), state: latch.clone(), open: false, timed_out: latch_timed_out.clone() })).unwrap();
+    rt.tools.register(Arc::new(NamedLatch { name: "latch_open".into(), state: latch.clone(), open: true, timed_out: latch_timed_out.clone() })).unwrap();
+
+    let st = rt.run("cancel test").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+    let results: Vec<String> = st.messages.iter().filter(|m| m.tool_call_id.is_some()).map(|m| m.content.clone()).collect();
+    // cancel 请求成功
+    assert!(results.iter().any(|a| a.contains("cancel requested: d-1")), "{results:?}");
+    // 子运行被取消:delegate_result 返回 cancelled(错误结果),而非 finished
+    assert!(results.iter().any(|a| a.contains("status=cancelled")),
+        "取消必须在子树步骤边界生效: {results:?}");
+    assert!(!results.iter().any(|a| a.contains("status=finished")),
+        "取消后子运行不应能跑完: {results:?}");
+    assert!(wait_async_delegates_drained(2000), "子运行被取消后进程计数应归零");
+    assert!(!latch_timed_out.load(std::sync::atomic::Ordering::SeqCst),
+        "闩锁超时=等待线未释放,本测试的时序前提被破坏");
+}
+
+#[test]
+fn nested_async_delegate_cancel_propagates_to_grandchildren() {
+    let _async_serial = ASYNC_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    // P1：Budget.with_cancel 曾是替换语义——嵌套异步委派(root → d-1 → d-2)时,
+    // d-2 的预算里只有自己的 flag2,cancel d-1 后 d-1 停了、d-2 继续跑。
+    // 修复后 cancel 标记是组合的(Vec),d-2 的预算携带祖先的 flag1,同样到点即停。
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "profiles":{"default":{"max_steps":16},
+                        "sub":{"llm":"sub","max_steps":16},
+                        "subsub":{"llm":"subsub","max_steps":16}},
+            "layers":{"capability":{"llm":{"extensions":[
+                {"plugin":"main","mode":"replace"},
+                {"plugin":"other","mode":"replace","model":"sub"},
+                {"plugin":"third","mode":"replace","model":"subsub"}]}}}}"#).unwrap();
+    let mut rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+
+    // 子:d-1。s1 先产生孙委派(d-2),s2 阻塞在闩锁——父 cancel d-1 后开闩,
+    //     子在步骤边界失败。若祖先标记丢失(旧缺陷),子会跑到收尾轮。
+    // 孙:d-2。阻塞在第二个闩锁;父开闩后,它的预算(含 flag1)让它到点即停。
+    //     d-2 自己的 cancel 从未被请求——cancelled 状态只能来自祖先标记传播。
+    // 会合:父在 cancel 之前用 wait_d-2 阻塞,直到子线程真的注册了 d-2——
+    //     否则 cancel 先到、子运行第一步即停、d-2 根本不会产生(纯调度彩票)。
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("a1", "delegate", json!({"profile":"sub","input":"mid work","async":true}))]),
+        Message::assistant_tool_calls(vec![call("a2", "wait_d-2", json!({}))]),
+        Message::assistant_tool_calls(vec![call("a3", "delegate_result", json!({"handle":"d-1","cancel":true}))]),
+        Message::assistant_tool_calls(vec![call("a4", "latch_open", json!({}))]),
+        Message::assistant_tool_calls(vec![call("a5", "latch_open2", json!({}))]),
+        Message::assistant_tool_calls(vec![call("a6", "delegate_result", json!({"handle":"d-1"}))]),
+        Message::assistant_tool_calls(vec![call("a7", "delegate_result", json!({"handle":"d-2"}))]),
+        Message::assistant("done"),
+    ]);
+    rt.llm_models.insert("sub".into(), Script::new(vec![
+        Message::assistant_tool_calls(vec![call("s1", "delegate", json!({"profile":"subsub","input":"leaf work","async":true}))]),
+        Message::assistant_tool_calls(vec![call("s2", "latch_wait", json!({}))]),
+        Message::assistant("should never happen"),
+    ]));
+    rt.llm_models.insert("subsub".into(), Script::new(vec![
+        Message::assistant_tool_calls(vec![call("g1", "latch_wait2", json!({}))]),
+        Message::assistant("should never happen either"),
+    ]));
+    let latch1 = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let latch2 = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let latch_timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    rt.tools.register(Arc::new(NamedLatch { name: "latch_wait".into(), state: latch1.clone(), open: false, timed_out: latch_timed_out.clone() })).unwrap();
+    rt.tools.register(Arc::new(NamedLatch { name: "latch_open".into(), state: latch1.clone(), open: true, timed_out: latch_timed_out.clone() })).unwrap();
+    rt.tools.register(Arc::new(NamedLatch { name: "latch_wait2".into(), state: latch2.clone(), open: false, timed_out: latch_timed_out.clone() })).unwrap();
+    rt.tools.register(Arc::new(NamedLatch { name: "latch_open2".into(), state: latch2.clone(), open: true, timed_out: latch_timed_out.clone() })).unwrap();
+    rt.tools.register(Arc::new(WaitForHandle { registry: rt.async_delegates.clone(), handle: "d-2".into() })).unwrap();
+
+    let st = rt.run("nested cancel test").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+    let results: Vec<String> = st.messages.iter().filter(|m| m.tool_call_id.is_some()).map(|m| m.content.clone()).collect();
+    // 注册表直查:两级都被取消。d-2 自己的 cancel 从未被请求——它的 cancelled
+    // 只能来自祖先标记沿预算树传播(若标记丢失,d-2 会跑完并 finished)。
+    let e1 = rt.async_delegates.get("d-1").expect("d-1 entry");
+    let e2 = rt.async_delegates.get("d-2").expect("d-2 entry");
+    assert_eq!(e1.status, "cancelled", "d-1 必须被取消; results={results:?}");
+    assert_eq!(e2.status, "cancelled",
+        "d-2 未被直接 cancel——cancelled 只能来自祖先标记传播; results={results:?}");
+    assert!(!results.iter().any(|a| a.contains("status=finished")),
+        "取消后两级子运行都不应能跑完: {results:?}");
+    assert!(wait_async_delegates_drained(2000), "整棵子树取消后进程计数应归零");
+    assert!(!latch_timed_out.load(std::sync::atomic::Ordering::SeqCst),
+        "闩锁超时=等待线未释放,本测试的时序前提被破坏");
+}
+
+#[test]
+fn profile_llm_builtin_routes_to_the_builtin_echo_model() {
+    // 配置文档承诺 profile.llm="builtin" 选内置 echo;旧实现 llm_for 缺该键,
+    // 静默回退主模型——主 llm 接了扩展时,"builtin" 拿到的是远端主模型,承诺落空。
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "profiles":{"default":{"llm":"builtin","max_steps":8}},
+            "layers":{"capability":{"llm":{"extensions":[{"plugin":"main","mode":"replace"}]}}}}"#).unwrap();
+    let mut rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    // 主模型换成脚本占位:若 builtin 误路由主模型,回答是 "primary" 而非 echo。
+    rt.llm = Script::new(vec![Message::assistant("primary")]);
+    let st = rt.run_with_profile("hello builtin", "default").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("echo: hello builtin"),
+        "profile.llm='builtin' 必须路由到内置 echo,而非主模型");
+}
+
+#[test]
+fn coding_git_routes_sandbox_command_with_quoted_workdir() {
+    // sh_quote 的调用点测试:只测 helper 输出时,git() 回退成 cd "{}" 也照样通过。
+    // fake Sandbox 记录收到的命令——工作区路径在沙箱命令里必须单引号包裹。
+    struct RecordingSandbox(std::sync::Mutex<Vec<String>>);
+    impl agent_kit::contracts::Sandbox for RecordingSandbox {
+        fn exec(&self, command: &str) -> agent_kit::error::Result<agent_kit::contracts::ExecOutput> {
+            self.0.lock().unwrap().push(command.to_string());
+            Ok(agent_kit::contracts::ExecOutput { stdout: String::new(), stderr: String::new(), exit_code: 0 })
+        }
+    }
+    let sb = Arc::new(RecordingSandbox(std::sync::Mutex::new(vec![])));
+    let exec = agent_kit::engine::coding::CodingExec::new(Some(sb.clone()));
+    exec.git(&["status", "--short"]).unwrap();
+    let cmds = sb.0.lock().unwrap();
+    assert_eq!(cmds.len(), 1, "git 应恰好经沙箱执行一次");
+    let cmd = &cmds[0];
+    assert!(cmd.starts_with("cd '") && cmd.contains("' && git "),
+        "工作区路径必须单引号包裹后再进 shell: {cmd}");
+    assert!(cmd.ends_with(" && git 'status' '--short'"),
+        "git 参数同样要逐个引用: {cmd}");
+}
+
+#[test]
+fn team_note_read_shows_private_inbox_even_without_broadcast() {
+    // 历史 P1:广播板为空时提前判空,收件箱里的定向消息被吞——"私有消息"的典型场景。
+    let rt = builtin("");
+    let ctx = CallCtx { session_id: "s".into(), run_id: "r1".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let w = rt.tools.get("team_note_write").unwrap();
+    let r = rt.tools.get("team_note_read").unwrap();
+
+    // 只发定向消息,不写广播
+    let d = w.invoke(&ctx, &json!({ "text": "private briefing", "to": "r2" })).unwrap();
+    assert!(d.content.contains("delivered to 'r2'"), "{}", d.content);
+
+    // 共享板确实是空的
+    let board = r.invoke(&ctx, &json!({})).unwrap();
+    assert!(board.content.contains("no team notes yet"), "{}", board.content);
+
+    // 收件人能看到自己的收件箱(合并发生在判空之后)
+    let inbox = r.invoke(&ctx, &json!({ "for": "r2" })).unwrap();
+    assert!(inbox.content.contains("private briefing"), "{}", inbox.content);
+    // 其他人看不到
+    let stranger = r.invoke(&ctx, &json!({ "for": "stranger" })).unwrap();
+    assert!(stranger.content.contains("no team notes yet"), "{}", stranger.content);
+
+    // write schema 应声明 to 参数(模型可发现定向能力)
+    let spec = w.spec();
+    assert!(spec.parameters.to_string().contains("\"to\""), "write schema 缺少 to: {}", spec.parameters);
+}
+
+#[test]
+fn targeted_delivery_works_when_board_is_full() {
+    // 定向投递不占共享板的 100 条上限——板满时广播被拒、定向仍可达,
+    // 这是收件箱设计的一部分（重写 broadcast 后固定住这一行为）。
+    let rt = builtin("");
+    let ctx = CallCtx { session_id: "s".into(), run_id: "r1".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let w = rt.tools.get("team_note_write").unwrap();
+
+    for i in 0..agent_kit::engine::team_notes::MAX_NOTES {
+        let r = w.invoke(&ctx, &json!({ "text": format!("note {i}") })).unwrap();
+        assert!(r.content.contains("noted"), "第 {i} 条不应失败: {}", r.content);
+    }
+    let full = w.invoke(&ctx, &json!({ "text": "one too many" })).unwrap();
+    assert!(full.is_error && full.content.contains("team board full"), "{}", full.content);
+
+    // 板满,定向投递仍然成功
+    let d = w.invoke(&ctx, &json!({ "text": "private briefing", "to": "r2" })).unwrap();
+    assert!(d.content.contains("delivered to 'r2'"), "{}", d.content);
+    // 收件人读得到
+    let r = rt.tools.get("team_note_read").unwrap();
+    let inbox = r.invoke(&ctx, &json!({ "for": "r2" })).unwrap();
+    assert!(inbox.content.contains("private briefing"), "{}", inbox.content);
+}
+
+#[test]
+fn coding_workdir_path_is_shell_quoted() {
+    use agent_kit::engine::coding::sh_quote;
+    // AGENT_KIT_WORKDIR 含引号/$/反引号时,cd 进 shell 前必须转义
+    // 单引号是注入向量（sh -c 里终止引用）；双引号在单引号包裹内是惰性字符
+    let nasty = "/tmp/x'; rm -rf / #";
+    let quoted = sh_quote(nasty);
+    let q = '\'';
+    assert!(quoted.starts_with(q) && quoted.ends_with(q), "{quoted}");
+    // 期望输出: '/tmp/x'\''; rm -rf / #'  —— '\'' 是 POSIX 的"引用内单引号"写法
+    let expected = "/tmp/x'\\''; rm -rf / #";
+    assert_eq!(quoted, format!("'{expected}'"), "嵌入单引号应被转义序列中和");
+}
+
+#[test]
+fn named_model_fallback_is_explicit_in_assembly() {
+    // 命名模型插件 optional 且未连接 → profile.llm 回退主模型。
+    // 回退是静默失效的高发区——装配期必须打指名 WARNING（这里验证回退行为本身）。
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "profiles":{"default":{"max_steps":8},"sub":{"llm":"cheap","max_steps":8}},
+            "layers":{"capability":{"llm":{"extensions":[
+                {"plugin":"main","mode":"replace"},
+                {"plugin":"cheap-plugin","mode":"replace","model":"cheap"}]}}}}"#).unwrap();
+    let mut rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    // cheap-plugin 未连接 → llm_models 无 "cheap" 键 → sub 回退主模型（echo）
+    rt.llm = Script::new(vec![Message::assistant("echo via primary")]);
+    let st = rt.run_with_profile("hello", "sub").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("echo via primary"),
+        "未连接的命名模型应显式回退主模型（装配期有 WARNING）");
+}
+
+#[test]
+fn mcp_manifest_rejects_non_string_args_elements() {
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "layers":{"capability":{"tools":{"builtin":"mcp","config":{
+                "command":"npx","args":["-y",42]}}}}}"#).unwrap();
+    let err = m.validate().unwrap_err();
+    assert!(err.to_string().contains("config.args elements must all be strings"), "{err}");
 }

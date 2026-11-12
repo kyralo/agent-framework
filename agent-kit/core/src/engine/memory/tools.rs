@@ -301,7 +301,7 @@ impl crate::contracts::Tool for SlotMemoryReadTool {
     fn spec(&self) -> crate::contracts::ToolSpec {
         serde_json::from_value(serde_json::json!({
             "name": "memory_read",
-            "description": "Search user memories.",
+            "description": "Search user memories (simple query match; the HybridMemoryStore variant adds person/tag filters when AGENT_KIT_MEMORY is on).",
             "parameters": {
                 "type": "object",
                 "properties": { "query": {"type": "string"} }

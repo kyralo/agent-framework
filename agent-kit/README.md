@@ -146,14 +146,22 @@ fallback = "builtin"
 - **多路复用与增量历史**：插件在握手时声明 `capabilities.multiplex` 与 `max_in_flight` 即可同连接并发处理多个请求；声明 `capabilities.incremental_history` 后 llm 请求按"基准 id + 后缀"发送（每步线上字节 O(新增) 而非 O(全部历史)，SDK 缓存透明重建，miss 自动全量重发）；未声明的旧插件自动退回旧语义。内核超时后向声明了 `capabilities.cancel` 的插件发 `cancel` 帧，插件侧 `CallContext.cancelled()` 可提前退出。
 - **流式 + 实时推送**：模型层声明 `streaming()` 后可经 `DeltaEmitter` 发 `llm.delta` 增量事件；未声明的实现自动退化为"一次完整增量"。控制连接把每个事件作为 `event` 帧实时推给入口（等待 run 期间即可看到增量），响应里仍带完整集合。
 - **并行执行**：同一步内的只读工具与 `delegate` 子运行按 `limits.parallel_tools` 并行（权限与 hooks 前置检查保持顺序），写类工具串行作批次边界，结果按调用顺序写回。
+- **MCP 工具生态**：`tools.builtin = "mcp"` + `config.command/args/env` 启动 MCP stdio server，自动发现并注册工具；工具副作用默认 `write`，可用 `config.side_effects` 按名覆盖；`config.timeout_ms` 控制工具调用超时；连接多路复用（读线程按 JSON-RPC id 分发），多个工具调用可同时在途；server 的 stderr 经内核日志转发（JSON 模式下不污染日志流）。
+- **自动评测门**：profile 配 `eval.expect` 后每次运行结束自动判分并发布 `eval_completed`；`eval.require_pass = true` 时未通过使 run 失败（流水线回归门）。
 - **反思（Reflection）**：profile 声明 `review` 即启用评审门——答案先经 critic profile 的子运行审查（PASS / 反馈修订循环），修订次数硬顶、消耗共享步数预算，每轮发 `review_looped` 事件。
-- **多智能体（共享黑板）**：内置 `team_note_write`/`team_note_read` 会话级团队笔记，同会话所有运行（含子运行）可见，存储复用草稿区受 64 KiB 上限约束。
+- **自动评测门**：profile 配 `eval.expect` 后每次运行结束自动判分并发布 `eval_completed`（带 answer_preview）；`eval.require_pass = true` 时未通过使 run 失败（流水线回归门）。`judge:<标准>` 前缀走 LLM-as-judge（与 eval CLI 同语义）。
+- **每 profile 模型路由**：llm 槽位扩展可带 `model` 标签声明命名模型（不占单实现基数）；profile 配 `llm = "<模型名>"` 后该 profile 的全部运行路由到对应插件——评审者用便宜模型、执行者用强模型的分层配置落地。
+- **异步 delegate**：`delegate` 增加可选 `async = true`——子运行在独立线程驱动（同一棵预算树、同一会话、角色/深度与同步同语义），立即返回 handle；内置 `delegate_result` 按 handle 轮询结果（含 child_run_id）或 `cancel=true` 在子树步骤边界取消（取消标记组合式沿预算树传播，嵌套异步子委派一并停止）；事件 `delegate_started` 通知父运行。进程退出时未完成的子运行被放弃（尽力而为语义），draining 会等待后台子运行排空。
+- **多智能体（共享黑板 + 定向消息）**：内置 `team_note_write`/`team_note_read` 会话级团队笔记，同会话所有运行（含子运行）可见，存储复用草稿区受 64 KiB 上限约束；`team_note_write` 支持 `to` 定向收件人（run_id/profile 名），`team_note_read` 用 `for` 只看广播与发给自己的条目。
 - **规划（Planning）**：引擎内置待办板机制——`todo_write` 工具供模型自我规划/重规划（当前计划每步注入 system 提示）；Planner 槽位的分解结果自动种子化为初始待办（plan-then-execute）；待办随检查点保存，挂起/恢复不丢计划，变更发 `todo_updated` 事件。分解与重规划的策略归模型/扩展。
 - **token 成本**：工具结果超过 `limits.result_ref_bytes`（缺省 64 KiB）即溢盘为引用，历史留摘要、模型经内置 `read_reference` 按需读取；上下文组装按 `limits.context_budget`（缺省 24000 字符）两级压缩并发布 `context_compressed` 事件。检查点的 file 后端按消息级增量追加（每步 O(新增) 而非 O(全部历史)）。
 - 没有心跳与断线重连；管线增量历史传输与大负载二进制编码未做。
 - 入口的任务串行：控制连接上同一时刻只有一个在途任务（事件本身已实时推送）。
-- **沙箱只覆盖 `run_command`**：`sandbox.builtin = "local"` 显式配置后注册内置 `run_command`（唯一的命令执行入口，超时强杀 + 输出上限，非隔离；Dangerous 副作用走权限审批）；`deny`（默认）不注册——默认清单没有命令执行能力。内置文件/coding 工具不经沙箱（受 RBAC/审批管控）。本地与 MCP 工具受各自 `ToolSpec.timeout_ms` 硬超时约束：超时返回错误结果、运行继续（同步 trait 无抢占式取消，卡死的调用线程被放弃）。
+- **沙箱覆盖命令执行**：`sandbox.builtin = "local"` 显式配置后，`run_command` 与 coding 工具（git 三件套）的命令执行都经 `Sandbox::exec`（工作区 cd + 超时强杀 + 输出上限，非隔离；git 参数经 shell 引用转义防注入）；`deny`（默认）不注册 `run_command`、coding 工具直接执行（受 RBAC/审批管控）。文件三件套是 fs 操作而非命令执行——`AGENT_KIT_WORKDIR` 路径约束即其边界，不经沙箱；code_search 只读文件内容，同样不经沙箱。本地与 MCP 工具受各自 `ToolSpec.timeout_ms` 硬超时约束：超时返回错误结果、运行继续（同步 trait 无抢占式取消，卡死的调用线程被放弃）。
 - 基座与入口走本机回环 TCP，用随机口令防止其他本机进程接入；没有加密，也不适用于跨机部署。
 - 基座二进制的分发（按平台打进 jar、版本校验）尚未做，目前由使用者指定路径。
 - 会话状态在内核；检查点默认在内存，清单选 `state_store: file` 后跨重启持久化（仍是整状态追加，不是增量快照）。
+- **真实模型接入**：Rust 基座只内置确定性 `echo`（测试/降级）；真实模型经 SDK 的 OpenAI 兼容适配器或自写 llm 插件接入（三语言 SDK 均内置适配器），不在基座内捆绑 HTTP 客户端。
+- **远端 state_store 的事件回放**：检查点/草稿区走远端；引擎额外在 `AGENT_KIT_STATE_DIR` 维护本地 sqlite 事件日志，`attribute`/`inspect` 仍可回放。blob GC 依赖本地活跃 RunState 枚举，远端模式下跳过（溢盘回收由插件侧负责）。
+- **沙箱覆盖面**：`sandbox.local` 只覆盖 `run_command`；文件三件套有 `AGENT_KIT_WORKDIR` 路径约束，coding 工具直接执行（受 RBAC/审批管控），不等同于隔离。
 - 同步 trait + 标准库线程，未引入异步运行时；并发会话数吃紧时再依据基准决定。

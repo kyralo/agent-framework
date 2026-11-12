@@ -3,7 +3,7 @@ import * as net from "net";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { AgentException, ControlClient, RunResult } from "../src/entry";
+import { AgentException, AgentKit, ControlClient, RunResult } from "../src/entry";
 import { Envelope, FrameReader, encodeFrame, failureEnvelope, helloAck, responseEnvelope } from "../src/protocol";
 
 function requestFrame(id: string, method: string, payload: unknown): Envelope {
@@ -19,6 +19,7 @@ function fakeControlBase(onRequest: (req: Envelope) => Envelope | null): Promise
   return new Promise((resolveServer) => {
     const server = net.createServer();
     const requests: Envelope[] = [];
+    server.unref(); // 测试结束不因挂着的监听 socket 阻止进程退出
     server.listen(0, "127.0.0.1", () => {
       const port = (server.address() as net.AddressInfo).port;
       server.on("connection", (sock) => {
@@ -104,4 +105,36 @@ test("suspended helpers on RunResult", () => {
   assert.equal(r.suspended(), true);
   assert.equal(r.finished(), false);
   assert.equal(r.resumeToken, "r:n");
+});
+
+test("AgentKit.evaluate aggregates pass metrics with rule and judge", async () => {
+  const answers = ["echo: hello", "echo: hello", "wrong", "wrong"];
+  // profile 透传是"评的是目标 agent"的前提——历史缺陷正是 profile 被丢掉
+  const seenProfiles: (string | undefined)[] = [];
+  const stub = { run: (_input: string, options?: { profile?: string }) => {
+    seenProfiles.push(options?.profile);
+    return Promise.resolve(new RunResult({
+      run_id: "r", session_id: "s", status: "finished",
+      answer: answers.shift() ?? "", steps: 2, events: [], resume_token: null,
+    }));
+  } };
+  const judgeCalls: string[] = [];
+  const report = await (AgentKit.prototype as any).evaluate.call(
+    stub,
+    [
+      { name: "rule", input: "hello", expect: "exact:echo: hello", profile: "" },
+      { name: "open", input: "poem", expect: "judge:须押韵", profile: "writer" },
+    ],
+    2,
+    (criteria: string, answer: string) => { judgeCalls.push(criteria); return answer === "echo: hello"; },
+  );
+  assert.equal(report.summary.pass_at_k, 0.5);
+  assert.equal(report.summary.pass_hat_k, 0.5);
+  assert.equal(report.summary.tasks, 2);
+  assert.equal(report.summary.runs, 4);
+  assert.equal(judgeCalls.length, 2);
+  // profile 透传:空串视同未设置(回退调用方默认 undefined),声明了的用任务自己的
+  assert.deepEqual(seenProfiles, [undefined, undefined, "writer", "writer"]);
+  assert.equal(report.tasks[0].pass_hat_k, 1.0);
+  assert.equal(report.tasks[1].pass_hat_k, 0.0);
 });

@@ -27,12 +27,23 @@ use crate::engine::transport::{PipelineServer, PluginConn};
 use crate::error::{AgentError, Result};
 
 /// 装配好的运行时：引擎自己持有的部分（事件总线、状态、限制、profiles）加上各槽位的实现。
+///
+/// `Clone` 供异步 delegate：子运行在独立线程驱动一份 Arc 共享的运行时快照
+/// （预算/总线/工具/槽位实例全部 Arc 共享，克隆只是引用计数）。
+#[derive(Clone)]
 pub struct Runtime {
     pub bus: Arc<EventBus>,
     pub state: Arc<StateManager>,
     pub limits: Limits,
     pub profiles: BTreeMap<String, Profile>,
     pub llm: Arc<dyn LlmProvider>,
+    /// 命名模型（llm 槽位带 `model` 标签的扩展）：profile.llm 按名路由。
+    pub llm_models: std::collections::BTreeMap<String, Arc<dyn LlmProvider>>,
+    /// 内置 echo 模型：`profile.llm = "builtin"` 显式选它（与配置文档承诺一致）——
+    /// 不走 llm_for 的"缺键回退主模型"兜底路径。
+    pub builtin_llm: Arc<dyn LlmProvider>,
+    /// 异步 delegate 注册表：handle -> 状态/答案（内存态，进程重启即失——异步委派是尽力而为）。
+    pub async_delegates: Arc<crate::engine::run_loop::AsyncDelegateRegistry>,
     pub tools: ToolRegistry,
     pub context: Arc<dyn ContextAssembler>,
     /// 大结果的溢盘存储；`read_reference` 内置工具从这里读。
@@ -102,6 +113,33 @@ impl Runtime {
             }
         }
 
+        // 命名模型（llm 槽位带 model 标签的扩展）：profile.llm 按名路由，每模型独立超时/重试/降级。
+        let mut llm_models: std::collections::BTreeMap<String, Arc<dyn LlmProvider>> = std::collections::BTreeMap::new();
+        for ext in manifest.resolve("llm").extensions.iter().filter(|e| e.model.is_some()) {
+            let model_name = ext.model.clone().expect("checked");
+            match connected(pipeline, &ext.plugin, "llm") {
+                Some(conn) => {
+                    let timeout = Duration::from_millis(manifest.limits.llm_timeout_ms.max(1));
+                    llm_models.insert(model_name.clone(), Arc::new(RemoteLlm::with_retries(conn, None, timeout, manifest.limits.llm_retries)));
+                }
+                None => missing(&ext.plugin, "llm", ext.required, ext.fallback)?,
+            }
+        }
+
+        // 命名模型装配校验：profile.llm 引用了已声明的模型名，但该插件是 optional
+        // 且未连上时 llm_models 缺键——llm_for 会静默回退主模型，"subagent 用便宜模型"
+        // 的分层失效且无告警。这里显式 WARNING 指名受影响的 profile。
+        for (pname, p) in &manifest.profiles {
+            if let Some(model) = &p.llm {
+                if model != "builtin" && !llm_models.contains_key(model) {
+                    crate::elog!(
+                        "[registry] WARNING: profile '{}' references model '{}' which is not connected; runs will fall back to the primary model",
+                        pname, model
+                    );
+                }
+            }
+        }
+
         // tools：多实现槽位，add。内置 clock（时钟）与 read_reference（大结果按需读取）。
         let blobs = Arc::new(BlobStore::from_env());
         let todos = Arc::new(TodoBoard::new());
@@ -116,13 +154,55 @@ impl Runtime {
         tools.register(Arc::new(FileEditTool))?;
         tools.register(Arc::new(FileWriteTool))?;
 
+        // sandbox 扩展:管线代理(exec 转发,超时/输出上限由插件侧负责);
+        // 内置 deny(默认,无 exec 工具)/local(超时 + 输出上限)。
+        let ext_sandbox = manifest.resolve("sandbox").extensions.first().cloned();
+        let sandbox_ext_connected = ext_sandbox.as_ref().and_then(|e| connected(pipeline, &e.plugin, "sandbox"));
+        let sandbox: Option<Arc<dyn Sandbox>> = match &sandbox_ext_connected {
+            Some(conn) => Some(Arc::new(RemoteSandbox::new(conn.clone()))),
+            None => {
+                if let Some(ext) = &ext_sandbox {
+                    missing(&ext.plugin, "sandbox", ext.required, ext.fallback)?;
+                }
+                match (on("sandbox"), builtin("sandbox").as_str()) {
+                    (false, _) => None,
+                    (true, "local") => Some(Arc::new(LocalSandbox::from_env())),
+                    (true, _) => Some(Arc::new(DenySandbox)),
+                }
+            }
+        };
+        // 沙箱接入执行路径：`local` 或已连接的沙箱扩展注册 run_command（唯一的命令执行入口；
+        // side_effect=Dangerous 走权限管控）。deny（默认）不注册——"看不见即不可用"。
+        // 覆盖面：内置文件/coding 工具不经沙箱（见 security-rbac.md）。
+        if let Some(sb) = &sandbox {
+            let sandbox_builtin = builtin("sandbox");
+            let sandbox_label = if sandbox_ext_connected.is_some() { "plugin" } else { sandbox_builtin.as_str() };
+            if sandbox_builtin == "local" || sandbox_ext_connected.is_some() {
+                tools.register(Arc::new(crate::engine::exec::RunCommandTool::new(sb.clone())))?;
+                crate::elog!(
+                    "[registry] sandbox '{}': run_command + coding git commands routed via Sandbox::exec; file tools (workdir-confined) and code_search are NOT sandboxed",
+                    sandbox_label
+                );
+            }
+        }
+
+
         // Coding 工具包:git 三件套 + 代码搜索(AGENT_KIT_CODING=on 时注册)
         if std::env::var("AGENT_KIT_CODING").map(|v| v == "on" || v == "true").unwrap_or(false) {
-            tools.register(Arc::new(GitStatus))?;
-            tools.register(Arc::new(GitDiff))?;
-            tools.register(Arc::new(GitCommit))?;
+            // coding 命令执行经沙箱:仅当功能沙箱(local/远端扩展)在位时路由 Sandbox::exec;
+            // deny 或未配沙箱 → 直接执行(RBAC/审批管控)。文件三件套/code_search 不经沙箱。
+            let coding_sandboxed = builtin("sandbox") == "local" || sandbox_ext_connected.is_some();
+            let coding_exec = Arc::new(crate::engine::coding::CodingExec::new(
+                sandbox.as_ref().filter(|_| coding_sandboxed).cloned(),
+            ));
+            tools.register(Arc::new(GitStatus::new(coding_exec.clone())))?;
+            tools.register(Arc::new(GitDiff::new(coding_exec.clone())))?;
+            tools.register(Arc::new(GitCommit::new(coding_exec)))?;
             tools.register(Arc::new(CodeSearch))?;
-            crate::elog!("[registry] coding tools registered");
+            crate::elog!(
+                "[registry] coding tools registered (sandbox routing: {})",
+                if coding_sandboxed { "Sandbox::exec" } else { "direct" }
+            );
         }
 
         // Skills 渐进披露（可选，AGENT_KIT_SKILLS_DIR 指向 skills 目录）
@@ -165,6 +245,10 @@ impl Runtime {
             hs
         };
 
+        // 异步 delegate 注册表 + 查询工具（先于 Runtime 构造——工具与运行时共享同一 Arc）。
+        let async_delegates = crate::engine::run_loop::AsyncDelegateRegistry::new();
+        tools.register(Arc::new(crate::engine::run_loop::DelegateResultTool::new(async_delegates.clone())))?;
+
         // 用户记忆工具：memory 槽位扩展连接时优先绑定槽位实现（简单 key/value 语义，
         // HybridMemoryStore 的高级格式不适用）；否则 AGENT_KIT_MEMORY=on 启用四格式混合存储。
         let mut memory_store: Option<Arc<HybridMemoryStore>> = None;
@@ -186,6 +270,15 @@ impl Runtime {
             tools.register(Arc::new(RetrievalAddTool::new(retrieval.clone())))?;
             tools.register(Arc::new(RetrievalSearchTool::new(retrieval)))?;
             crate::elog!("[registry] RAG tools registered");
+        }
+        // tools.builtin = "mcp"：按 config.command/args 启动 MCP server 并注册发现的工具。
+        if builtin("tools") == "mcp" {
+            let cfg = manifest
+                .resolve("tools")
+                .config
+                .ok_or_else(|| AgentError::Manifest("tools.builtin = 'mcp' requires config".to_string()))?;
+            let mcp_cfg = crate::engine::mcp::McpConfig::from_value(&cfg)?;
+            crate::engine::mcp::register_mcp_tools(&mut tools, &mcp_cfg)?;
         }
         for ext in &manifest.resolve("tools").extensions {
             match connected(pipeline, &ext.plugin, "tools") {
@@ -227,8 +320,10 @@ impl Runtime {
         let mut sqlite_handle: Option<Arc<SqliteStateStore>> = None;
         // state_store 扩展:检查点/草稿区转发(错误透传;事件持久化与 blob GC 仅 sqlite 内置后端)。
         let ext_state_store = manifest.resolve("state_store").extensions.first().cloned();
+        let remote_state_store = ext_state_store.as_ref().and_then(|e| connected(pipeline, &e.plugin, "state_store"));
+        let state_store_is_remote = remote_state_store.is_some();
         let state_store: Arc<dyn StateStore> =
-            match ext_state_store.as_ref().and_then(|e| connected(pipeline, &e.plugin, "state_store")) {
+            match remote_state_store {
                 Some(conn) => Arc::new(RemoteStateStore::new(conn)),
                 None => {
                     if let Some(ext) = &ext_state_store {
@@ -245,43 +340,29 @@ impl Runtime {
                     }
                 }
             };
-        // sandbox 扩展:管线代理(exec 转发,超时/输出上限由插件侧负责);
-        // 内置 deny(默认,无 exec 工具)/local(超时 + 输出上限)。
-        let ext_sandbox = manifest.resolve("sandbox").extensions.first().cloned();
-        let sandbox_ext_connected = ext_sandbox.as_ref().and_then(|e| connected(pipeline, &e.plugin, "sandbox"));
-        let sandbox: Option<Arc<dyn Sandbox>> = match &sandbox_ext_connected {
-            Some(conn) => Some(Arc::new(RemoteSandbox::new(conn.clone()))),
-            None => {
-                if let Some(ext) = &ext_sandbox {
-                    missing(&ext.plugin, "sandbox", ext.required, ext.fallback)?;
+        // 事件流持久化：检查点后端不决定可观测性。sqlite 内置后端复用同一库；
+        // 远端 state_store 额外开一个**本地 sqlite 事件日志**，让 attribute/inspect
+        // 的回放能力仍然可用（blob GC 仍依赖本地活跃 RunState，远端模式下跳过）。
+        let state = Arc::new(StateManager::with_sqlite(state_store, sqlite_handle.clone()));
+        let event_store: Option<Arc<SqliteStateStore>> = if builtin("state_store") == "sqlite" {
+            sqlite_handle.clone()
+        } else if state_store_is_remote {
+            match SqliteStateStore::from_env() {
+                Ok(s) => {
+                    crate::elog!("[registry] remote state_store: local sqlite event log enabled for inspect/attribute");
+                    Some(Arc::new(s))
                 }
-                match (on("sandbox"), builtin("sandbox").as_str()) {
-                    (false, _) => None,
-                    (true, "local") => Some(Arc::new(LocalSandbox::from_env())),
-                    (true, _) => Some(Arc::new(DenySandbox)),
+                Err(e) => {
+                    crate::elog!("[registry] remote state_store: local event log unavailable ({e}); inspect/attribute will have no data");
+                    None
                 }
             }
+        } else {
+            None
         };
-        // 沙箱接入执行路径：`local` 或已连接的沙箱扩展注册 run_command（唯一的命令执行入口；
-        // side_effect=Dangerous 走权限管控）。deny（默认）不注册——"看不见即不可用"。
-        // 覆盖面：内置文件/coding 工具不经沙箱（见 security-rbac.md）。
-        if let Some(sb) = &sandbox {
-            let sandbox_builtin = builtin("sandbox");
-            let sandbox_label = if sandbox_ext_connected.is_some() { "plugin" } else { sandbox_builtin.as_str() };
-            if sandbox_builtin == "local" || sandbox_ext_connected.is_some() {
-                tools.register(Arc::new(crate::engine::exec::RunCommandTool::new(sb.clone())))?;
-                crate::elog!(
-                    "[registry] sandbox '{}': run_command registered; file/coding tools are NOT sandboxed",
-                    sandbox_label
-                );
-            }
-        }
-
-        // 事件流持久化:sqlite 后端时订阅总线逐事件落盘(attribute 命令的数据来源)。
-        let state = Arc::new(StateManager::with_sqlite(state_store, sqlite_handle));
-        if builtin("state_store") == "sqlite" {
-            if let Ok(store) = SqliteStateStore::from_env() {
-                let store = Arc::new(store);
+        if let Some(store) = event_store {
+            {
+                let store = store;
                 bus.subscribe(Box::new(move |e| {
                     if let Ok(v) = serde_json::to_value(e) {
                         let rid = v.get("run_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -325,6 +406,9 @@ impl Runtime {
             limits: manifest.limits.clone(),
             profiles: manifest.profiles.clone(),
             llm,
+            llm_models,
+            builtin_llm,
+            async_delegates,
             tools,
             context,
             blobs,
@@ -403,6 +487,16 @@ impl Runtime {
         })
     }
 
+    /// profile 的模型：profile.llm 指向命名模型，未声明/未知名回退全局主模型。
+    pub fn llm_for(&self, profile: &Profile) -> Arc<dyn LlmProvider> {
+        match &profile.llm {
+            // 显式选内置 echo（配置文档承诺的 "builtin" 值）——不落入缺键回退主模型的兜底
+            Some(name) if name == "builtin" => self.builtin_llm.clone(),
+            Some(name) => self.llm_models.get(name).cloned().unwrap_or_else(|| self.llm.clone()),
+            None => self.llm.clone(),
+        }
+    }
+
     /// 取 profile；`default` 未声明时用缺省值。
     pub fn profile(&self, name: &str) -> Result<Profile> {
         match self.profiles.get(name) {
@@ -421,5 +515,10 @@ impl Runtime {
     /// 便捷入口：用 `default` profile 跑一个新会话。
     pub fn run(&self, input: &str) -> Result<RunState> {
         run_loop::start(self, RunRequest::new(input))
+    }
+
+    /// 便捷入口：指定 profile 跑一个新会话。
+    pub fn run_with_profile(&self, input: &str, profile: &str) -> Result<RunState> {
+        run_loop::start(self, RunRequest { input: input.to_string(), profile: Some(profile.to_string()), session_id: None, roles: vec![], parent: None })
     }
 }

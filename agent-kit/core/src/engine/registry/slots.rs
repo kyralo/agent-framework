@@ -36,7 +36,7 @@ const INTERCEPT: &[Mode] = &[Mode::Intercept];
 pub static SLOTS: &[SlotDef] = &[
     // 能力：模型、工具、上下文、记忆、规划
     SlotDef { layer: "capability", name: "llm", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["echo"], optional: false, wired: true },
-    SlotDef { layer: "capability", name: "tools", cardinality: Cardinality::Multi, modes: ADD, builtins: &["clock"], optional: false, wired: true },
+    SlotDef { layer: "capability", name: "tools", cardinality: Cardinality::Multi, modes: ADD, builtins: &["clock", "mcp", "read_reference", "todo_write", "file_read", "file_edit", "file_write", "team_note_write", "team_note_read", "tool_detail", "retrieval_add", "retrieval_search", "memory_write", "memory_read", "skill_load", "git_status", "git_diff", "git_commit", "code_search"], optional: false, wired: true },
     SlotDef { layer: "capability", name: "context", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["budget", "simple", "layered"], optional: false, wired: true },
     SlotDef { layer: "capability", name: "memory", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["in_memory"], optional: true, wired: true },
     SlotDef { layer: "capability", name: "planner", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["noop"], optional: true, wired: true },

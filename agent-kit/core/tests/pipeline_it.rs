@@ -205,11 +205,14 @@ const MULTIPLEX_MANIFEST: &str = r#"{
 }"#;
 
 /// 每个请求一个线程的假插件：读循环只收帧，处理并发执行，写出统一加锁。
+/// 流式处理器回调类型（clippy type_complexity 的别名）。
+type StreamHandler = Arc<dyn Fn(&Envelope) -> (Vec<String>, Value) + Send + Sync>;
+
 /// 收到 cancel 帧时置位 `cancelled`。处理器返回（先发的流式增量, 最终响应 payload）。
 fn serve_threaded(
     mut s: TcpStream,
     cancelled: Arc<AtomicBool>,
-    handler: Arc<dyn Fn(&Envelope) -> (Vec<String>, Value) + Send + Sync>,
+    handler: StreamHandler,
 ) {
     let write_lock = Arc::new(Mutex::new(()));
     while let Ok(Some(frame)) = read_frame(&mut s) {
@@ -501,7 +504,7 @@ fn a_history_miss_falls_back_to_one_full_resend() {
 fn parallel_children_keep_their_own_history_lines() {
     // 并行 delegate 子运行共用同一连接：增量快照按 run 分槽后，
     // 两个子运行各自保有基准线（两个不同的增量 base id），不再互相挤成全量重发。
-    let (manifest, server) = start();
+    let (_manifest, server) = start();
     let hello = json!({ "protocol": 1, "plugin": "fake", "version": "0",
             "capabilities": { "multiplex": true, "incremental_history": true },
             "max_in_flight": 16,
@@ -533,7 +536,7 @@ fn parallel_children_keep_their_own_history_lines() {
                     let mut base_count = 0usize;
                     let mut full: Vec<serde_json::Value> = msgs.clone();
                     {
-                        let mut cache = cache.lock().unwrap();
+                        let cache = cache.lock().unwrap();
                         if base.is_object() {
                             base_id = base["id"].as_str().unwrap_or("").to_string();
                             base_count = base["count"].as_u64().unwrap_or(0) as usize;
@@ -634,45 +637,10 @@ fn remote_permission_extends_over_pipeline_fail_closed() {
         "扩展权限裁决应生效(fail-closed deny): {}", st.answer.unwrap_or_default());
 }
 
-fn remote_hook_intercepts_via_pipeline() {
-    let m = r#"{
-      "manifest_version": 1, "protocol_version": 1,
-      "layers": {
-        "capability": {
-          "llm":   { "extensions": [ { "plugin": "fake", "mode": "replace" } ] },
-          "tools": { "extensions": [ { "plugin": "fake", "mode": "add" } ] }
-        },
-        "policy": { "hooks": { "enabled": true, "extensions": [ { "plugin": "fake", "mode": "intercept", "required": true } ] } }
-      } }"#;
-    let manifest = Arc::new(Manifest::parse(m).unwrap());
-    let server = PipelineServer::start(manifest.clone(), "127.0.0.1:0").unwrap();
-
-    let hello = json!({ "protocol": 1, "plugin": "fake", "version": "0",
-        "capabilities": {"multiplex": true},
-        "implements": [
-            { "slot": "llm", "mode": "replace" },
-            { "slot": "hooks", "mode": "intercept" },
-            { "slot": "tools", "mode": "add",
-              "tools": [ { "name": "shout", "parameters": {"type":"object"} } ] } ] });
-    let (stream, ack) = connect(server.local_addr(), hello);
-    let accepted: Vec<String> = ack["accepted"].as_array().unwrap()
-        .iter().map(|a| a["slot"].as_str().unwrap_or("").to_string()).collect();
-    assert!(accepted.contains(&"hooks".to_string()), "hooks 槽应被接受: {accepted:?}");
-    thread::spawn(move || serve(stream));
-    server.wait_for(&["fake".to_string()], Duration::from_secs(2));
-
-    let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
-    // serve 对 hooks.on_tool 回 {"ok":true}(不拦截) → fail-open: 工具照常执行
-    let st = rt.run("shout hookme").unwrap();
-    assert!(st.answer.is_some(), "hook 不拦截时运行应正常完成");
-    // hooks 调用确实发生(before_tool 经管线发出)
-    assert!(st.steps >= 1);
-}
-
 #[test]
 fn llm_retries_recover_from_transient_failure() {
     use std::sync::atomic::AtomicU32;
-    let (manifest_base, server) = start();
+    let (_manifest_base, server) = start();
     let hello = json!({ "protocol": 1, "plugin": "fake", "version": "0",
         "capabilities": {"multiplex": true},
         "implements": [ { "slot": "llm", "mode": "replace" } ] });

@@ -388,6 +388,10 @@ public final class PluginRuntime {
     }
 
     private Envelope dispatch(Envelope req, CallContext ctx) throws Exception {
+        if (req.deadlineMs() != null && System.currentTimeMillis() > req.deadlineMs()) {
+            return Envelope.failure(req.id(), req.traceId(), "deadline_exceeded",
+                    "request deadline passed before dispatch");
+        }
         if ("llm".equals(req.slot()) && "complete".equals(req.method()) && llm != null) {
             LlmRequest request = rebuildHistory(req);
             if (llm.streaming()) {

@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Callable, Tuple
 
 from .protocol import Envelope, Kind, read_frame, write_frame
 from .runtime import PluginRuntime
@@ -269,6 +269,70 @@ class AgentKit:
 
     def __exit__(self, *exc) -> None:
         self.close()
+
+    def evaluate(
+        self,
+        tasks: "List[Dict[str, Any]]",
+        k: int = 1,
+        judge: "Optional[Callable[[str, str], bool]]" = None,
+        profile: "Optional[str]" = None,
+    ) -> Dict[str, Any]:
+        """入口侧批量评测：对每个任务跑 k 次，按 expect 判分并聚合 Pass@k / Pass^k。
+
+        expect 前缀：contains(缺省)/exact:/starts:/ends:；`judge:<标准>` 走 judge 回调
+        （(criteria, answer) -> bool——把 SDK 的 llm 适配器包成回调传进来即可）。
+        任务 profile 为空串视同未设置（三语言一致的约定，回退本方法参数/默认）。
+        返回 {"summary": {...}, "tasks": [...]}。"""
+        if k < 1:
+            raise ValueError("k must be >= 1")
+
+        def verify(expect: str, answer: str) -> "Tuple[bool, str]":
+            if expect.startswith("judge:"):
+                if judge is None:
+                    return False, "judge requested but no judge callable provided"
+                try:
+                    return bool(judge(expect[len("judge:"):].strip(), answer)), "judge"
+                except Exception as e:  # noqa: BLE001
+                    return False, f"judge error: {e!r}"
+            a = answer.strip()
+            for prefix, fn in (
+                ("exact:", lambda x, y: x == y.strip()),
+                ("starts:", lambda x, y: y.startswith(x)),
+                ("ends:", lambda x, y: y.endswith(x)),
+                ("contains:", lambda x, y: x in y),
+            ):
+                if expect.startswith(prefix):
+                    return fn(expect[len(prefix):], a), prefix[:-1]
+            return expect in a, "contains"
+
+        task_reports = []
+        any_pass = 0
+        all_pass = 0
+        total_runs = 0
+        for i, task in enumerate(tasks):
+            expect = task.get("expect") or ""
+            runs = []
+            for _ in range(k):
+                rr = self.run(task.get("input") or "", profile=task.get("profile") or profile)
+                answer = rr.answer or ""
+                passed, how = verify(expect, answer)
+                runs.append({"pass": passed, "steps": rr.steps, "status": rr.status, "how": how})
+                total_runs += 1
+            pak = 1.0 if any(r["pass"] for r in runs) else 0.0
+            phk = 1.0 if all(r["pass"] for r in runs) else 0.0
+            any_pass += int(pak > 0)
+            all_pass += int(phk > 0)
+            task_reports.append({"name": task.get("name"), "input": task.get("input"),
+                                 "expect": expect, "runs": runs, "pass_at_k": pak, "pass_hat_k": phk})
+        n = len(tasks)
+        return {
+            "summary": {
+                "tasks": n, "runs": total_runs,
+                "pass_at_k": any_pass / n if n else 0.0,
+                "pass_hat_k": all_pass / n if n else 0.0,
+            },
+            "tasks": task_reports,
+        }
 
     def close(self) -> None:
         if self._control is not None:

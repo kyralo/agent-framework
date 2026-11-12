@@ -45,6 +45,11 @@ pub(crate) fn preview(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
+/// 结构化日志行（合法 JSON：字段间逗号、key/value 冒号——旧实现手工拼接曾产出坏 JSON）。
+pub fn structured_log_line(ts: u128, level: &str, msg: &str) -> String {
+    serde_json::json!({ "ts": ts, "level": level, "msg": msg }).to_string()
+}
+
 /// 引擎日志出口:AGENT_KIT_LOG_FORMAT=json 时输出 JSON 行,否则纯文本。
 #[macro_export]
 macro_rules! elog {
@@ -53,7 +58,7 @@ macro_rules! elog {
             let msg = format!($($arg)*);
             let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis()).unwrap_or(0);
-            eprintln!("{{\"ts\":{},\"level\":\"info\",\"msg\":{}}}", ts, serde_json::to_string(&msg).unwrap_or_default());
+            eprintln!("{}", $crate::engine::structured_log_line(ts, "info", &msg));
         } else {
             eprintln!($($arg)*);
         }

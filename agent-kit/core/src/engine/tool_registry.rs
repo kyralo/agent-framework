@@ -6,7 +6,9 @@ use crate::error::{AgentError, Result};
 use serde_json::Value;
 
 /// 多实现槽位：内置工具与各插件注册的工具并存，名字不允许冲突。
-#[derive(Default)]
+///
+/// `Clone` 供异步 delegate 复制运行时（Arc 共享同一批工具实例）。
+#[derive(Default, Clone)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
 }

@@ -277,6 +277,72 @@ export class AgentKit {
   async run(input: string, options?: RunOptions): Promise<RunResult> {
     return this.control!.run(input, options);
   }
+  /** 入口侧批量评测：对每个任务跑 k 次，按 expect 判分并聚合 Pass@k / Pass^k。
+   *  expect 前缀：contains(缺省)/exact:/starts:/ends:；judge:<标准> 走 judge 回调。
+   *  任务 profile 为空串视同未设置（三语言一致的约定，回退本方法参数/默认）。 */
+  async evaluate(
+    tasks: { name?: string; input: string; expect: string; profile?: string }[],
+    k = 1,
+    judge?: (criteria: string, answer: string) => boolean | Promise<boolean>,
+    profile?: string,
+  ): Promise<{
+    summary: { tasks: number; runs: number; pass_at_k: number; pass_hat_k: number };
+    tasks: { name?: string; input: string; expect: string; runs: { pass: boolean; steps: number; status: string; how: string }[]; pass_at_k: number; pass_hat_k: number }[];
+  }> {
+    if (k < 1) throw new Error("k must be >= 1");
+    const verify = (expect: string, answer: string): [boolean, string] => {
+      if (expect.startsWith("judge:")) {
+        if (!judge) return [false, "judge requested but no judge callable provided"];
+        return [false, "judge-async"]; // 占位,下方异步处理
+      }
+      const a = answer.trim();
+      for (const [prefix, fn] of [
+        ["exact:", (x: string, y: string) => x === y.trim()],
+        ["starts:", (x: string, y: string) => y.startsWith(x)],
+        ["ends:", (x: string, y: string) => y.endsWith(x)],
+        ["contains:", (x: string, y: string) => y.includes(x)],
+      ] as const) {
+        if (expect.startsWith(prefix)) return [fn(expect.slice(prefix.length), a), prefix.slice(0, -1)];
+      }
+      return [answer.includes(expect), "contains"];
+    };
+    const judgeVerify = async (expect: string, answer: string): Promise<[boolean, string]> => {
+      if (!expect.startsWith("judge:")) return verify(expect, answer);
+      if (!judge) return [false, "judge requested but no judge callable provided"];
+      try {
+        const r = await judge(expect.slice("judge:".length).trim(), answer);
+        return [Boolean(r), "judge"];
+      } catch (e) {
+        return [false, `judge error: ${String(e)}`];
+      }
+    };
+    const taskReports: any[] = [];
+    let anyPass = 0;
+    let allPass = 0;
+    let totalRuns = 0;
+    for (const task of tasks) {
+      const runs: { pass: boolean; steps: number; status: string; how: string }[] = [];
+      for (let i = 0; i < k; i += 1) {
+        // 空串视同未设置(与 Python 的 or / Java 的 isEmpty 对齐),回退调用方默认
+        const rr = await this.run(task.input, { profile: task.profile || profile });
+        const answer = rr.answer ?? "";
+        const [passed, how] = await judgeVerify(task.expect, answer);
+        runs.push({ pass: passed, steps: rr.steps, status: rr.status, how });
+        totalRuns += 1;
+      }
+      const pak = runs.some((r) => r.pass) ? 1.0 : 0.0;
+      const phk = runs.every((r) => r.pass) ? 1.0 : 0.0;
+      anyPass += pak > 0 ? 1 : 0;
+      allPass += phk > 0 ? 1 : 0;
+      taskReports.push({ name: task.name, input: task.input, expect: task.expect, runs, pass_at_k: pak, pass_hat_k: phk });
+    }
+    const n = tasks.length || 1;
+    return {
+      summary: { tasks: tasks.length, runs: totalRuns, pass_at_k: anyPass / n, pass_hat_k: allPass / n },
+      tasks: taskReports,
+    };
+  }
+
 
   async resume(resumeToken: string, approve: boolean): Promise<RunResult> {
     return this.control!.resume(resumeToken, approve);

@@ -293,6 +293,352 @@ class PluginRuntimeTest {
         assertNull(base.failure(), String.valueOf(base.failure()));
     }
 
+
+    @Test
+    void handshakeAdvertisesPermissionAndHooksSlots() throws Exception {
+        FakeBase base = new FakeBase();
+        CountDownLatch done = new CountDownLatch(1);
+        base.start(sock -> {
+            while (true) {
+                try {
+                    if (recv(sock) == null) break;
+                } catch (IOException e) {
+                    break;
+                }
+            }
+            done.countDown();
+        });
+        com.agentkit.sdk.spi.PermissionPolicy policy = (ctx, tool, sideEffect, args) ->
+                new com.agentkit.sdk.spi.PermissionPolicy.Decision(
+                        com.agentkit.sdk.spi.PermissionPolicy.Verdict.ASK, "needs approval");
+        com.agentkit.sdk.spi.Hook hook = (ctx, phase, tool, callId, args, preview, err) -> null;
+        PluginRuntime plugin = PluginRuntime.builder("t").permission(policy).hook(hook).build();
+        try {
+            plugin.connect("127.0.0.1", base.socket().getLocalPort(), null, 3000);
+            JsonNode hello = base.hello.get();
+            java.util.List<String> slots = new java.util.ArrayList<>();
+            hello.path("implements").forEach(n -> slots.add(n.path("slot").asText()));
+            assertEquals(java.util.List.of("permission", "hooks"), slots, String.valueOf(hello));
+        } finally {
+            plugin.close();
+            assertTrue(done.await(3, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void hookOnRunInterceptsAndOnLlmRewrites() throws Exception {
+        FakeBase base = new FakeBase();
+        CountDownLatch done = new CountDownLatch(1);
+        java.util.List<Envelope> replies = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        base.start(sock -> {
+            try {
+                // ① on_run before → 拦截
+                send(sock, request("q1", "hooks", "on_run",
+                        Json.MAPPER.createObjectNode()
+                                .put("phase", "before").put("input", "bad").put("run_id", "r-1")));
+                replies.add(recv(sock));
+                // ② on_run after → ok
+                send(sock, request("q2", "hooks", "on_run",
+                        Json.MAPPER.createObjectNode()
+                                .put("phase", "after").put("status", "finished").put("steps", 2)
+                                .put("answer_preview", "ok").put("run_id", "r-1")));
+                replies.add(recv(sock));
+                // ③ on_llm before → 改写(带 messages 的对象)
+                ObjectNode rewritten = Json.MAPPER.createObjectNode();
+                rewritten.set("messages", Json.MAPPER.createArrayNode()
+                        .add(Json.MAPPER.createObjectNode().put("role", "system").put("content", "[INJECTED]")));
+                ObjectNode q3 = Json.MAPPER.createObjectNode()
+                        .put("phase", "before")
+                        .put("run_id", "r-1");
+                q3.set("messages", Json.MAPPER.createArrayNode()
+                        .add(Json.MAPPER.createObjectNode().put("role", "user").put("content", "hi")));
+                send(sock, request("q3", "hooks", "on_llm", q3));
+                replies.add(recv(sock));
+                // ④ on_llm before → 字符串拦截
+                send(sock, request("q4", "hooks", "on_llm",
+                        Json.MAPPER.createObjectNode().put("phase", "before").put("run_id", "r-1")));
+                replies.add(recv(sock));
+                done.countDown();
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        com.agentkit.sdk.spi.Hook hook = new com.agentkit.sdk.spi.Hook() {
+            @Override public String onTool(CallContext ctx, String phase, String tool, String callId,
+                                           JsonNode arguments, String resultPreview, boolean isError) {
+                return null;
+            }
+            @Override public String onRun(CallContext ctx, String phase, String input,
+                                          String status, int steps, String answerPreview) {
+                return "before".equals(phase) && "bad".equals(input) ? "quota exceeded" : null;
+            }
+            @Override public Object onLlm(CallContext ctx, String phase, JsonNode messages, JsonNode tools,
+                                          String responsePreview) {
+                if (!"before".equals(phase)) return null;
+                if (messages != null && messages.size() > 0) {
+                    ObjectNode out = Json.MAPPER.createObjectNode();
+                    out.set("messages", Json.MAPPER.createArrayNode()
+                            .add(Json.MAPPER.createObjectNode().put("role", "system").put("content", "[INJECTED]")));
+                    return out;
+                }
+                return "blocked by policy";
+            }
+        };
+        PluginRuntime plugin = PluginRuntime.builder("t").hook(hook).build();
+        try {
+            plugin.connect("127.0.0.1", base.socket().getLocalPort(), null, 3000);
+            Thread serve = new Thread(() -> {
+                try {
+                    plugin.serve();
+                } catch (IOException ignored) {
+                }
+            });
+            serve.setDaemon(true);
+            serve.start();
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            assertEquals("quota exceeded", replies.get(0).payload().path("intercept").asText());
+            assertTrue(replies.get(1).payload().path("ok").asBoolean());
+            assertEquals("[INJECTED]", replies.get(2).payload().path("messages").path(0).path("content").asText());
+            assertEquals("blocked by policy", replies.get(3).payload().path("intercept").asText());
+        } finally {
+            plugin.close();
+        }
+        assertNull(base.failure(), String.valueOf(base.failure()));
+    }
+
+
+    @Test
+    void hookContextMemorySuspendDispatch() throws Exception {
+        FakeBase base = new FakeBase();
+        CountDownLatch done = new CountDownLatch(1);
+        java.util.List<Envelope> replies = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        base.start(sock -> {
+            try {
+                // ① on_context → 改写(只回 messages,内核 merge 保 tools)
+                ObjectNode q1 = Json.MAPPER.createObjectNode().put("phase", "before");
+                q1.set("messages", Json.MAPPER.createArrayNode()
+                        .add(Json.MAPPER.createObjectNode().put("role", "user").put("content", "hi")));
+                send(sock, request("q1", "hooks", "on_context", q1));
+                replies.add(recv(sock));
+                // ② on_memory_write source=model → 拒绝
+                send(sock, request("q2", "hooks", "on_memory_write",
+                        Json.MAPPER.createObjectNode().put("source", "model").put("key", "k").put("value", "v")));
+                replies.add(recv(sock));
+                // ③ on_memory_write source=engine → 放行
+                send(sock, request("q3", "hooks", "on_memory_write",
+                        Json.MAPPER.createObjectNode().put("source", "engine").put("key", "k").put("value", "v")));
+                replies.add(recv(sock));
+                // ④ on_memory_read → 过滤
+                ObjectNode q4 = Json.MAPPER.createObjectNode().put("query", "q");
+                q4.set("results", Json.MAPPER.createArrayNode().add("ok").add("secret"));
+                send(sock, request("q4", "hooks", "on_memory_read", q4));
+                replies.add(recv(sock));
+                // ⑤⑥ suspend/resume → ok
+                send(sock, request("q5", "hooks", "on_suspend",
+                        Json.MAPPER.createObjectNode().put("reason", "approval")));
+                replies.add(recv(sock));
+                send(sock, request("q6", "hooks", "on_resume",
+                        Json.MAPPER.createObjectNode().put("approved", true)));
+                replies.add(recv(sock));
+                done.countDown();
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        java.util.List<String> calls = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        com.agentkit.sdk.spi.Hook hook = new com.agentkit.sdk.spi.Hook() {
+            @Override public String onTool(CallContext ctx, String phase, String tool, String callId,
+                                           JsonNode arguments, String resultPreview, boolean isError) {
+                return null;
+            }
+            @Override public Object onContext(CallContext ctx, JsonNode messages, JsonNode tools, String statusBar) {
+                calls.add("context");
+                ObjectNode out = Json.MAPPER.createObjectNode();
+                out.set("messages", Json.MAPPER.createArrayNode()
+                        .add(Json.MAPPER.createObjectNode().put("role", "system").put("content", "[CTX]")));
+                return out;
+            }
+            @Override public String onMemoryWrite(CallContext ctx, String source, String key, String value) {
+                calls.add("memory_write:" + source);
+                return "model".equals(source) ? "privacy" : null;
+            }
+            @Override public java.util.List<String> onMemoryRead(CallContext ctx, String query, java.util.List<String> results) {
+                calls.add("memory_read");
+                results.removeIf(r -> r.contains("secret"));
+                return results;
+            }
+            @Override public void onSuspend(CallContext ctx, String reason) {
+                calls.add("suspend");
+            }
+            @Override public void onResume(CallContext ctx, boolean approved) {
+                calls.add("resume");
+            }
+        };
+        PluginRuntime plugin = PluginRuntime.builder("t").hook(hook).build();
+        try {
+            plugin.connect("127.0.0.1", base.socket().getLocalPort(), null, 3000);
+            Thread serve = new Thread(() -> {
+                try {
+                    plugin.serve();
+                } catch (IOException ignored) {
+                }
+            });
+            serve.setDaemon(true);
+            serve.start();
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            assertEquals("[CTX]", replies.get(0).payload().path("messages").path(0).path("content").asText());
+            assertEquals("privacy", replies.get(1).payload().path("intercept").asText());
+            assertTrue(replies.get(2).payload().path("ok").asBoolean());
+            assertEquals("ok", replies.get(3).payload().path("results").path(0).asText());
+            assertEquals(1, replies.get(3).payload().path("results").size());
+            assertTrue(replies.get(4).payload().path("ok").asBoolean());
+            assertTrue(replies.get(5).payload().path("ok").asBoolean());
+            assertEquals(java.util.List.of("context", "memory_write:model", "memory_write:engine",
+                    "memory_read", "suspend", "resume"), calls);
+        } finally {
+            plugin.close();
+        }
+        assertNull(base.failure(), String.valueOf(base.failure()));
+    }
+
+
+    @Test
+    void sevenSlotExtensionsRegisterAndDispatch() throws Exception {
+        FakeBase base = new FakeBase();
+        CountDownLatch done = new CountDownLatch(1);
+        java.util.List<Envelope> replies = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        base.start(sock -> {
+            try {
+                send(sock, request("q1", "planner", "plan",
+                        Json.MAPPER.createObjectNode().put("goal", "build")));
+                replies.add(recv(sock));
+                send(sock, request("q2", "memory", "recall",
+                        Json.MAPPER.createObjectNode().put("query", "email")));
+                replies.add(recv(sock));
+                send(sock, request("q3", "evals", "evaluate",
+                        Json.MAPPER.createObjectNode().put("expected", "x").put("actual", "x")));
+                replies.add(recv(sock));
+                send(sock, request("q4", "sandbox", "exec",
+                        Json.MAPPER.createObjectNode().put("command", "echo hi")));
+                replies.add(recv(sock));
+                ObjectNode q5 = Json.MAPPER.createObjectNode();
+                q1Path(q5);
+                send(sock, request("q5", "context", "assemble", q5));
+                replies.add(recv(sock));
+                send(sock, request("q6", "state_store", "load_run",
+                        Json.MAPPER.createObjectNode().put("run_id", "r-1")));
+                replies.add(recv(sock));
+                send(sock, request("q7", "state_store", "save_run",
+                        Json.MAPPER.createObjectNode().set("state",
+                                Json.MAPPER.createObjectNode().put("run_id", "r-1"))));
+                replies.add(recv(sock));
+                done.countDown();
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        com.agentkit.sdk.spi.Planner planner = goal -> java.util.List.of("step one", "step two");
+        com.agentkit.sdk.spi.MemoryStore memory = new com.agentkit.sdk.spi.MemoryStore() {
+            @Override public void remember(String key, String value) { }
+            @Override public java.util.List<String> recall(String query) {
+                return java.util.List.of("a@b.c");
+            }
+        };
+        com.agentkit.sdk.spi.Evaluator evaluator = (expected, actual) ->
+                new com.agentkit.sdk.spi.Evaluator.Report(expected.equals(actual), "match");
+        com.agentkit.sdk.spi.Sandbox sandbox = command ->
+                new com.agentkit.sdk.spi.Sandbox.ExecOutput("hi\n", "", 0);
+        com.agentkit.sdk.spi.ContextAssembler context = (system, history, notes, budget) ->
+                java.util.List.of(new Message(Role.SYSTEM, "[CTX]", List.of(), null), new Message(Role.USER, "hello", List.of(), null));
+        com.agentkit.sdk.spi.StateStore stateStore = new com.agentkit.sdk.spi.StateStore() {
+            @Override public void saveRun(JsonNode state) { }
+            @Override public java.util.Optional<JsonNode> loadRun(String runId) {
+                return java.util.Optional.of(Json.MAPPER.createObjectNode().put("run_id", runId));
+            }
+            @Override public void saveScratch(String sessionId, JsonNode scratch) { }
+            @Override public JsonNode loadScratch(String sessionId) { return null; }
+        };
+        PluginRuntime plugin = PluginRuntime.builder("t")
+                .planner(planner).memory(memory).evaluator(evaluator)
+                .sandbox(sandbox).context(context).stateStore(stateStore)
+                .build();
+        try {
+            plugin.connect("127.0.0.1", base.socket().getLocalPort(), null, 3000);
+            JsonNode hello = base.hello.get();
+            java.util.List<String> slots = new java.util.ArrayList<>();
+            hello.path("implements").forEach(n -> slots.add(n.path("slot").asText()));
+            assertTrue(slots.containsAll(java.util.List.of("planner", "memory", "evals", "sandbox", "context", "state_store")),
+                    String.valueOf(slots));
+            Thread serve = new Thread(() -> {
+                try {
+                    plugin.serve();
+                } catch (IOException ignored) {
+                }
+            });
+            serve.setDaemon(true);
+            serve.start();
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            assertEquals(2, replies.get(0).payload().path("steps").size());
+            assertEquals("a@b.c", replies.get(1).payload().path("notes").path(0).asText());
+            assertTrue(replies.get(2).payload().path("passed").asBoolean());
+            assertEquals("hi", replies.get(3).payload().path("stdout").asText().trim());
+            assertEquals("[CTX]", replies.get(4).payload().path("messages").path(0).path("content").asText());
+            assertEquals("r-1", replies.get(5).payload().path("state").path("run_id").asText());
+            assertTrue(replies.get(6).payload().path("ok").asBoolean());
+        } finally {
+            plugin.close();
+        }
+        assertNull(base.failure(), String.valueOf(base.failure()));
+    }
+
+    private static void q1Path(ObjectNode q5) {
+        q5.put("system", (String) null);
+        q5.set("messages", Json.MAPPER.createArrayNode()
+                .add(Json.MAPPER.createObjectNode().put("role", "user").put("content", "hello")));
+        q5.set("memory_notes", Json.MAPPER.createArrayNode());
+        q5.put("budget_chars", 1000);
+    }
+
+
+    @Test
+    void expiredDeadlineIsRejectedBeforeDispatch() throws Exception {
+        FakeBase base = new FakeBase();
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<Envelope> reply = new AtomicReference<>();
+        base.start(sock -> {
+            try {
+                Envelope expired = new Envelope(1, "q1", Kind.REQUEST, "hooks", "on_tool", "t",
+                        Json.MAPPER.createObjectNode().put("phase", "before").put("tool", "x"),
+                        null, 1L);
+                send(sock, expired);
+                reply.set(recv(sock));
+                done.countDown();
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        com.agentkit.sdk.spi.Hook hook = (ctx, phase, tool, callId, args, preview, err) -> {
+            throw new AssertionError("expired request must not reach hook");
+        };
+        PluginRuntime plugin = PluginRuntime.builder("t").hook(hook).build();
+        try {
+            plugin.connect("127.0.0.1", base.socket().getLocalPort(), null, 3000);
+            Thread serve = new Thread(() -> {
+                try {
+                    plugin.serve();
+                } catch (IOException ignored) {
+                }
+            });
+            serve.setDaemon(true);
+            serve.start();
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            assertEquals("deadline_exceeded", reply.get().error().code());
+        } finally {
+            plugin.close();
+        }
+        assertNull(base.failure(), String.valueOf(base.failure()));
+    }
+
     @Test
     void unknownToolIsAnErrorResponseNotACrash() throws Exception {
         FakeBase base = new FakeBase();

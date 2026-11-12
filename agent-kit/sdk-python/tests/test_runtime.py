@@ -491,3 +491,19 @@ class PermissionHookPipelineTest(unittest.TestCase):
         self.assertTrue(r8.payload["ok"])
         self.assertEqual(calls[:4], ["planner", "recall", "evals", "sandbox"])
         self.assertIn("tracer:llm", calls)
+
+    def test_expired_deadline_is_rejected_before_dispatch(self):
+        """内核请求帧带绝对 deadline_ms：已过期时插件直接拒绝，不开始工作。"""
+        from agentkit.spi import Hook
+
+        class H(Hook):
+            def on_tool(self, ctx, phase, tool, call_id, arguments=None,
+                        result_preview="", is_error=False):
+                raise AssertionError("expired request must not reach dispatch logic")
+
+        plugin = PluginRuntime("t", hooks=[H()])
+        env = request_frame("q1", "hooks", "on_tool",
+                            {"phase": "before", "tool": "x", "call_id": "c"})
+        env.deadline_ms = 1  # 1970 年，必然过期
+        reply = plugin._dispatch(env, CallContext("t", "r", ""))
+        self.assertEqual(reply.error.code, "deadline_exceeded")

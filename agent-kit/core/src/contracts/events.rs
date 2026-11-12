@@ -13,6 +13,10 @@ pub enum Event {
     TodoUpdated { run_id: String, pending: usize, in_progress: usize, done: usize },
     /// 反思评审门一轮的结果：passed 为真表示 critic 认可（以 PASS 开头）。
     ReviewLooped { run_id: String, revision: u32, passed: bool },
+    /// profile.eval 的自动评测结果（流水线/回归门消费）；answer_preview 便于失败排查。
+    EvalCompleted { run_id: String, passed: bool, detail: String, answer_preview: String },
+    /// 异步 delegate 已启动（handle 供 delegate_result 轮询）。
+    DelegateStarted { run_id: String, handle: String, profile: String },
     /// 模型调用的 token 用量（成本追踪）。
     LlmUsage { run_id: String, step: u32, total_tokens: u64, duration_ms: u64 },
     LlmResponded { run_id: String, step: u32, text: String, tool_calls: usize },

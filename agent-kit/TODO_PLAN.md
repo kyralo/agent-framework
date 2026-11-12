@@ -5,6 +5,17 @@
 
 ---
 
+## 测试基线（对账口径）
+
+| 目标 | 数量 | 命令 |
+|---|---|---|
+| Rust | 234 个 `#[test]`（src 100 + tests 134；其中 5 个 bench 默认 ignored，实跑 229） | `cd core && cargo test` |
+| Python SDK | 24 | `cd sdk-python && python -m unittest discover -s tests` |
+| TypeScript SDK | 23 | `cd sdk-typescript && npm test` |
+| Java SDK | 33 | `cd sdk-java && mvn test` |
+
+> 此前口头/文档自述的“177”是旧快照；以本表与 CI 实际输出为准（CI：`.github/workflows/ci.yml`）。
+
 ## 已完成的能力基线
 
 ### 引擎机制（26 项）

@@ -40,6 +40,11 @@
 | `review.critic` | 无 | 评审门:critic profile 名 |
 | `review.max_revisions` | 2 | 修订次数硬顶 |
 | `compression` | breadth | 任务相关性:breadth/depth/inspiration |
+| `eval.expect` | 无 | 运行结束自动评测的期望值（内置 evaluator 前缀规则 + `judge:` LLM-as-judge） |
+| `eval.require_pass` | false | 为 true 时评测未通过会使该 run 失败（流水线回归门） |
+| `llm` | 无 | 该 profile 的模型（llm 槽位带 `model` 标签的扩展名，或 "builtin"）；未声明用全局主模型。`"builtin"` 是保留名——显式选内置 echo 模型；llm 扩展的 `model` 标签不得使用它（validate 直接拒绝，否则该扩展永远选不中） |
+| `eval.expect` | 无 | 运行结束自动评测的期望值（内置 evaluator 前缀规则） |
+| `eval.require_pass` | false | 为 true 时评测未通过会使该 run 失败（流水线回归门） |
 
 ## llm 降级链(fallback_to)
 
@@ -83,7 +88,24 @@ deny = ["..."]
 | `state_store` | foundation | in_memory(默认)/file/**sqlite** | 否 |
 | `sandbox` | foundation | deny(默认)/local | 是 |
 
-模块通用字段:`enabled`(默认 true)、`builtin`(选内置实现)、`extensions`(扩展注册:插件名+mode+`required`+`fallback`)。context 槽位额外支持 `summarizer`(`echo` 默认/`llm`——layered 内置的摘要器选择,其余槽位填了报错)。`summarizer: "llm"` 把压缩交给当前模型层(调用计入 LlmUsage 事件与 metrics;echo 内置模型下摘要无压缩价值,接真实模型层后使用)。
+模块通用字段:`enabled`(默认 true)、`builtin`(选内置实现)、`extensions`(扩展注册:插件名+mode+`required`+`fallback`)、`config`(内置实现私有配置)。context 槽位额外支持 `summarizer`(`echo` 默认/`llm`——layered 内置的摘要器选择,其余槽位填了报错)。`summarizer: "llm"` 把压缩交给当前模型层(调用计入 LlmUsage 事件与 metrics;echo 内置模型下摘要无压缩价值,接真实模型层后使用)。
+
+### tools.builtin = "mcp"
+
+```toml
+[layers.capability.tools]
+builtin = "mcp"
+
+[layers.capability.tools.config]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-everything"]
+default_side_effect = "write"          # read/write/dangerous；默认 write
+side_effects = { search = "read" }     # 按发现的工具名覆盖
+```
+
+MCP server 经 stdio 启动并完成 initialize/tools/list；发现工具按 `side_effects` 覆盖或
+`default_side_effect` 分级（写类会走审批）。连接为多路复用（读线程按 JSON-RPC id 分发），
+多个工具调用可同时在途。
 
 ## 环境变量
 

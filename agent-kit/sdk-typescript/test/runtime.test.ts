@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  CallContext, DeltaEmitter, Envelope, FrameReader, LlmProvider, LlmRequest,
-  LlmResponse, Message, PluginRuntime, Tool, ToolResult, ToolSpec,
+  CallContext, DeltaEmitter, Envelope, FrameReader, Hook, LlmProvider, LlmRequest,
+  LlmResponse, Message, PluginRuntime, Tool, ToolResult, ToolSpec, Verdict,
   assistant, encodeFrame, toolOk,
 } from "../src";
 
@@ -58,6 +58,7 @@ function withFakeBase(body: (fs: FrameSock, hello: any) => Promise<void>): Promi
   return new Promise((resolveServer) => {
     const server = net.createServer();
     let helloPayload: any = null;
+    server.unref(); // 测试结束不因挂着的监听 socket 阻止进程退出
     server.listen(0, "127.0.0.1", () => {
       const port = (server.address() as net.AddressInfo).port;
       server.once("connection", (sock) => {
@@ -284,4 +285,249 @@ test("incremental history is rebuilt transparently", async () => {
   assert.equal(providerSaw[0].length, 3, "定义性全量原样到达");
   assert.equal(providerSaw[1].length, 4, "增量后缀拼在缓存基准之后");
   assert.equal(providerSaw[1][3].role, "tool");
+});
+
+// ---------------------------------------------------------------- permission / hooks 经管线
+
+test("handshake advertises permission and hooks slots", async () => {
+  const permission = { check: () => Verdict.allow() };
+  const hook: Hook = { onTool: () => null };
+  const base = await withFakeBase(async () => {
+    await sleep(200);
+  });
+  const plugin = new PluginRuntime({ name: "t", permission, hooks: [hook] });
+  await plugin.connect("127.0.0.1", base.port, undefined, 3000);
+  try {
+    const slots = base.hello().implements.map((i: any) => i.slot);
+    assert.deepEqual(slots, ["permission", "hooks"]);
+  } finally {
+    plugin.close();
+    base.close();
+  }
+});
+
+test("permission.check dispatch returns the verdict", async () => {
+  const permission = {
+    check: (_ctx: CallContext, tool: string, sideEffect: string) => {
+      assert.equal(tool, "file_write");
+      assert.equal(sideEffect, "write");
+      return Verdict.ask("needs approval");
+    },
+  };
+  const base = await withFakeBase(async (fs) => {
+    plugin.serve();
+    send(fs, requestFrame("q1", "permission", "check",
+      { tool: "file_write", side_effect: "write", args: {}, roles: [] }));
+    const reply = (await nextFrame(fs)) as Envelope;
+    assert.equal(reply.kind, "response");
+    assert.equal((reply.payload as any).decision, "ask");
+    assert.equal((reply.payload as any).reason, "needs approval");
+  });
+  const plugin = new PluginRuntime({ name: "t", permission });
+  await plugin.connect("127.0.0.1", base.port, undefined, 3000);
+  await sleep(100);
+  plugin.close();
+  base.close();
+});
+
+test("hook before_tool intercepts and after_tool acks", async () => {
+  const seen: string[] = [];
+  const hook: Hook = {
+    onTool: (_ctx: CallContext, phase: "before" | "after", tool: string) => {
+      seen.push(`${phase}:${tool}`);
+      return phase === "before" ? "blocked by policy" : null;
+    },
+  };
+  const base = await withFakeBase(async (fs) => {
+    plugin.serve();
+    send(fs, requestFrame("q1", "hooks", "on_tool",
+      { phase: "before", tool: "shout", call_id: "c1", arguments: {}, is_error: false }));
+    const r1 = (await nextFrame(fs)) as Envelope;
+    assert.equal((r1.payload as any).intercept, "blocked by policy");
+    send(fs, requestFrame("q2", "hooks", "on_tool",
+      { phase: "after", tool: "shout", call_id: "c1", content_preview: "hi", is_error: false }));
+    const r2 = (await nextFrame(fs)) as Envelope;
+    assert.equal((r2.payload as any).ok, true);
+  });
+  const plugin = new PluginRuntime({ name: "t", hooks: [hook] });
+  await plugin.connect("127.0.0.1", base.port, undefined, 3000);
+  await sleep(100);
+  assert.deepEqual(seen, ["before:shout", "after:shout"]);
+  plugin.close();
+  base.close();
+});
+
+test("hook on_run intercepts and on_llm rewrites", async () => {
+  const hook: Hook = {
+    onTool: () => null,
+    onRun: (_ctx: CallContext, phase: "before" | "after", input?: string) => (phase === "before" && input === "bad" ? "quota exceeded" : null),
+    onLlm: (_ctx: CallContext, phase: "before" | "after", messages?: unknown) =>
+      phase === "before"
+        ? { messages: [{ role: "system", content: "[INJECTED]" }, ...(messages as unknown[])] }
+        : null,
+  };
+  const base = await withFakeBase(async (fs) => {
+    plugin.serve();
+    send(fs, requestFrame("q1", "hooks", "on_run",
+      { phase: "before", input: "bad" }));
+    const r1 = (await nextFrame(fs)) as Envelope;
+    assert.equal((r1.payload as any).intercept, "quota exceeded");
+
+    send(fs, requestFrame("q2", "hooks", "on_run",
+      { phase: "after", status: "finished", steps: 2, answer_preview: "ok" }));
+    const r2 = (await nextFrame(fs)) as Envelope;
+    assert.equal((r2.payload as any).ok, true);
+
+    send(fs, requestFrame("q3", "hooks", "on_llm",
+      { phase: "before", messages: [{ role: "user", content: "hi" }], tools: [] }));
+    const r3 = (await nextFrame(fs)) as Envelope;
+    const msgs = (r3.payload as any).messages;
+    assert.equal(msgs[0].content, "[INJECTED]");
+    assert.equal(msgs.length, 2);
+  });
+  const plugin = new PluginRuntime({ name: "t", hooks: [hook] });
+  await plugin.connect("127.0.0.1", base.port, undefined, 3000);
+  await sleep(100);
+  plugin.close();
+  base.close();
+});
+
+test("hook on_context / on_memory_* / on_suspend / on_resume dispatch", async () => {
+  const calls: string[] = [];
+  const hook: Hook = {
+    onTool: () => null,
+    onContext: (_ctx, messages) => {
+      calls.push("context");
+      return { messages: [{ role: "system", content: "[CTX]" }, ...(messages as unknown[])] };
+    },
+    onMemoryWrite: (_ctx, source) => {
+      calls.push(`memory_write:${source}`);
+      return source === "model" ? "privacy" : null;
+    },
+    onMemoryRead: (_ctx, _query, results) => {
+      calls.push("memory_read");
+      return (results ?? []).filter((r) => !String(r).includes("secret"));
+    },
+    onSuspend: () => calls.push("suspend"),
+    onResume: () => calls.push("resume"),
+  };
+  const base = await withFakeBase(async (fs) => {
+    plugin.serve();
+    send(fs, requestFrame("q1", "hooks", "on_context",
+      { phase: "before", messages: [{ role: "user", content: "hi" }], tools: [] }));
+    const r1 = (await nextFrame(fs)) as Envelope;
+    const m1 = (r1.payload as any).messages;
+    assert.equal(m1[0].content, "[CTX]");
+    assert.equal(m1.length, 2);
+
+    send(fs, requestFrame("q2", "hooks", "on_memory_write", { source: "model", key: "k", value: "v" }));
+    const r2 = (await nextFrame(fs)) as Envelope;
+    assert.equal((r2.payload as any).intercept, "privacy");
+
+    send(fs, requestFrame("q3", "hooks", "on_memory_write", { source: "engine", key: "k", value: "v" }));
+    const r3 = (await nextFrame(fs)) as Envelope;
+    assert.equal((r3.payload as any).ok, true);
+
+    send(fs, requestFrame("q4", "hooks", "on_memory_read", { query: "q", results: ["ok", "secret"] }));
+    const r4 = (await nextFrame(fs)) as Envelope;
+    assert.deepEqual((r4.payload as any).results, ["ok"]);
+
+    send(fs, requestFrame("q5", "hooks", "on_suspend", { reason: "approval" }));
+    const r5 = (await nextFrame(fs)) as Envelope;
+    assert.equal((r5.payload as any).ok, true);
+
+    send(fs, requestFrame("q6", "hooks", "on_resume", { approved: true }));
+    const r6 = (await nextFrame(fs)) as Envelope;
+    assert.equal((r6.payload as any).ok, true);
+  });
+  const plugin = new PluginRuntime({ name: "t", hooks: [hook] });
+  await plugin.connect("127.0.0.1", base.port, undefined, 3000);
+  await sleep(100);
+  assert.deepEqual(calls, ["context", "memory_write:model", "memory_write:engine", "memory_read", "suspend", "resume"]);
+  plugin.close();
+  base.close();
+});
+
+test("seven slot extensions register and dispatch", async () => {
+  const calls: string[] = [];
+  const base = await withFakeBase(async (fs) => {
+    plugin.serve();
+    send(fs, requestFrame("q1", "planner", "plan", { goal: "build" }));
+    const r1 = (await nextFrame(fs)) as Envelope;
+    assert.deepEqual((r1.payload as any).steps, ["step one", "step two"]);
+
+    send(fs, requestFrame("q2", "memory", "recall", { query: "email" }));
+    const r2 = (await nextFrame(fs)) as Envelope;
+    assert.deepEqual((r2.payload as any).notes, ["a@b.c"]);
+
+    send(fs, requestFrame("q3", "evals", "evaluate", { expected: "x", actual: "x" }));
+    const r3 = (await nextFrame(fs)) as Envelope;
+    assert.equal((r3.payload as any).passed, true);
+
+    send(fs, requestFrame("q4", "sandbox", "exec", { command: "echo hi" }));
+    const r4 = (await nextFrame(fs)) as Envelope;
+    assert.equal((r4.payload as any).stdout, "hi\n");
+
+    send(fs, requestFrame("q5", "context", "assemble",
+      { system: null, messages: [{ role: "user", content: "hi" }], memory_notes: [], budget_chars: 100 }));
+    const r5 = (await nextFrame(fs)) as Envelope;
+    assert.equal((r5.payload as any).messages[0].content, "[CTX]");
+
+    send(fs, requestFrame("q6", "state_store", "load_run", { run_id: "r-1" }));
+    const r6 = (await nextFrame(fs)) as Envelope;
+    assert.equal((r6.payload as any).state.run_id, "r-1");
+
+    send(fs, requestFrame("q7", "state_store", "save_run", { state: { run_id: "r-1" } }));
+    const r7 = (await nextFrame(fs)) as Envelope;
+    assert.equal((r7.payload as any).ok, true);
+
+    send(fs, requestFrame("q8", "tracer", "span", { name: "llm", detail: "d" }));
+    const r8 = (await nextFrame(fs)) as Envelope;
+    assert.equal((r8.payload as any).ok, true);
+  });
+  const plugin = new PluginRuntime({
+    name: "t",
+    planner: { plan: (goal) => { calls.push(`planner:${goal}`); return ["step one", "step two"]; } },
+    memory: {
+      remember: () => calls.push("memory"),
+      recall: () => { calls.push("recall"); return ["a@b.c"]; },
+    },
+    evaluator: { evaluate: (e, a) => { calls.push("evals"); return { passed: e === a, detail: "match" }; } },
+    sandbox: { exec: () => { calls.push("sandbox"); return { stdout: "hi\n", stderr: "", exit_code: 0 }; } },
+    context: { assemble: (_s, history) => { calls.push("context"); return [{ role: "system", content: "[CTX]" }, ...(history as unknown[])]; } },
+    stateStore: {
+      saveRun: () => calls.push("save_run"),
+      loadRun: (runId) => ({ run_id: runId }),
+      saveScratch: () => calls.push("save_scratch"),
+      loadScratch: () => null,
+    },
+    tracer: { span: (_c, name) => calls.push(`tracer:${name}`) },
+  });
+  await plugin.connect("127.0.0.1", base.port, undefined, 3000);
+  await sleep(100);
+  const slots = base.hello().implements.map((i: any) => i.slot);
+  for (const expected of ["planner", "memory", "evals", "sandbox", "context", "state_store", "tracer"]) {
+    assert.ok(slots.includes(expected), `握手应声明 ${expected}: ${slots}`);
+  }
+  assert.deepEqual(calls.slice(0, 4), ["planner:build", "recall", "evals", "sandbox"]);
+  assert.ok(calls.includes("context") && calls.includes("tracer:llm"));
+  plugin.close();
+  base.close();
+});
+
+test("expired deadline is rejected before dispatch", async () => {
+  const base = await withFakeBase(async (fs) => {
+    plugin.serve();
+    const req = requestFrame("q1", "hooks", "on_tool",
+      { phase: "before", tool: "x", call_id: "c" });
+    req.deadline_ms = 1;
+    send(fs, req);
+    const reply = (await nextFrame(fs)) as Envelope;
+    assert.equal((reply.error as any)?.code, "deadline_exceeded");
+  });
+  const plugin = new PluginRuntime({ name: "t", hooks: [{ onTool: () => null }] });
+  await plugin.connect("127.0.0.1", base.port, undefined, 3000);
+  await sleep(100);
+  plugin.close();
+  base.close();
 });
