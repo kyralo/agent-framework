@@ -19,7 +19,7 @@
 ## 增量历史（remote.rs LlmProvider）
 
 - 插件声明 `incremental_history` 能力后启用：首次发**定义性全量**（带 `history_base {id, count, defining}`）；此后只发**后缀**（带 `history_base {id, count}`，id 为基准线）。
-- 缓存未命中 → 一次全量重发兜底；provider 返回历史缺失错误 → 同样兜底。
+- 缓存未命中 → 一次全量重发兜底；插件返回 `history_miss` → 同样兜底并重建基准线。
 - 并行子运行各持自己的历史线（`parallel_children_keep_their_own_history_lines` 测试锚定）。
 
 ## 槽位代理语义（remote.rs）

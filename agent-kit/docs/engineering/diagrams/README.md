@@ -13,7 +13,9 @@
 cd docs/engineering/diagrams
 archify render architecture system-architecture.architecture.json system-architecture.html --quality standard
 archify render dataflow eval-dataflow.dataflow.json eval-dataflow.html --quality standard
-# SVG 由 HTML 内嵌 svg + 页内样式提取（见仓库过程文档）
+python3 extract-svg.py system-architecture.html system-architecture.svg   # 内嵌 svg + 页内样式 → 静态 SVG
+python3 extract-svg.py eval-dataflow.html eval-dataflow.svg
+# 人工核对：chrome --headless --screenshot=out.png --window-size=1440,900 file://$PWD/<html|svg>
 ```
 
 ## 仓库其他图

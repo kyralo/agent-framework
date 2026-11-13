@@ -155,27 +155,31 @@ fn documented_event_count_matches_source() {
             if line.starts_with("```") {
                 continue;
             }
-            // 只认 "N 种"（紧跟"种"字）的事件数声明——其余数字（端口/测试数/上限）不受约束
+            // 只认**事件数声明**的两种形态（其余数字——端口/测试数/上限/格式数——不受约束）：
+            //   "N 种（结构化）事件"   数字后紧跟"种"，且其后 12 字符内出现"事件"
+            //   "事件（N 种）"         数字前 8 字符内出现"事件（"
             let mut rest = line;
-            let mut col = 0usize;
             while let Some(pos) = rest.find(|c: char| c.is_ascii_digit()) {
                 let digits: String = rest[pos..].chars().take_while(|c| c.is_ascii_digit()).collect();
                 let after = &rest[pos + digits.len()..];
-                if after.trim_start().starts_with("种") {
+                let before = &rest[..pos];
+                let after_trim = after.trim_start();
+                let is_event_count = (after_trim.starts_with("种")
+                    && after_trim[..after_trim.len().min(12)].contains("事件"))
+                    || before.ends_with("事件（");
+                if is_event_count {
                     let n: usize = digits.parse().expect("digits");
                     assert_eq!(
                         n, count,
-                        "{}:{} 声明 {} 种，但 events.rs 实际有 {} 个事件变体——事件增减必须同步文档",
+                        "{}:{} 声明 {} 种事件，但 events.rs 实际有 {} 个变体——事件增减必须同步文档",
                         file.display(),
                         li + 1,
                         n,
                         count
                     );
                 }
-                col += pos + digits.len();
-                rest = &rest[pos + digits.len()..];
+                rest = after;
             }
-            let _ = col;
         }
     }
 }

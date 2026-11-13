@@ -10,7 +10,7 @@
 - 每 profile 模型路由（`profile.llm` 命名模型，装配期回退显式 WARNING）
 - 评测三层一语义（运行门 / eval CLI / SDK evaluate，`judge:` LLM-as-judge）
 - 可观测：15 种结构化事件、inspect 回放、attribute 归因、Prometheus 指标
-- 工程质量：Rust 234 测试（实跑 229 + 5 bench ignored）、Python 25 / TS 24 / Java 34，clippy 双 feature 组合门禁，文档契约测试
+- 工程质量：Rust 235 测试（`--all-features` 实跑 230 + 5 bench ignored）、Python 25 / TS 24 / Java 34，clippy 双 feature 组合门禁，文档契约测试（含事件数断言）
 
 ## 近期（P1，需求触发即启动）
 

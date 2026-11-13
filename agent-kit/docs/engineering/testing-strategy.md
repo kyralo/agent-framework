@@ -10,6 +10,7 @@
 | 集成（engine） | `core/tests/engine_it.rs` | 79 | 状态机/委派/取消/黑板/模型路由/沙箱引述/挂起恢复 |
 | 集成（管线） | `core/tests/pipeline_it.rs` | 27 | 多路复用/增量历史/超时/幂等/流式/熔断 |
 | MCP | `core/tests/mcp_it.rs` | 2 | Python fake MCP server（配置/side_effect/并发） |
+| 控制通道 | `core/tests/control_it.rs` | 10 | run/resume/status/scratch/shutdown 端到端 |
 | 文档契约 | `core/tests/docs_it.rs` | 7 | 命令存在/链接可解析/槽位表一致/事件数一致 |
 | eval | `core/tests/eval_it.rs` | 4 | CLI 判分/任务集口径 |
 | 环境相关 | `core/tests/env_it.rs` | 1 | 依赖 env 的用例（隔离防串扰） |

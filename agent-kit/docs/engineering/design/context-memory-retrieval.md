@@ -29,7 +29,7 @@
 `retrieval_add` / `retrieval_search` 内置工具 + sqlite 持久化（`AGENT_KIT_STATE_DIR` 下）：
 
 - **分块**：`chunk_text` 按句子边界切（中文标点 `。！？；` 与英文 `!?;` 同等对待），`MAX_CHUNK=500` / `MIN_CHUNK=200`，短块向后合并（不超过 MAX_CHUNK）。
-- **打分**：TF 向量 + 余弦相似度（无外部 embedding 依赖），阈值 0.01，按分排序取 top-k（`max_results` 缺省 50）。
+- **打分**：TF 向量 + 余弦相似度（无外部 embedding 依赖），阈值 0.01，按分排序取 top-k——参数名 `top_k`，缺省 5、上限 20。
 - 结果带 source 与分数返回给模型。
 
 ## 用户记忆（engine/memory/，`AGENT_KIT_MEMORY=on`）
@@ -40,7 +40,7 @@
 
 ## 经验沉淀（experience.rs）
 
-`experience_text(state)` 判断一次 run 是否值得沉淀：只有 `Finished` 的运行产出经验文本（失败不沉淀），打 `experience` 标签存入记忆系统——下次 recall 注入上下文。中文输入不 panic（测试锚定）。
+`should_memorialize(state)` 判断是否值得沉淀：**Finished 且路径非平凡**（步数 > 1 或用过工具——一步直达没有经验价值）；满足则 `experience_text` 生成条目（EnhancedNote 格式，`tags: ["experience"]`）存入记忆系统——下次 recall 注入上下文。中文输入不 panic（测试锚定）。
 
 ## 与预算的联动
 
