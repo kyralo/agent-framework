@@ -9,10 +9,10 @@
 
 | 目标 | 数量 | 命令 |
 |---|---|---|
-| Rust | 239 个 `#[test]`（src 102 + tests 137；其中 5 个 bench 默认 ignored，实跑 234；debug 构建 + `test-hooks` feature，默认 features/release 少 1 个钩子用例） | `cd core && cargo test --all-features` |
-| Python SDK | 25 | `cd sdk-python && python -m unittest discover -s tests` |
-| TypeScript SDK | 24 | `cd sdk-typescript && npm test` |
-| Java SDK | 34 | `cd sdk-java && mvn test` |
+| Rust | 242 个 `#[test]`（src 102 + tests 140；其中 5 个 bench 默认 ignored，实跑 237；debug 构建 + `test-hooks` feature，默认 features/release 少 1 个钩子用例） | `cd core && cargo test --all-features` |
+| Python SDK | 26 | `cd sdk-python && python -m unittest discover -s tests` |
+| TypeScript SDK | 25 | `cd sdk-typescript && npm test` |
+| Java SDK | 35 | `cd sdk-java && mvn test` |
 
 > 此前口头/文档自述的“177”是旧快照；以本表与 CI 实际输出为准（CI：`.github/workflows/ci.yml`）。
 

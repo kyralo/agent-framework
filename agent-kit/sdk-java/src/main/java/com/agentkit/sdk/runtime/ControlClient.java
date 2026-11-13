@@ -86,6 +86,11 @@ public final class ControlClient implements AutoCloseable {
     }
 
     /** 健康检查：返回基座状态。 */
+    /** 列举基座内全部活跃运行（running/suspended）。 */
+    public synchronized JsonNode listRuns() throws IOException {
+        return call("list_runs", Json.MAPPER.createObjectNode()).payload();
+    }
+
     public synchronized JsonNode status() throws IOException {
         return call("status", Json.MAPPER.createObjectNode()).payload();
     }

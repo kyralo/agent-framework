@@ -25,8 +25,8 @@
 
 | 项 | 说明 |
 |---|---|
-| 运行注册表通用化 | 列举活跃运行、按 run_id 寻址（现注册表只记 child_run_id） |
-| delegate_to（对已运行实例的对话往返） | 现有 delegate 每次新起子运行；delegate_to 复用会话往返 |
+| ~~运行注册表通用化~~ ✅ 已落地 | engine `RunRegistry` + 控制面 `agent.list_runs` + 三语言 SDK `listRuns()`；挂起运行保留可寻址 |
+| ~~delegate_to~~ ✅ 对话往返已落地 | 收件箱自动投递：`team_note_write to=<run_id>` 在目标下一组装周期注入 `[inbox]` 消息（消费即清除），目标经黑板回复；专用 delegate_to 工具按需再加 |
 | 对等通信（非父子 agent 间通道） | 黑板 + 收件箱之外的低延迟点对点 |
 | 跨 agent 预算再协商 | 父运行动态给子运行追加/回收预算 |
 

@@ -81,6 +81,24 @@ class ControlClientTest(unittest.TestCase):
             client.close()
             base.done.wait(3)
 
+    def test_list_runs_returns_payload(self):
+        base = FakeControlBase()
+        base.start(lambda req: Envelope.response(req.id, "", {
+            "runs": [{"run_id": "r-1", "profile": "default", "depth": 0,
+                      "parent_run_id": None, "session_id": "s-1",
+                      "status": "running", "steps": 3}],
+        }))
+        client = ControlClient.connect("127.0.0.1", base.port, None)
+        try:
+            runs = client.list_runs()
+            self.assertEqual(len(base.requests), 1)
+            self.assertEqual((base.requests[0].slot, base.requests[0].method), ("agent", "list_runs"))
+            self.assertEqual(runs["runs"][0]["run_id"], "r-1")
+            self.assertEqual(runs["runs"][0]["status"], "running")
+        finally:
+            client.close()
+            base.done.wait(3)
+
     def test_error_response_maps_to_exception(self):
         base = FakeControlBase()
         base.start(lambda req: Envelope.failure(req.id, "", "bad_request", "input is required"))

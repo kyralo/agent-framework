@@ -2118,6 +2118,111 @@ fn sandbox_workdir_config_confines_file_tools() {
 }
 
 #[test]
+fn run_registry_lists_active_runs_and_removes_finished() {
+    // 运行注册表通用化：根/异步子运行在活跃列表可见（depth/parent/status），
+    // 终态摘除——多 Agent 寻址（list_runs）的前提。
+    let _serial = ASYNC_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let latch = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "profiles":{"default":{"max_steps":16},"sub":{"llm":"sub","max_steps":16}},
+            "layers":{"capability":{"llm":{"extensions":[
+                {"plugin":"main","mode":"replace"},
+                {"plugin":"other","mode":"replace","model":"sub"}]}}}}"#).unwrap();
+    let mut rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("a1", "delegate", json!({"profile":"sub","input":"child work","async":true}))]),
+        Message::assistant_tool_calls(vec![call("a2", "latch_open", json!({}))]),
+        Message::assistant_tool_calls(vec![call("a3", "delegate_result", json!({"handle":"d-1"}))]),
+        Message::assistant("done"),
+    ]);
+    rt.llm_models.insert("sub".into(), Script::new(vec![
+        Message::assistant_tool_calls(vec![call("s1", "latch_wait", json!({}))]),
+        Message::assistant("child answer"),
+    ]));
+    rt.tools.register(Arc::new(NamedLatch { name: "latch_wait".into(), state: latch.clone(), open: false, timed_out: Arc::new(std::sync::atomic::AtomicBool::new(false)) })).unwrap();
+    rt.tools.register(Arc::new(NamedLatch { name: "latch_open".into(), state: latch.clone(), open: true, timed_out: Arc::new(std::sync::atomic::AtomicBool::new(false)) })).unwrap();
+
+    let st = rt.run("registry test").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+    let results: Vec<String> = st.messages.iter().filter(|m| m.tool_call_id.is_some()).map(|m| m.content.clone()).collect();
+    let child_run_id = results.iter()
+        .find_map(|c| {
+            let i = c.find("child_run_id=")?;
+            let rest = &c[i + "child_run_id=".len()..];
+            let end = rest.find(|ch: char| ch.is_whitespace() || ch == ')' || ch == ',').unwrap_or(rest.len());
+            Some(rest[..end].to_string())
+        })
+        .expect("finished 轮询应含 child_run_id");
+    // 终态摘除：根与子都完成后活跃列表为空
+    assert!(rt.run_registry.list().is_empty(), "终态后不应有活跃运行: {:?}", rt.run_registry.list());
+    // 子运行曾以 running 状态入册（由 handle→child_run_id 关系验证轮询口径）
+    assert!(child_run_id.starts_with("r-"), "{child_run_id}");
+    let _ = latch; //闩锁已被消费
+}
+
+#[test]
+fn inbox_messages_auto_inject_into_running_context() {
+    // 收件箱自动投递闭环：team_note_write to=<活跃 run_id> → 目标下一个组装周期
+    // 以 [inbox] 消息进入历史（消费即清除）→ 目标经黑板回复 → 发送者收件箱可读。
+    // 这就是"对已运行实例的对话往返"——不引入新工具，黑板原语即接口。
+    let latch = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "profiles":{"default":{"max_steps":16}}}"#).unwrap();
+    let mut rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("a1", "latch_wait", json!({}))]),
+        // 唤醒后模型看到注入的 [inbox] 消息，回黑板
+        Message::assistant_tool_calls(vec![call("a2", "team_note_write", json!({"text":"roger that","to":"tester"}))]),
+        Message::assistant("acknowledged"),
+    ]);
+    let latch_wait = Arc::new(NamedLatch { name: "latch_wait".into(), state: latch.clone(), open: false, timed_out: Arc::new(std::sync::atomic::AtomicBool::new(false)) });
+    rt.tools.register(latch_wait.clone()).unwrap();
+    rt.tools.register(Arc::new(NamedLatch { name: "latch_open".into(), state: latch.clone(), open: true, timed_out: Arc::new(std::sync::atomic::AtomicBool::new(false)) })).unwrap();
+
+    let rt2 = rt.clone();
+    let runner = std::thread::spawn(move || {
+        run_loop::start(&rt2, RunRequest { session_id: Some("s-inbox".into()), ..RunRequest::new("inbox test") }).unwrap()
+    });
+
+    // 等根运行出现在注册表（阻塞在 latch_wait）
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let root_run_id = loop {
+        if let Some(info) = rt.run_registry.list().first().cloned() {
+            assert_eq!(info.status, "running");
+            break info.run_id;
+        }
+        assert!(std::time::Instant::now() < deadline, "root run 未出现在注册表");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+
+    // 向活跃运行发消息（黑板 to=<run_id>）
+    let ctx = CallCtx { session_id: "s-inbox".into(), run_id: "tester".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let w = rt.tools.get("team_note_write").unwrap();
+    let r = w.invoke(&ctx, &json!({"text": "hello from tester", "to": root_run_id})).unwrap();
+    assert!(r.content.contains("delivered"), "{}", r.content);
+
+    {
+        let (mutex, cv) = &*latch;
+        *mutex.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    let st = runner.join().unwrap();
+    assert_eq!(st.answer.as_deref(), Some("acknowledged"));
+    let injected = st.messages.iter().any(|m| m.role == Role::User && m.content.contains("[inbox] 来自 tester 的定向消息：hello from tester"));
+    assert!(injected, "收件箱消息应自动注入历史: {:?}", st.messages.iter().map(|m| (&m.role, &m.content)).collect::<Vec<_>>());
+    // 消费即清除：注入后收件箱为空
+    assert!(rt.tools.get("team_note_read").unwrap()
+        .invoke(&ctx, &json!({"for": root_run_id})).unwrap().content.contains("no team notes yet"));
+    // 回复进入发送者收件箱
+    let back = rt.tools.get("team_note_read").unwrap()
+        .invoke(&ctx, &json!({"for": "tester"})).unwrap();
+    assert!(back.content.contains("roger that"), "{}", back.content);
+}
+
+#[test]
 fn run_command_executes_in_configured_workdir() {
     // README 承诺"run_command 经 Sandbox::exec（工作区 cd …）"——local 内置沙箱下
     // 命令应进入 manifest 配置的工作区根（与 file/coding 工具同一解析）。

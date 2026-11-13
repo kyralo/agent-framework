@@ -22,6 +22,8 @@
 |---|---|---|---|
 | 团队黑板（会话级广播，CAS 版本乐观锁） | ✅ | 内置工具 `team_note_write/read` | [协作设计](../engineering/design/collaboration.md) |
 | 私有收件箱（`to` 定向投递，不占板上限） | ✅ | `team_note_write {to:"..."}` | [协作设计](../engineering/design/collaboration.md) |
+| 收件箱自动投递（对活跃运行的消息进入其上下文，消费即清除） | ✅ | `team_note_write {to:"<run_id>"}` | [协作设计](../engineering/design/collaboration.md) |
+| 运行注册表（活跃运行列举 / 按 run_id 寻址） | ✅ | SDK `listRuns()` / 控制协议 `agent.list_runs` | [协作设计](../engineering/design/collaboration.md) |
 | 待办板（planner 结果种子化 + 模型重规划） | ✅ | 内置工具 `todo_write` | [engine-internals](../architecture/engine-internals.md) |
 | 会话草稿区（外循环编排状态，随检查点落盘） | ✅ | SDK `scratchPut/scratchGet` | [协议参考](../reference/protocol.md) |
 

@@ -193,6 +193,13 @@ export class ControlClient {
     return resp.payload;
   }
 
+  /** 列举基座内全部活跃运行（running/suspended）。 */
+  async listRuns(): Promise<any> {
+    this.seq += 1;
+    const resp = await this.call(requestEnvelope(`r${this.seq}`, "agent", "list_runs", "", {}));
+    return resp.payload;
+  }
+
   async shutdown(): Promise<void> {
     try {
       this.seq += 1;
@@ -355,6 +362,11 @@ export class AgentKit {
   }
 
   /** 健康检查。 */
+  /** 列举基座内全部活跃运行（running/suspended）——多 Agent 寻址入口。 */
+  async listRuns(): Promise<any> {
+    return this.control!.listRuns();
+  }
+
   async status(): Promise<any> {
     return this.control!.status();
   }

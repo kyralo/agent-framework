@@ -44,6 +44,10 @@ pub struct Runtime {
     pub builtin_llm: Arc<dyn LlmProvider>,
     /// 异步 delegate 注册表：handle -> 状态/答案（内存态，进程重启即失——异步委派是尽力而为）。
     pub async_delegates: Arc<crate::engine::run_loop::AsyncDelegateRegistry>,
+    /// 运行注册表：全部活跃运行（含挂起）可列举/按 run_id 寻址（agent.list_runs）。
+    pub run_registry: Arc<crate::engine::run_loop::RunRegistry>,
+    /// 团队黑板（广播 + 私有收件箱）：工具与 run_loop 的收件箱自动投递共享同一实例。
+    pub team_notes: Arc<crate::engine::team_notes::TeamNotes>,
     pub tools: ToolRegistry,
     pub context: Arc<dyn ContextAssembler>,
     /// 大结果的溢盘存储；`read_reference` 内置工具从这里读。
@@ -259,6 +263,7 @@ impl Runtime {
 
         // 异步 delegate 注册表 + 查询工具（先于 Runtime 构造——工具与运行时共享同一 Arc）。
         let async_delegates = crate::engine::run_loop::AsyncDelegateRegistry::new();
+        let run_registry = std::sync::Arc::new(crate::engine::run_loop::RunRegistry::new());
         tools.register(Arc::new(crate::engine::run_loop::DelegateResultTool::new(async_delegates.clone())))?;
 
         // 用户记忆工具：memory 槽位扩展连接时优先绑定槽位实现（简单 key/value 语义，
@@ -384,8 +389,9 @@ impl Runtime {
                 crate::elog!("[registry] event persistence enabled");
             }
         }
-        tools.register(Arc::new(TeamNoteWrite::new(TeamNotes::new(state.clone()))))?;
-        tools.register(Arc::new(TeamNoteRead::new(TeamNotes::new(state.clone()))))?;
+        let team_notes = Arc::new(crate::engine::team_notes::TeamNotes::new(state.clone()));
+        tools.register(Arc::new(TeamNoteWrite::new(team_notes.clone())))?;
+        tools.register(Arc::new(TeamNoteRead::new(team_notes.clone())))?;
         // tool_detail(§4.4 索引模式配套):全部工具注册完成后以快照构造。
         tools.register(Arc::new(crate::engine::tool_registry::ToolDetailTool {
             specs: tools.specs(),
@@ -421,6 +427,8 @@ impl Runtime {
             llm_models,
             builtin_llm,
             async_delegates,
+            run_registry,
+            team_notes,
             tools,
             context,
             blobs,

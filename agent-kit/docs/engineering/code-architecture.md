@@ -41,7 +41,7 @@ defaults/                 ── 内置实现（每槽位至少一个）
   ├── permission.rs(read_only/rbac) sandbox.rs(deny/local) state_store.rs(sqlite/file/memory)
   ├── evals.rs(ContainsEvaluator) hooks.rs(memory.rs planner.rs tracer.rs frontend.rs)
 engine/                   ── 引擎机制
-  ├── run_loop.rs(1249 行)  状态机 + 委派 + 门 + 挂起恢复 + DelegateRegistry
+  ├── run_loop.rs(1500+ 行)  状态机 + 委派 + 门 + 挂起恢复 + DelegateRegistry + RunRegistry（活跃运行列举）
   ├── guard.rs              Budget（组合取消标记）/ check_step / tool_allowed
   ├── registry/
   │   ├── manifest.rs(774)  清单解析 + 一次性校验 + fallback/required 语义
@@ -90,6 +90,7 @@ Manifest.parse(json|toml)
 | 事件总线 | engine/events.rs | 15 种事件同步分发给订阅者（前端/指标/持久化） |
 | 失败语义 | registry/mod.rs `missing()` | required/fail → 装配错误；否则降级内置 + WARNING |
 | 熔断 | circuit.rs | **仅 llm 代理**：最近 10 次失败率 ≥60% 打开 30s 快速失败走降级链（其余槽位仅超时，无重试/熔断——弹性缺口见 known-limitations） |
+| 运行注册表 | run_loop.rs `RunRegistry` | 全部活跃运行可列举/按 run_id 寻址；挂起保留，终态摘除（`agent.list_runs`） |
 | draining | supervisor.rs | SIGTERM → 拒新任务 → 等在途运行 + 异步 delegate（≤30s grace） |
 
 ## 图与规格的可复现性

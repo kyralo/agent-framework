@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.agentkit.sdk.protocol.Envelope;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.agentkit.sdk.protocol.FrameCodec;
 import com.agentkit.sdk.protocol.Json;
 import com.agentkit.sdk.protocol.Kind;
@@ -19,6 +20,43 @@ import org.junit.jupiter.api.Test;
 
 /** 控制连接的请求形状与响应解析，用一个进程内的假基座驱动。 */
 class ControlClientTest {
+
+    @Test
+    void listRunsReturnsPayloadFromAgentListRuns() throws Exception {
+        try (ServerSocket ss = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            AtomicReference<Envelope> req = new AtomicReference<>();
+            Thread base = new Thread(() -> {
+                try (Socket s = ss.accept()) {
+                    s.setSoTimeout(15_000);
+                    Envelope hello = FrameCodec.read(s.getInputStream());
+                    FrameCodec.write(s.getOutputStream(), Envelope.helloAck(hello.id(),
+                            Json.MAPPER.createObjectNode().putArray("accepted").addObject()
+                                    .put("slot", "agent").put("mode", "control")));
+                    req.set(FrameCodec.read(s.getInputStream()));
+                    com.fasterxml.jackson.databind.node.ObjectNode payload = Json.MAPPER.createObjectNode();
+                    var runs = payload.putArray("runs").addObject();
+                    runs.put("run_id", "r-1").put("profile", "default").put("depth", 0)
+                            .putNull("parent_run_id").put("session_id", "s-1")
+                            .put("status", "running").put("steps", 3);
+                    FrameCodec.write(s.getOutputStream(), Envelope.response(req.get().id(), "", payload));
+                    while (FrameCodec.read(s.getInputStream()) != null) {
+                        break;
+                    }
+                } catch (Exception ignored) {
+                }
+            });
+            base.setDaemon(true);
+            base.start();
+
+            try (ControlClient client = ControlClient.connect("127.0.0.1", ss.getLocalPort(), null)) {
+                JsonNode runs = client.listRuns();
+                assertEquals("agent", req.get().slot());
+                assertEquals("list_runs", req.get().method());
+                assertEquals("r-1", runs.path("runs").get(0).path("run_id").asText());
+                assertEquals("running", runs.path("runs").get(0).path("status").asText());
+            }
+        }
+    }
 
     @Test
     void runSendsInputProfileAndSessionAndParsesTheResult() throws Exception {

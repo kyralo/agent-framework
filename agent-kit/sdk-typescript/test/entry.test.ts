@@ -97,6 +97,24 @@ test("error responses map to AgentException", async () => {
   }
 });
 
+test("listRuns returns payload from agent.list_runs", async () => {
+  const base = await fakeControlBase((req) => {
+    assert.equal(req.method, "list_runs");
+    return responseEnvelope(req.id, "", {
+      runs: [{ run_id: "r-1", profile: "default", depth: 0,
+               parent_run_id: null, session_id: "s-1", status: "running", steps: 3 }],
+    });
+  });
+  const client = await ControlClient.connect("127.0.0.1", base.port);
+  try {
+    const payload = await client.listRuns();
+    assert.equal(payload.runs[0].run_id, "r-1");
+    assert.equal(payload.runs[0].status, "running");
+  } finally {
+    client.close();
+  }
+});
+
 test("suspended helpers on RunResult", () => {
   const r = new RunResult({
     run_id: "r", session_id: "s", status: "suspended", answer: null, steps: 1,

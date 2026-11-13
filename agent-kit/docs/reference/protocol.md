@@ -72,6 +72,7 @@ Rust 基座与对外扩展层（各语言 SDK）之间的通信约定。协议�
 | --- | --- | --- |
 | `run` | `{ input, profile?, session_id?, roles? }` | 运行结果（见下） |
 | `resume` | `{ resume_token, approve }` | 运行结果 |
+| `list_runs` | 无 | `{ runs: [{ run_id, profile, depth, parent_run_id, session_id, status: "running"/"suspended", steps, started_at_ms }] }`——本基座进程内全部活跃运行（多 Agent 寻址入口） |
 | `scratch_put` | `{ session_id, namespace, value }` | `{}` |
 | `scratch_get` | `{ session_id, namespace }` | `{ value }`，不存在为 `null` |
 | `shutdown` | 无 | `{}`，随后基座退出 |

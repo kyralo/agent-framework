@@ -207,6 +207,7 @@ fn request_loop(stream: &mut TcpStream, rt: &Runtime, server: &PipelineServer, w
             ("agent", "run") => (handle_run(rt, &req, before, shutdown), false),
             ("agent", "resume") => (handle_resume(rt, &req, before, shutdown), false),
             ("agent", "status") => (handle_status(&req, rt, shutdown), false),
+            ("agent", "list_runs") => (handle_list_runs(rt, &req), false),
             ("agent", "scratch_put") => (handle_scratch_put(rt, &req), false),
             ("agent", "scratch_get") => (handle_scratch_get(rt, &req), false),
             ("agent", "shutdown") => (Envelope::response(&req.id, json!({})), true),
@@ -320,6 +321,28 @@ fn handle_status(req: &Envelope, rt: &Runtime, shutdown: &Arc<ShutdownState>) ->
         "uptime_secs": shutdown.started_at.elapsed().as_secs(),
         "version": env!("CARGO_PKG_VERSION"),
     }))
+}
+
+/// 列举本基座进程内的全部活跃运行（running/suspended）——多 Agent 寻址的入口。
+fn handle_list_runs(rt: &Runtime, req: &Envelope) -> Envelope {
+    let runs: Vec<serde_json::Value> = rt
+        .run_registry
+        .list()
+        .iter()
+        .map(|r| {
+            json!({
+                "run_id": r.run_id,
+                "profile": r.profile,
+                "depth": r.depth,
+                "parent_run_id": r.parent_run_id,
+                "session_id": r.session_id,
+                "status": r.status,
+                "steps": r.steps,
+                "started_at_ms": r.started_at_ms,
+            })
+        })
+        .collect();
+    Envelope::response(&req.id, json!({ "runs": runs }))
 }
 
 fn handle_scratch_put(rt: &Runtime, req: &Envelope) -> Envelope {

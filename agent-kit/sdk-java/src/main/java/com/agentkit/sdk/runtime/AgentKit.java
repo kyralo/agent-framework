@@ -165,6 +165,12 @@ public final class AgentKit implements AutoCloseable {
         return control.status();
     }
 
+    /** 列举基座内全部活跃运行（running/suspended）——多 Agent 寻址入口：
+     *  对目标 run_id 用 team_note_write to= 发消息（自动注入其上下文）。 */
+    public JsonNode listRuns() throws IOException {
+        return control.listRuns();
+    }
+
     /** 基座子进程的 pid，便于排查。 */
     public long basePid() {
         return base.pid();

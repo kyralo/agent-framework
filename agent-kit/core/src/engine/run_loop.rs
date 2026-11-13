@@ -183,6 +183,67 @@ impl Default for AsyncDelegateRegistry {
     }
 }
 
+/// 运行注册表：本基座进程内**全部活跃运行**（根运行 / 同步子 / 异步子 / 挂起）的
+/// 可查询视图——多 Agent "运行注册表通用化"的落地：列举活跃运行、按 run_id 寻址。
+/// start 登记为 running；终态（Finished/Failed）由 start/resume 的收尾摘除；
+/// Suspended 保留（可恢复，resume 后转回 running）。
+#[derive(Clone, Debug)]
+pub struct RunInfo {
+    pub run_id: String,
+    pub profile: String,
+    pub depth: u32,
+    pub parent_run_id: Option<String>,
+    pub session_id: String,
+    /// running / suspended
+    pub status: String,
+    pub steps: u32,
+    pub started_at_ms: u64,
+}
+
+#[derive(Default)]
+pub struct RunRegistry {
+    runs: std::sync::Mutex<std::collections::BTreeMap<String, RunInfo>>,
+}
+
+impl RunRegistry {
+    pub fn new() -> Self {
+        Default::default()
+    }
+
+    pub fn register(&self, info: RunInfo) {
+        self.runs.lock().expect("run registry poisoned").insert(info.run_id.clone(), info);
+    }
+
+    /// 步数推进（每次模型步调用，轻量锁）。
+    pub fn touch(&self, run_id: &str, steps: u32) {
+        if let Some(e) = self.runs.lock().expect("run registry poisoned").get_mut(run_id) {
+            e.steps = steps;
+        }
+    }
+
+    pub fn set_status(&self, run_id: &str, status: &str) {
+        if let Some(e) = self.runs.lock().expect("run registry poisoned").get_mut(run_id) {
+            e.status = status.to_string();
+        }
+    }
+
+    /// 终态摘除（Finished/Failed）。挂起运行**不摘**——它们仍可寻址/恢复。
+    pub fn remove(&self, run_id: &str) {
+        self.runs.lock().expect("run registry poisoned").remove(run_id);
+    }
+
+    pub fn get(&self, run_id: &str) -> Option<RunInfo> {
+        self.runs.lock().expect("run registry poisoned").get(run_id).cloned()
+    }
+
+    /// 活跃运行（按启动序）。
+    pub fn list(&self) -> Vec<RunInfo> {
+        let mut v: Vec<RunInfo> = self.runs.lock().expect("run registry poisoned").values().cloned().collect();
+        v.sort_by_key(|r| (r.started_at_ms, r.run_id.clone()));
+        v
+    }
+}
+
 /// RAII 计数 guard：异步 delegate 线程体无论正常返回还是 panic 都递减——
 /// panic 泄漏计数会让 draining 白等 30 秒。
 struct AsyncRunningGuard;
@@ -383,7 +444,7 @@ pub(crate) fn start_with_run_id(rt: &Runtime, req: RunRequest, run_id: String) -
         hooks_on_memory_read(rt, &mem_ctx, &req.input, &mut notes);
     }
     let mut state = RunState {
-        run_id,
+        run_id: run_id.clone(),
         parent_run_id,
         session_id: req.session_id.clone().unwrap_or_else(|| new_id("s")),
         profile: profile_name,
@@ -404,6 +465,16 @@ pub(crate) fn start_with_run_id(rt: &Runtime, req: RunRequest, run_id: String) -
         started_at_ms: now_ms(),
         failure: None,
     };
+    rt.run_registry.register(RunInfo {
+        run_id: run_id.clone(),
+        profile: state.profile.clone(),
+        depth,
+        parent_run_id: state.parent_run_id.clone(),
+        session_id: state.session_id.clone(),
+        status: "running".to_string(),
+        steps: 0,
+        started_at_ms: state.started_at_ms,
+    });
     rt.metrics.runs_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     rt.bus.publish(Event::RunStarted {
         run_id: state.run_id.clone(),
@@ -426,7 +497,15 @@ pub(crate) fn start_with_run_id(rt: &Runtime, req: RunRequest, run_id: String) -
         }
     }
     rt.state.save(&state)?;
-    drive(rt, &mut state, &budget)?;
+    let drive_result = drive(rt, &mut state, &budget);
+    // 收尾：挂起保留（可寻址/可恢复），终态摘除。Err 路径同样摘除（fail() 已发布事件）。
+    if state.status == RunStatus::Suspended {
+        rt.run_registry.set_status(&run_id, "suspended");
+        rt.run_registry.touch(&run_id, state.steps);
+    } else {
+        rt.run_registry.remove(&run_id);
+    }
+    drive_result?;
     Ok(state)
 }
 
@@ -489,7 +568,15 @@ pub fn resume(rt: &Runtime, token: &str, approve: bool) -> Result<RunState> {
         rt.limits.run_timeout_ms
     };
     let budget = Budget::new(rt.limits.total_steps.saturating_sub(state.steps), remaining_ms);
-    drive(rt, &mut state, &budget)?;
+    rt.run_registry.set_status(&state.run_id, "running");
+    let drive_result = drive(rt, &mut state, &budget);
+    if state.status == RunStatus::Suspended {
+        rt.run_registry.set_status(&state.run_id, "suspended");
+        rt.run_registry.touch(&state.run_id, state.steps);
+    } else {
+        rt.run_registry.remove(&state.run_id);
+    }
+    drive_result?;
     Ok(state)
 }
 
@@ -516,6 +603,7 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                 }
                 state.steps += 1;
                 budget.spend_step();
+                rt.run_registry.touch(&state.run_id, state.steps);
 
                 let ctx = ctx_of(state);
                 let ctx_budget = if rt.limits.context_budget == 0 {
@@ -534,6 +622,15 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                 let mut notes = state.notes.clone();
                 if let Some(plan) = rt.todos.note(&state.run_id) {
                     notes.insert(0, plan);
+                }
+                // 私有收件箱自动投递：to=<本 run_id> 的定向消息在下一组装周期
+                // 以消息形式进入历史（消费即清除——真信箱语义）。
+                if let Ok(inbox) = rt.team_notes.take_inbox(&state.session_id, &state.run_id) {
+                    for (from, text) in inbox {
+                        state.messages.push(Message::user(format!(
+                            "[inbox] 来自 {from} 的定向消息：{text}（可用 team_note_write to=\"{from}\" 回复）"
+                        )));
+                    }
                 }
                 // Skills 目录（§2.5 渐进披露）：常驻的 name+description 索引。
                 // 正文经 skill_load 工具按需加载。

@@ -73,9 +73,9 @@ LangGraph 式状态通道：黑板条目带 schema 与 reducer（合并语义）
 | 1 | 定向消息（to/for） | ✅ 已落地 |
 | 1 | 每 profile 模型路由（profile.llm） | ✅ 已落地 |
 | 1 | 进程级排空（draining 计入异步子运行） | ✅ 已落地 |
-| 2 | 运行注册表通用化（列举活跃运行、按 run_id 寻址） | 🔨 部分落地：注册表记录 child_run_id、上限 256 淘汰 |
+| 2 | 运行注册表通用化（列举活跃运行、按 run_id 寻址） | ✅ 已落地：engine `RunRegistry` + 控制面 `agent.list_runs` + SDK `listRuns()`；挂起运行保留可寻址 |
 | 2 | inbox 投递（to → 目标运行收件队列） | ✅ 已落地：定向条目进收件人私有收件箱（不占共享板上限），`for` 读广播+收件箱 |
-| 2 | delegate 对已运行实例的对话往返（delegate_to） | 路线图 |
+| 2 | delegate 对已运行实例的对话往返（delegate_to） | ✅ 已落地（收件箱自动投递）：to=<run_id> 在目标下一组装周期注入 `[inbox]` 消息（消费即清除），目标经黑板回复；专用工具按需再加 |
 | 2 | handle 级取消（Budget 携带**组合** cancel 标记沿树传播，嵌套异步子委派同样到点即停） | ✅ 已落地；跨 agent 预算再协商在路线图 |
 | 3 | 跨进程 agent（方案 A 或 inbox 落共享存储） | 需求触发 |
 | 3 | typed channels（schema + reducer） | 需求触发 |

@@ -24,10 +24,17 @@
 
 - **广播板**：`__team_notes` 命名空间，同会话所有运行可见；上限 100 条；写入（满板检查/CAS/追加/回写）全程持**进程内写锁**——并发 RMW 不再互相覆盖。
 - **CAS 乐观锁**：`expect_version` 声明所见板头，不匹配即冲突（模型重读重试）。
-- **私有收件箱**：`to` 指向 run_id/profile 的条目进 `__team_inbox:<recipient>`，不占板上限（板满仍可定向投递——测试锚定）；`for` 读 = 广播 + 自己的收件箱；**合并发生在判空之后**（只有定向消息、无广播时收件箱不被吞）。
+- **私有收件箱**：`to` 指向 run_id/profile 的条目进 `__team_inbox:<recipient>`，不占板上限（板满仍可定向投递——测试锚定）；`for` 读 = 广播 + 自己的收件箱（peek 不清除）；**合并发生在判空之后**（只有定向消息、无广播时收件箱不被吞）。
+- **自动投递（真信箱语义）**：`to=<活跃 run_id>` 的消息由 run_loop 在目标**下一组装周期**以 `[inbox] 来自 <from>：…` 的 user 消息注入历史（`take_inbox` 消费即清除，持写入锁与投递互斥）——对已运行实例的对话往返由此成立：发消息 → 目标看到 → 目标经黑板 `to=<发送者>` 回复 → 发送者收件箱可读。
 - 边界：写锁是进程内的——多进程共享远端 state_store 时 RMW 竞态仍在（见[已知限制](../../process/known-limitations.md)）。
 
 ## 事件与可观测
 
 - `DelegateStarted { run_id, handle, profile }` 通知父运行。
+
+## 运行注册表（RunRegistry）
+
+- **全部活跃运行**（根 / 同步子 / 异步子）在 `start_with_run_id` 登记（run_id/profile/depth/parent/session/status/steps/started_at）；终态由 start/resume 收尾摘除，**挂起保留**（可寻址/可恢复）。
+- 每模型步 `touch` 步数；`list()` 按启动序返回——控制面 `agent.list_runs` 与三语言 SDK `listRuns()` 的数据源。
+- 用途：多 Agent 寻址（向活跃 run_id 投递消息）、容量观测、调试（哪个 run 在跑什么 profile）。
 - `delegate_result` 返回 `child_run_id`——可经 inspect 按子运行回放。

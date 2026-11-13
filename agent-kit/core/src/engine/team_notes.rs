@@ -76,6 +76,32 @@ impl TeamNotes {
             .unwrap_or_default()
     }
 
+    /// 取走（消费）发给某运行收件箱的全部消息——run_loop 每次组装上下文时调用：
+    /// 投递即送达、读取即清除。持写入锁，与 deliver/broadcast 互斥。
+    pub fn take_inbox(&self, session: &str, recipient: &str) -> crate::error::Result<Vec<(String, String)>> {
+        let _write = self.write_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let ns = inbox_namespace(recipient);
+        let inbox = self
+            .store
+            .scratch_get(session, &ns)
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        if inbox.is_empty() {
+            return Ok(vec![]);
+        }
+        self.store.scratch_put(session, &ns, Value::Array(vec![]))?;
+        Ok(inbox
+            .iter()
+            .filter_map(|e| {
+                let from = e.get("from").and_then(Value::as_str).unwrap_or("?").to_string();
+                let text = e.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                if text.is_empty() { None } else { Some((from, text)) }
+            })
+            .collect())
+    }
+
     /// 广播写入：满板检查 / CAS / 追加 / 回写**全程持写入锁**——
     /// 否则两个并发 write 的读-改-写互相覆盖（丢笔记）且版本号可能重复。
     fn broadcast(&self, session: &str, run_id: &str, text: &str, expect_version: Option<u64>) -> BroadcastOutcome {
@@ -129,11 +155,11 @@ fn note_spec(name: &str, description: &str, with_text: bool) -> ToolSpec {
 }
 
 pub struct TeamNoteWrite {
-    notes: TeamNotes,
+    notes: std::sync::Arc<TeamNotes>,
 }
 
 impl TeamNoteWrite {
-    pub fn new(notes: TeamNotes) -> Self {
+    pub fn new(notes: std::sync::Arc<TeamNotes>) -> Self {
         TeamNoteWrite { notes }
     }
 }
@@ -180,11 +206,11 @@ impl Tool for TeamNoteWrite {
 }
 
 pub struct TeamNoteRead {
-    notes: TeamNotes,
+    notes: std::sync::Arc<TeamNotes>,
 }
 
 impl TeamNoteRead {
-    pub fn new(notes: TeamNotes) -> Self {
+    pub fn new(notes: std::sync::Arc<TeamNotes>) -> Self {
         TeamNoteRead { notes }
     }
 }

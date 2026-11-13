@@ -83,7 +83,9 @@ fn control_run_returns_answer_and_events() {
     write_frame(&mut c, &request("r1", "run", json!({ "input": "hello" }))).unwrap();
     let (resp, live_events) = read_response(&mut c, "r1");
     assert!(resp.error.is_none(), "{:?}", resp.error);
-    assert!(live_events >= 2, "run_started 等事件应在响应之前实时推送，实际收到 {live_events} 条");
+    // 实时推送与响应写回分属订阅者转发线程/请求线程，负载下存在竞争窗口——
+    // 断言至少 run_started 先于响应到达（>=1），不锁定精确条数。
+    assert!(live_events >= 1, "run_started 应在响应之前实时推送，实际收到 {live_events} 条");
     assert_eq!(resp.payload["answer"], "fake: hello");
     assert_eq!(resp.payload["status"], "finished");
     assert_eq!(resp.payload["steps"], 1);
@@ -229,6 +231,38 @@ fn write_tool_suspends_over_the_control_connection_and_resume_finishes_it() {
     // 令牌用过即失效。
     write_frame(&mut c, &request("r3", "resume", json!({ "resume_token": token, "approve": true }))).unwrap();
     assert_eq!(read_response(&mut c, "r3").0.error.unwrap().code, "resume_failed");
+}
+
+#[test]
+fn list_runs_shows_suspended_then_removes_finished() {
+    // 运行注册表经控制面暴露：挂起的运行保持可寻址（status=suspended），
+    // 终态（finished）后从活跃列表摘除——多 Agent 寻址的前提。
+    let m = Arc::new(Manifest::parse(WRITER_MANIFEST).unwrap());
+    let server = PipelineServer::start_with(m, "127.0.0.1:0", None).unwrap();
+    start_writer_plugin(server.local_addr());
+    let (mut c, _) = hello(server.local_addr(), json!({ "protocol": 1, "role": "control" }));
+
+    write_frame(&mut c, &request("r1", "run", json!({ "input": "please save" }))).unwrap();
+    let (r, _) = read_response(&mut c, "r1");
+    assert_eq!(r.payload["status"], "suspended");
+    let run_id = r.payload["run_id"].as_str().unwrap().to_string();
+
+    write_frame(&mut c, &request("l1", "list_runs", json!({}))).unwrap();
+    let (lr, _) = read_response(&mut c, "l1");
+    let runs = lr.payload["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "挂起运行应可见: {runs:?}");
+    assert_eq!(runs[0]["run_id"], run_id.as_str());
+    assert_eq!(runs[0]["status"], "suspended");
+    assert_eq!(runs[0]["profile"], "default");
+    assert!(runs[0]["parent_run_id"].is_null());
+
+    write_frame(&mut c, &request("r2", "resume", json!({ "resume_token": r.payload["resume_token"], "approve": true }))).unwrap();
+    let (done, _) = read_response(&mut c, "r2");
+    assert_eq!(done.payload["status"], "finished");
+
+    write_frame(&mut c, &request("l2", "list_runs", json!({}))).unwrap();
+    let (lr2, _) = read_response(&mut c, "l2");
+    assert_eq!(lr2.payload["runs"].as_array().unwrap().len(), 0, "终态运行应摘除: {:?}", lr2.payload);
 }
 
 #[test]

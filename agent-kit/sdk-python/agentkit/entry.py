@@ -134,6 +134,9 @@ class ControlClient:
     def scratch_get(self, session_id: str, namespace: str) -> Any:
         return (self._call("scratch_get", {"session_id": session_id, "namespace": namespace}).payload or {}).get("value")
 
+    def list_runs(self):
+        return self._call("list_runs", {}).payload or {}
+
     def status(self):
         return self._call("status", {}).payload or {}
 
@@ -252,6 +255,13 @@ class AgentKit:
 
     def scratch_get(self, session_id: str, namespace: str) -> Any:
         return self._control.scratch_get(session_id, namespace)
+
+    def list_runs(self) -> Dict[str, Any]:
+        """列举基座内全部活跃运行（running/suspended）。
+
+        返回 {"runs": [{run_id, profile, depth, parent_run_id, session_id, status, steps}]}。
+        多 Agent 寻址入口：对目标 run_id 用 team_note_write to= 发消息（自动注入其上下文）。"""
+        return self._control.list_runs()
 
     def status(self) -> Dict[str, Any]:
         """健康检查:返回基座状态(status/in_flight/events_total/uptime_secs/version)。"""
