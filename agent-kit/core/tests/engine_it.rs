@@ -2084,6 +2084,40 @@ fn profile_llm_builtin_routes_to_the_builtin_echo_model() {
 }
 
 #[test]
+fn sandbox_workdir_config_confines_file_tools() {
+    // manifest [sandbox.config] workdir 落地：file 工具的工作区根从 cwd/环境变量
+    // 切换到配置目录——校验"文档承诺的工作区边界"真实生效。guard 在 Drop 时清理
+    // 全局覆盖，测试 panic 也不会污染其他用例。
+    struct WorkdirGuard;
+    impl Drop for WorkdirGuard {
+        fn drop(&mut self) {
+            agent_kit::engine::files::clear_workdir_override();
+        }
+    }
+    let _guard = WorkdirGuard;
+    let dir = std::env::temp_dir().join(format!(
+        "akit-workdir-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = agent_kit::manifest::Manifest::parse(&format!(
+        r#"{{"manifest_version":1,"protocol_version":1,
+            "layers":{{"foundation":{{"sandbox":{{"builtin":"local","config":{{"workdir":"{}"}}}}}}}}}}"#,
+        dir.display()
+    ))
+    .unwrap();
+    let rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    let ctx = CallCtx { session_id: "s".into(), run_id: "r".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let w = rt.tools.get("file_write").unwrap();
+    let r = w.invoke(&ctx, &json!({"path": "probe.txt", "content": "hi"})).unwrap();
+    assert!(!r.is_error, "{}", r.content);
+    assert!(dir.join("probe.txt").exists(), "文件应落在配置的 workdir: {}", r.content);
+    assert!(!std::path::Path::new("probe.txt").exists(), "cwd 不应被写入");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn coding_git_routes_sandbox_command_with_quoted_workdir() {
     // sh_quote 的调用点测试:只测 helper 输出时,git() 回退成 cd "{}" 也照样通过。
     // fake Sandbox 记录收到的命令——工作区路径在沙箱命令里必须单引号包裹。

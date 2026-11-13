@@ -1,7 +1,7 @@
 //! Prometheus /metrics 端点：在独立端口暴露核心指标。
 //!
-//! 基座启动时如果设置了环境变量 `AGENT_KIT_METRICS_PORT`，在后台线程启动一个
-//! 简单 HTTP 服务器（监听 127.0.0.1；manifest 目前未接 metrics_port 配置项）。
+//! 基座启动时如果设置了环境变量 `AGENT_KIT_METRICS_PORT`（优先）或 manifest 的
+//! `pipeline.metrics_port`，在后台线程启动一个简单 HTTP 服务器（监听 127.0.0.1）。
 //! 格式为 Prometheus text exposition format。
 
 use std::io::{Read, Write};

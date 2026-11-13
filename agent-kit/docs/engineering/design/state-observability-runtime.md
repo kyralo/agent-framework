@@ -27,7 +27,7 @@
 ## Metrics（metrics.rs）
 
 - 全局共享 `Metrics`（`shared_metrics()`）：runs_total/failed/suspended、llm_calls/tokens、tool_calls/errors、pipeline_messages、events_published、connections_active、in_flight。
-- `/metrics` 端点：`AGENT_KIT_METRICS_PORT` 设置时由 supervisor 在 Runtime 之前启动（同一共享实例，渲染即真实数据）；**仅监听 127.0.0.1**；仅 `GET /metrics` 200，其余 404/405（测试锚定）。
+- `/metrics` 端点：`AGENT_KIT_METRICS_PORT`（优先）或 manifest `pipeline.metrics_port` 设置时由 supervisor 在 Runtime 之前启动（同一共享实例，渲染即真实数据）；**仅监听 127.0.0.1**；仅 `GET /metrics` 200，其余 404/405（测试锚定）。
 
 ## Supervisor（supervisor.rs）
 

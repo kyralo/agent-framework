@@ -140,6 +140,18 @@ impl Runtime {
             }
         }
 
+        // manifest [sandbox.config] workdir：文件三件套/coding 的工作区根
+        // （优先于 AGENT_KIT_WORKDIR 环境变量；validate 已校验为非空字符串）。
+        if let Some(w) = manifest.resolve("sandbox").config.as_ref()
+            .and_then(|c| c.get("workdir"))
+            .and_then(|w| w.as_str())
+        {
+            if !w.trim().is_empty() {
+                crate::engine::files::set_workdir_override(w);
+                crate::elog!("[registry] sandbox workdir override: {w}");
+            }
+        }
+
         // tools：多实现槽位，add。内置 clock（时钟）与 read_reference（大结果按需读取）。
         let blobs = Arc::new(BlobStore::from_env());
         let todos = Arc::new(TodoBoard::new());

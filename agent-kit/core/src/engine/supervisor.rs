@@ -94,8 +94,19 @@ pub fn serve_base(manifest_path: &str, listen: Option<&str>, exit_on_stdin_eof: 
     let listen = listen.unwrap_or(&manifest.pipeline.listen).to_string();
     let token = std::env::var("AGENT_KIT_TOKEN").ok().filter(|t| !t.is_empty());
 
+    // Prometheus 端点：环境变量优先，其次 manifest `pipeline.metrics_port`。
+    // （在 manifest 被 start_with 移动前读取；端点渲染全局共享 Metrics 的真实数据。）
+    let metrics_port = std::env::var("AGENT_KIT_METRICS_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .or(manifest.pipeline.metrics_port);
     let server = PipelineServer::start_with(manifest, &listen, token)?;
     // 入口靠这一行拿到实际端口；日志都走 stderr，stdout 只留给协议。
+    if let Some(port) = metrics_port {
+        let _ = crate::engine::metrics::start_metrics_server(
+            crate::engine::metrics::shared_metrics(), port);
+    }
+
     println!("AGENT_KIT_READY {}", server.local_addr());
     std::io::stdout().flush()?;
 
@@ -116,15 +127,6 @@ pub fn serve_base(manifest_path: &str, listen: Option<&str>, exit_on_stdin_eof: 
             sig2_shutdown.draining.store(true, Ordering::SeqCst);
             sig2_server.request_shutdown();
         })?;
-    }
-
-    // Prometheus 指标端点（可选）。用全局共享 Metrics:serve_base 在 Runtime 之前启动,
-    // 后续 Runtime 的计数写入同一实例——端点渲染的就是真实数据。
-    if let Ok(port) = std::env::var("AGENT_KIT_METRICS_PORT") {
-        if let Ok(port) = port.parse::<u16>() {
-            let _ = crate::engine::metrics::start_metrics_server(
-                crate::engine::metrics::shared_metrics(), port);
-        }
     }
 
     if exit_on_stdin_eof {

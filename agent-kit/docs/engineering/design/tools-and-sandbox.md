@@ -11,7 +11,7 @@
 
 ## 文件三件套（files.rs）
 
-- 路径约束：拒绝绝对路径与 `..`；`AGENT_KIT_WORKDIR` / manifest sandbox.workdir 限定根。
+- 路径约束：拒绝绝对路径与 `..`；工作区根优先级：manifest `[sandbox.config] workdir`（validate 校验非空字符串）> `AGENT_KIT_WORKDIR` > 进程 cwd；与 coding 工具共用同一解析（`files::workdir`）。
 - `file_edit` 唯一匹配否则报错并列候选（防呆）；`file_read` 支持 offset/length（大文件分段）。
 - 边界：词法检查——工作区内符号链接可逃逸（canonicalize 在[路线图](../../planning/roadmap.md)）。
 

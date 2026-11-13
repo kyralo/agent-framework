@@ -72,7 +72,7 @@ Manifest.parse(json|toml)
       ├─ llm 主模型（RemoteLlm 降级链 fallback_to + builtin 尾巴）
       ├─ llm_models 命名模型表（profile.llm 路由；未连接 → 指名 WARNING）
       ├─ builtin_llm（profile.llm="builtin" 显式选内置 echo）
-      ├─ 逐槽位：connected()? → Remote 代理（带超时/重试/熔断）
+      ├─ 逐槽位：connected()? → Remote 代理（llm：超时/重试/熔断/增量历史；其余槽位：超时）
       │          └─ missing()? → required/fail 报错，否则降级内置 + WARNING
       ├─ tools 注册：内置 + delegate/delegate_result + team_note + eval 门用 evaluator
       ├─ sandbox 在位 → run_command + coding git 沙箱路由（装配日志如实声明覆盖面）
@@ -89,7 +89,7 @@ Manifest.parse(json|toml)
 | 检查点 | state.rs | 每次状态迁移 `save(state)`；file 后端消息级增量追加 |
 | 事件总线 | engine/events.rs | 15 种事件同步分发给订阅者（前端/指标/持久化） |
 | 失败语义 | registry/mod.rs `missing()` | required/fail → 装配错误；否则降级内置 + WARNING |
-| 熔断 | circuit.rs | 插件连续失败后短路，避免每步都等超时 |
+| 熔断 | circuit.rs | **仅 llm 代理**：最近 10 次失败率 ≥60% 打开 30s 快速失败走降级链（其余槽位仅超时，无重试/熔断——弹性缺口见 known-limitations） |
 | draining | supervisor.rs | SIGTERM → 拒新任务 → 等在途运行 + 异步 delegate（≤30s grace） |
 
 ## 图与规格的可复现性

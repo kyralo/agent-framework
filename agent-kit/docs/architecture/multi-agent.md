@@ -47,13 +47,13 @@
    （`delegate_to`），实现 agent 间对话往返。
 4. **每 profile 模型**（✅ 已落地）：`profile.llm` 按命名模型路由。
 5. **跨 agent 取消/预算**：树预算已覆盖同步树；异步子运行挂到父的 Budget 上（✅）；
-   取消经 handle 级联（路线图）。
+   取消经 handle 级联 ✅ 已落地（组合标记沿树传播，嵌套异步同样到点即停）；跨 agent 预算再协商在路线图。
 
 - ✅ 协议零改动、SDK 零改动（工具与事件即接口）。
 - ✅ 与"防污染隔离"正交：寻址/收件是机制，谁该收到什么消息是策略。
 - ⚠️ 局限：单基座进程内——跨进程/跨机 agent 需要方案 A 或把 inbox 落到共享存储。
 
-**结论：推荐。第一阶段（注册表/异步委派/定向消息/模型路由）已落地；第二阶段做 inbox 投递与 agent 间对话往返。**
+**结论：推荐。第一阶段与 inbox 投递均已落地；剩余第二阶段为 agent 间对话往返（delegate_to，路线图）。**
 
 ### 方案 C：黑板升级为 typed channels
 
@@ -76,7 +76,7 @@ LangGraph 式状态通道：黑板条目带 schema 与 reducer（合并语义）
 | 2 | 运行注册表通用化（列举活跃运行、按 run_id 寻址） | 🔨 部分落地：注册表记录 child_run_id、上限 256 淘汰 |
 | 2 | inbox 投递（to → 目标运行收件队列） | ✅ 已落地：定向条目进收件人私有收件箱（不占共享板上限），`for` 读广播+收件箱 |
 | 2 | delegate 对已运行实例的对话往返（delegate_to） | 路线图 |
-| 2 | handle 级取消（Budget 携带**组合** cancel 标记沿树传播，嵌套异步子委派同样到点即停） | ✅ 已落地；跨 agent 预算再协商 | 路线图 |
+| 2 | handle 级取消（Budget 携带**组合** cancel 标记沿树传播，嵌套异步子委派同样到点即停） | ✅ 已落地；跨 agent 预算再协商在路线图 |
 | 3 | 跨进程 agent（方案 A 或 inbox 落共享存储） | 需求触发 |
 | 3 | typed channels（schema + reducer） | 需求触发 |
 
@@ -85,7 +85,7 @@ LangGraph 式状态通道：黑板条目带 schema 与 reducer（合并语义）
 | 维度 | agent-kit | Claude Code Task | LangGraph | Codex CLI |
 | --- | --- | --- | --- | --- |
 | 委派 | 同步/异步 + profile 寻址 | 同步 + subagent 定义 | 图节点 + handoff | 无原生 |
-| 通信 | 黑板 + 定向消息（inbox 路线图） | 共享文件系统 | typed state channels | 无 |
+| 通信 | 黑板 + 私有收件箱（已落地） | 共享文件系统 | typed state channels | 无 |
 | 每 agent 模型 | ✅ profile.llm | ✅ | ✅ | ❌ |
 | 预算护栏 | 树共享（独有强项） | 无 | 无内置 | 沙箱限额 |
 | 跨语言 | ✅ 管线 | ❌ | ❌ | ❌ |

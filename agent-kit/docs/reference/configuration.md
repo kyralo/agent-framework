@@ -11,6 +11,7 @@
 | `manifest_version` | u32 | 必填 | 当前 1 |
 | `protocol_version` | u32 | 必填 | 当前 1;握手校验 |
 | `pipeline.listen` | string | `127.0.0.1:7878` | serve 监听地址 |
+| `pipeline.metrics_port` | u16 | 不启用 | Prometheus /metrics 端口（env `AGENT_KIT_METRICS_PORT` 优先） |
 | `pipeline.connect_timeout_ms` | u64 | 5000 | 控制连接握手等插件超时 |
 | `limits.*` | 见下 | | 引擎硬限制 |
 | `profiles.*` | map | default 缺省 | 运行描述 |
@@ -86,7 +87,7 @@ deny = ["..."]
 | `tracer` | policy | stderr | 是 |
 | `evals` | policy | contains | 是 |
 | `state_store` | foundation | in_memory(默认)/file/**sqlite** | 否 |
-| `sandbox` | foundation | deny(默认)/local | 是 |
+| `sandbox` | foundation | deny(默认)/local | 是。`config.workdir`（可选，非空字符串）设定文件三件套/coding 的工作区根 |
 
 模块通用字段:`enabled`(默认 true)、`builtin`(选内置实现)、`extensions`(扩展注册:插件名+mode+`required`+`fallback`)、`config`(内置实现私有配置)。context 槽位额外支持 `summarizer`(`echo` 默认/`llm`——layered 内置的摘要器选择,其余槽位填了报错)。`summarizer: "llm"` 把压缩交给当前模型层(调用计入 LlmUsage 事件与 metrics;echo 内置模型下摘要无压缩价值,接真实模型层后使用)。
 

@@ -35,3 +35,5 @@
 | 默认 features 下 spawn 失败用例不编译 | release 测试计数与 TODO 基线差 1 | TODO/README 注明构建条件 | 永久边界（feature 门控即目的） |
 | SDK 判分是内核语义的手工移植 | 三处手工同步 | parity 测试锁定 | 永久边界（跨语言无共享实现） |
 | MCP 工具名不加前缀 | 多个 MCP server 暴露同名工具、或与内置工具同名时 `ToolRegistry::register` 报错（装配失败） | 单 server 部署；部署前确保工具名唯一 | 若需求触发再加 `<server>__` 前缀选项 |
+| 非 LLM 远端槽位无重试/熔断 | tools/permission/hooks/state_store 等插件僵死时每次调用等满超时 | llm 有熔断+重试；其余靠 deadline 快速失败 | 需求触发：熔断器推广到全部槽位 |
+| LocalSandbox 非隔离沙箱 | `local` 只做超时/输出上限，无文件系统/网络隔离 | 文档明示仅供本机可信命令；不可信代码接沙箱扩展 | 永久边界（沙箱强度取决于扩展实现） |

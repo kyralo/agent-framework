@@ -9,7 +9,7 @@
 
 **异步 delegate**（`async: true`）：
 - `start_handle(profile)` 返回 `(handle, cancel_flag)`——注册表条目与子运行 Budget 持有**同一个**取消 Arc。
-- 子运行在独立线程 `Builder::spawn`（命名 `async-delegate-{handle}`）驱动；RAII guard 保证进程级计数递减（panic 安全）；spawn 失败 → 计数回退 + 条目 failed + 错误结果（`test-hooks` feature 注入测试，变异验证过 fetch_sub 缺失会被抓）。
+- 子运行在独立线程 `Builder::spawn`（命名 `async-delegate-{handle}`）驱动；线程**预生成 child_run_id** 并经 `start_with_run_id` 传入——取消/失败走 Err 路径拿不到 RunState，`delegate_result` 仍能凭 run_id 回放子运行；RAII guard 保证进程级计数递减（panic 安全）；spawn 失败 → 计数回退 + 条目 failed + 错误结果（`test-hooks` feature 注入测试，变异验证过 fetch_sub 缺失会被抓）。
 - 父运行立即拿到 handle + `DelegateStarted` 事件；`delegate_result {handle}` 轮询（running/cancelling/finished/failed/cancelled + child_run_id），`{cancel:true}` 置位取消。
 
 ## 取消传播（组合标记）

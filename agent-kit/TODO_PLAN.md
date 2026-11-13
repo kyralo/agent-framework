@@ -9,7 +9,7 @@
 
 | 目标 | 数量 | 命令 |
 |---|---|---|
-| Rust | 235 个 `#[test]`（src 100 + tests 135；其中 5 个 bench 默认 ignored，实跑 230；debug 构建 + `test-hooks` feature，默认 features/release 少 1 个钩子用例） | `cd core && cargo test --all-features` |
+| Rust | 238 个 `#[test]`（src 102 + tests 136；其中 5 个 bench 默认 ignored，实跑 233；debug 构建 + `test-hooks` feature，默认 features/release 少 1 个钩子用例） | `cd core && cargo test --all-features` |
 | Python SDK | 25 | `cd sdk-python && python -m unittest discover -s tests` |
 | TypeScript SDK | 24 | `cd sdk-typescript && npm test` |
 | Java SDK | 34 | `cd sdk-java && mvn test` |

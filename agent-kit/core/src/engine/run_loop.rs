@@ -335,6 +335,13 @@ fn specs_for(rt: &Runtime, profile: &crate::engine::registry::manifest::Profile,
 
 /// 开始一次新运行并驱动到结束或挂起。
 pub fn start(rt: &Runtime, req: RunRequest) -> Result<RunState> {
+    start_with_run_id(rt, req, new_id("r"))
+}
+
+/// 显式指定 run_id 的启动：异步委派线程用它**预生成** child_run_id——
+/// 子运行取消/失败走 Err 路径拿不到 RunState，delegate_result 仍能凭
+/// run_id 回放/归因子运行（否则 cancelled 条目没有 child_run_id）。
+pub(crate) fn start_with_run_id(rt: &Runtime, req: RunRequest, run_id: String) -> Result<RunState> {
     let profile_name = req.profile.clone().unwrap_or_else(|| "default".to_string());
     rt.profile(&profile_name)?;
     let (parent_run_id, depth, budget, inherited_roles) = match &req.parent {
@@ -376,7 +383,7 @@ pub fn start(rt: &Runtime, req: RunRequest) -> Result<RunState> {
         hooks_on_memory_read(rt, &mem_ctx, &req.input, &mut notes);
     }
     let mut state = RunState {
-        run_id: new_id("r"),
+        run_id,
         parent_run_id,
         session_id: req.session_id.clone().unwrap_or_else(|| new_id("s")),
         profile: profile_name,
@@ -1044,6 +1051,7 @@ fn delegate(rt: &Runtime, state: &RunState, budget: &Budget, call: &ToolCall) ->
         let profile2 = profile.clone();
         let input2 = input.clone();
         let handle2 = handle.clone();
+        let child_run_id2 = crate::engine::state::new_id("r");
         let budget2 = budget.clone().with_cancel(cancel_flag.clone());
         let parent_id = state.run_id.clone();
         let state_session = state.session_id.clone();
@@ -1066,7 +1074,7 @@ fn delegate(rt: &Runtime, state: &RunState, budget: &Budget, call: &ToolCall) ->
                     roles: parent_roles,
                 }),
             };
-            match start(&rt2, req) {
+            match start_with_run_id(&rt2, req, child_run_id2.clone()) {
                 Ok(c) if c.status == RunStatus::Finished => {
                     rt2.async_delegates.finish(&handle2, Some(c.run_id), c.answer, None);
                 }
@@ -1074,7 +1082,7 @@ fn delegate(rt: &Runtime, state: &RunState, budget: &Budget, call: &ToolCall) ->
                     rt2.async_delegates.finish(&handle2, Some(c.run_id), None, Some(format!("child ended in status {:?}", c.status)));
                 }
                 Err(e) => {
-                    rt2.async_delegates.finish(&handle2, None, None, Some(e.to_string()));
+                    rt2.async_delegates.finish(&handle2, Some(child_run_id2), None, Some(e.to_string()));
                 }
             }
         };
@@ -1233,10 +1241,13 @@ mod delegate_registry_tests {
         reg.finish(&h2, None, None, Some("upstream reported: operation cancelled by remote".into()));
         assert_eq!(reg.get(&h2).unwrap().status, "failed");
 
-        // ③ 嵌套异步:祖先 handle 被取消,本条目 flag 未置位,但错误是 Budget 取消文案 → cancelled
+        // ③ 嵌套异步:祖先 handle 被取消,本条目 flag 未置位,但错误是 Budget 取消文案 → cancelled；
+        //    Err 路径现在也带预生成的 child_run_id（取消场景可按子 run 回放）
         let (h3, _) = reg.start_handle("p");
-        reg.finish(&h3, None, None, Some("run cancelled by parent".into()));
-        assert_eq!(reg.get(&h3).unwrap().status, "cancelled");
+        reg.finish(&h3, Some("r-9".to_string()), None, Some("run cancelled by parent".into()));
+        let e3 = reg.get(&h3).unwrap();
+        assert_eq!(e3.status, "cancelled");
+        assert_eq!(e3.child_run_id.as_deref(), Some("r-9"), "取消条目应记录 child_run_id");
 
         // ④ 取消请求后子运行抢先跑完（竞争窗口）→ finished,错误为空
         let (h4, _) = reg.start_handle("p");

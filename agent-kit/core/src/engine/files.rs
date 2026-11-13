@@ -5,7 +5,8 @@
 //! - file_edit：精确旧串替换（唯一匹配否则报错并给出候选——防呆设计）
 //! - file_write：整文件写（写副作用，RBAC 管控需审批）
 //!
-//! 安全：路径白名单限定工作区（manifest 的 sandbox.workdir 或环境变量 AGENT_KIT_WORKDIR），
+//! 安全：路径白名单限定工作区。工作区根优先级：测试覆盖(thread_local) >
+//! manifest `[sandbox.config] workdir` > 环境变量 `AGENT_KIT_WORKDIR` > 进程 cwd。
 //! 拒绝绝对路径穿越与 `..` 逃逸。
 
 use std::path::{Path, PathBuf};
@@ -18,14 +19,34 @@ use crate::error::{AgentError, Result};
 /// 工具结果的最大返回长度（超出截断并提示用 offset 读后续）。
 const MAX_READ: usize = 64 * 1024;
 
-fn workdir() -> PathBuf {
+/// manifest `[sandbox.config] workdir` 的运行时覆盖（Runtime::build 装配时设置一次）。
+static WORKDIR_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// 设置 manifest 声明的工作区根（`sandbox.config.workdir`）。装配层调用；重复调用以最后一次为准。
+pub fn set_workdir_override(dir: impl Into<PathBuf>) {
+    *WORKDIR_OVERRIDE.write().expect("workdir override poisoned") = Some(dir.into());
+}
+
+/// 清除 manifest 工作区覆盖（测试隔离用）。
+pub fn clear_workdir_override() {
+    *WORKDIR_OVERRIDE.write().expect("workdir override poisoned") = None;
+}
+
+/// 当前工作区根。文件三件套与 coding 工具共用。
+pub fn workdir() -> PathBuf {
+    if let Some(p) = TEST_WORKDIR.with(|t| t.borrow().clone()) {
+        return p;
+    }
+    if let Some(p) = WORKDIR_OVERRIDE.read().expect("workdir override poisoned").clone() {
+        return p;
+    }
     std::env::var("AGENT_KIT_WORKDIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default())
 }
 
 thread_local! {
-    /// 测试用的工作区覆盖（避免进程级 env 竞态）。
+    /// 测试用的工作区覆盖（避免进程级 env 竞态；优先级最高）。
     static TEST_WORKDIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -43,10 +64,7 @@ fn resolve_path(rel: &str) -> Result<PathBuf> {
             return Err(AgentError::Tool(format!("'..' not allowed in path: {rel}")));
         }
     }
-    let full = TEST_WORKDIR.with(|t| {
-        t.borrow().clone().unwrap_or_else(workdir)
-    }).join(p);
-    Ok(full)
+    Ok(workdir().join(p))
 }
 
 fn read_spec() -> ToolSpec {

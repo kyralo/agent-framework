@@ -3,19 +3,14 @@
 //! - `git_status` / `git_diff` / `git_commit`:只读两件 + 提交(写,需审批)
 //! - `code_search`: 递归正则搜索(限工作区,零依赖——逐文件逐行子串/简易通配)
 //!
-//! 与文件三件套同享 `AGENT_KIT_WORKDIR` 白名单与 RBAC 治理。
+//! 与文件三件套同享工作区白名单（manifest `[sandbox.config] workdir` / `AGENT_KIT_WORKDIR`）与 RBAC 治理。
 
 use serde_json::{json, Value};
 use std::sync::Arc;
 
 use crate::contracts::{CallCtx, Sandbox, SideEffect, Tool, ToolResult, ToolSpec};
+use crate::engine::files::workdir;
 use crate::error::{AgentError, Result};
-
-fn workdir() -> std::path::PathBuf {
-    std::env::var("AGENT_KIT_WORKDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default())
-}
 
 /// POSIX 单引号转义:模型可控的参数(git commit -m、ref)进 `sh -c` 前必须引用,
 /// 否则参数内容就是任意 shell 注入。

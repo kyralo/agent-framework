@@ -89,6 +89,9 @@ pub struct PipelineConfig {
     pub listen: String,
     #[serde(default = "default_connect_timeout_ms")]
     pub connect_timeout_ms: u64,
+    /// Prometheus /metrics 端口（不启用 = None）。环境变量 AGENT_KIT_METRICS_PORT 优先。
+    #[serde(default)]
+    pub metrics_port: Option<u16>,
 }
 
 fn default_listen() -> String {
@@ -100,7 +103,7 @@ fn default_connect_timeout_ms() -> u64 {
 
 impl Default for PipelineConfig {
     fn default() -> Self {
-        PipelineConfig { listen: default_listen(), connect_timeout_ms: default_connect_timeout_ms() }
+        PipelineConfig { listen: default_listen(), connect_timeout_ms: default_connect_timeout_ms(), metrics_port: None }
     }
 }
 
@@ -467,6 +470,17 @@ impl Manifest {
                         None => errs.push(format!("{layer}.{name}: builtin 'mcp' requires a config table")),
                     }
                 }
+                if name == "sandbox" {
+                    if let Some(cfgv) = &cfg.config {
+                        if !cfgv.is_object() {
+                            errs.push(format!("{layer}.{name}: config must be an object"));
+                        } else if let Some(w) = cfgv.get("workdir") {
+                            if !w.is_string() || w.as_str().unwrap_or("").trim().is_empty() {
+                                errs.push(format!("{layer}.{name}: config.workdir must be a non-empty string"));
+                            }
+                        }
+                    }
+                }
                 if let Some(sum) = &cfg.summarizer {
                     if name != "context" {
                         errs.push(format!("{layer}.{name}: 'summarizer' is a context-slot option"));
@@ -485,7 +499,7 @@ impl Manifest {
                 }
                 if !def.wired {
                     errs.push(format!(
-                        "{layer}.{name}: extensions are not supported for this slot yet (pipeline not wired). Configure a builtin instead (available: {}); pipeline extension support is on the roadmap",
+                        "{layer}.{name}: extensions are not supported for this slot — configure a builtin instead (available: {})",
                         def.builtins.join("/")
                     ));
                 }
@@ -771,4 +785,35 @@ builtin = "no_such_builtin"
         assert!(Manifest::load(&bare_path).is_ok());
         std::fs::remove_dir_all(&dir).ok();
     }
+    #[test]
+    fn sandbox_config_workdir_validation() {
+        let ok = r#"{"manifest_version":1,"protocol_version":1,
+            "layers":{"foundation":{"sandbox":{"builtin":"local","config":{"workdir":"/tmp/ws"}}}}}"#;
+        Manifest::parse(ok).unwrap().validate().unwrap();
+
+        for bad in [
+            r#"{"manifest_version":1,"protocol_version":1,
+                "layers":{"foundation":{"sandbox":{"builtin":"local","config":{"workdir":42}}}}}"#,
+            r#"{"manifest_version":1,"protocol_version":1,
+                "layers":{"foundation":{"sandbox":{"builtin":"local","config":{"workdir":"  "}}}}}"#,
+            r#"{"manifest_version":1,"protocol_version":1,
+                "layers":{"foundation":{"sandbox":{"builtin":"local","config":"nope"}}}}"#,
+        ] {
+            let err = Manifest::parse(bad).unwrap().validate().unwrap_err();
+            assert!(
+                err.to_string().contains("foundation.sandbox: config"),
+                "应报 sandbox config 校验错: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn pipeline_metrics_port_parses() {
+        let with = r#"{"manifest_version":1,"protocol_version":1,
+            "pipeline":{"listen":"127.0.0.1:7878","metrics_port":9091}}"#;
+        assert_eq!(Manifest::parse(with).unwrap().pipeline.metrics_port, Some(9091));
+        let without = r#"{"manifest_version":1,"protocol_version":1}"#;
+        assert_eq!(Manifest::parse(without).unwrap().pipeline.metrics_port, None);
+    }
+
 }
