@@ -151,6 +151,33 @@ class AgentKitEvaluateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             kit.evaluate([{"input": "x", "expect": "x"}], k=0)
 
+    def test_evaluate_rule_matching_trims_actual_output_but_not_expected(self):
+        """三语言 + 内核一致语义：exact 只忽略实际输出首尾空白，期望值按字面比较；
+        缺省 contains 也基于 trim 后的实际输出。"""
+        import unittest.mock as mock
+        answers = iter([" abc \n", "abc", " foo ", "foo"])
+
+        def fake_run(input_text, profile=None):
+            rr = mock.MagicMock()
+            rr.answer = next(answers)
+            rr.steps = 1
+            rr.status = "finished"
+            return rr
+
+        with mock.patch.object(AgentKit, "run", side_effect=fake_run):
+            kit = AgentKit.__new__(AgentKit)
+            report = kit.evaluate(
+                [
+                    {"name": "exact-trims-actual", "input": "a", "expect": "exact:abc"},
+                    {"name": "exact-keeps-needle", "input": "b", "expect": "exact: abc "},
+                    {"name": "default-trims-actual", "input": "c", "expect": " foo "},
+                    {"name": "default-contains", "input": "d", "expect": "foo"},
+                ],
+                k=1,
+            )
+        runs = [t["runs"][0]["pass"] for t in report["tasks"]]
+        self.assertEqual(runs, [True, False, False, True])
+
 
 if __name__ == "__main__":
     unittest.main()

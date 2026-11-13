@@ -12,6 +12,13 @@ path = "src/lib.rs"
 name = "agent-kit"
 path = "src/main.rs"
 
+# 测试专用钩子（spawn 失败注入）。默认关闭：任何构建（含 debug/release）都不含钩子；
+# 引擎自身的集成测试经 `cargo test --all-features` 显式开启（CI 同款）。
+# `test-hooks` 只用于引擎自身的测试——生产代码不得调用 force_next_spawn_failure，
+# **发布/部署产物请使用默认 features 构建**（`cargo build --release`），勿开启本 feature。
+[features]
+test-hooks = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

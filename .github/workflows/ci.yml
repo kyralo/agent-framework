@@ -14,9 +14,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: cargo test
+      - name: cargo test (all features)
+        # --all-features: test-hooks 钩子与 spawn 失败用例默认关闭,CI 显式开启
+        run: cargo test --locked --all-features
+      - name: cargo test (default features)
+        # 默认构建走另一条编译分支(钩子编译排除、take_forced_spawn_failure -> false)——
+        # 与 all-features 双向门禁,防止改动只被其中一边看到
         run: cargo test --locked
-      - name: cargo clippy (warnings are errors)
+      - name: cargo clippy (all features, warnings are errors)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: cargo clippy (default features, warnings are errors)
         run: cargo clippy --locked --all-targets -- -D warnings
 
   python:

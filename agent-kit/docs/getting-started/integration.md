@@ -190,9 +190,10 @@ agent-kit run "your prompt" --manifest manifest.toml --expect "关键词"
 
 三语言 SDK 提供 `evaluate(tasks, k, judge)`：入口进程内跑批（复用 `run`），规则前缀
 `contains/exact:/starts:/ends:` 本地判分（`how` 报实际匹配的前缀名，无前缀报 `contains`，
-三语言一致）；`judge:<标准>` 走 judge 回调——把 SDK 的 llm 适配器包成
-`(criteria, answer) -> bool` 传入即可。任务 `profile` 为空串视同未设置（三语言一致的
-约定），回退调用方默认/default；`profile` 透传语义有测试固定（评测必须跑在目标 agent 上）。返回 `summary`（Pass@k/Pass^k）
+三语言一致）。判分与内核 evaluator 同语义：**只忽略实际输出的首尾空白，期望值按字面比较**
+（`exact:␣abc␣`——`␣` 表示空格——不匹配 `abc`，因为期望值按字面比较；缺省 contains 也基于 trim 后的输出）。`judge:<标准>` 走 judge
+回调——把 SDK 的 llm 适配器包成 `(criteria, answer) -> bool` 传入即可。任务 `profile` 为空串
+视同未设置（三语言一致的约定），回退调用方默认/default。返回 `summary`（Pass@k/Pass^k）
 与逐任务明细；不依赖内核 CLI，插件型 Agent 无需外部评测进程。
 
 管线已接通**全部 11 个槽位**。`required: true` 对所有槽位生效：声明扩展的插件未接入时装配失败，而不是静默降级到内置。

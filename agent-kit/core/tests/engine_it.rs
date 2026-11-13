@@ -1789,12 +1789,15 @@ fn delegate_result_unknown_handle_is_an_error() {
     assert!(r.is_error && r.content.contains("unknown delegate handle"), "{}", r.content);
 }
 
+// 测试钩子仅存在于 test-hooks feature 构建（默认关闭,CI 经 --all-features 开启）。
+#[cfg(feature = "test-hooks")]
 #[test]
 fn spawn_failure_rolls_back_counter_and_marks_entry_failed() {
     let _async_serial = ASYNC_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     // spawn 失败路径:fetch_add 之后线程创建报错——没有线程体,RAII guard 不会
     // 兜底,必须显式回退计数（否则 draining 白等 30s grace）并把条目标记 failed。
-    // 真实 EAGAIN 无法稳定触发,经 FORCE_SPAWN_FAILURE 测试钩子注入。
+    // 真实 EAGAIN 无法稳定触发,经 test-hooks 测试钩子注入;guard 必须**绑定**
+    // （must_use）,Drop 时复位标志,测试 panic 也不会把标志留给后续用例。
     // delegate 是引擎保留名（Exec::Delegate 特殊分发,不在注册表）,经 Script 驱动。
     let m = agent_kit::manifest::Manifest::parse(
         r#"{"manifest_version":1,"protocol_version":1,
@@ -1804,7 +1807,7 @@ fn spawn_failure_rolls_back_counter_and_marks_entry_failed() {
         Message::assistant_tool_calls(vec![call("a1", "delegate", json!({"profile":"default","input":"x","async":true}))]),
         Message::assistant("done"),
     ]);
-    agent_kit::engine::run_loop::force_next_spawn_failure();
+    let _spawn_fail = agent_kit::engine::run_loop::force_next_spawn_failure();
     let st = rt.run("spawn failure test").unwrap();
     assert_eq!(st.answer.as_deref(), Some("done"), "父运行应带着错误结果继续");
     let results: Vec<String> = st.messages.iter().filter(|mm| mm.tool_call_id.is_some()).map(|mm| mm.content.clone()).collect();

@@ -193,16 +193,46 @@ impl Drop for AsyncRunningGuard {
     }
 }
 
-/// 测试钩子（#[doc(hidden)]，勿在生产代码使用）：置位后**下一次**异步 delegate 的
-/// 线程创建短路失败——spawn 失败路径（计数回退/条目标记 failed）无法用常规手段
-/// 触发，真实 EAGAIN 依赖系统资源状态。swap 语义自动复位。
-#[doc(hidden)]
+/// 测试钩子（仅 `test-hooks` feature 构建存在，默认关闭）：置位后**下一次**异步
+/// delegate 的线程创建短路失败——spawn 失败路径（计数回退/条目标记 failed）无法用
+/// 常规手段触发，真实 EAGAIN 依赖系统资源状态。
+#[cfg(feature = "test-hooks")]
 static FORCE_SPAWN_FAILURE: AtomicBool = AtomicBool::new(false);
 
-/// 置位下一次异步 delegate 的 spawn 失败（测试专用，见 FORCE_SPAWN_FAILURE）。
+/// 置位下一次异步 delegate 的 spawn 失败，返回的 guard 在 Drop 时复位标志——
+/// 测试 panic/提前退出也不会把标志留给后续用例（避免跨用例污染）。
+/// 标志被 spawn 消费时 swap(false) 已复位，guard 再清一次是幂等的。
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub fn force_next_spawn_failure() {
+pub struct SpawnFailureGuard;
+
+#[cfg(feature = "test-hooks")]
+impl Drop for SpawnFailureGuard {
+    fn drop(&mut self) {
+        FORCE_SPAWN_FAILURE.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 置位下一次异步 delegate 的 spawn 失败（测试专用；仅 `test-hooks` 构建存在）。
+/// 返回的 guard **必须绑定**（`let _g = force_next_spawn_failure();`）——
+/// 不绑定会在语句结束立即 Drop 清掉标志，注入静默失效。
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[must_use = "不绑定 guard 会在语句结束立刻复位标志,注入失效"]
+pub fn force_next_spawn_failure() -> SpawnFailureGuard {
     FORCE_SPAWN_FAILURE.store(true, Ordering::SeqCst);
+    SpawnFailureGuard
+}
+
+/// 取走一次强制失败请求：`test-hooks` 构建查标志，默认构建恒 false（无任何开销）。
+#[cfg(feature = "test-hooks")]
+fn take_forced_spawn_failure() -> bool {
+    FORCE_SPAWN_FAILURE.swap(false, Ordering::SeqCst)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn take_forced_spawn_failure() -> bool {
+    false
 }
 
 /// delegate_result 内置工具：按 handle 查询异步 delegate 的状态与结果。
@@ -1050,9 +1080,9 @@ fn delegate(rt: &Runtime, state: &RunState, budget: &Budget, call: &ToolCall) ->
         };
         // Builder::spawn 而非 thread::spawn：线程创建失败（资源耗尽）时回退——
         // 计数回退 + 条目标记 failed + 返回错误结果，而不是 panic 把父运行炸掉。
-        // FORCE_SPAWN_FAILURE 是测试钩子（见其文档）；生产路径一次 swap(false) 即过。
+        // take_forced_spawn_failure 是 debug-only 测试钩子（release 恒 false）。
         // JoinHandle 立即丢弃（detached），与旧实现一致。
-        let spawned: std::io::Result<()> = if FORCE_SPAWN_FAILURE.swap(false, Ordering::SeqCst) {
+        let spawned: std::io::Result<()> = if take_forced_spawn_failure() {
             Err(std::io::Error::new(std::io::ErrorKind::ResourceBusy, "simulated spawn failure (test hook)"))
         } else {
             std::thread::Builder::new()

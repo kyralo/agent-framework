@@ -59,7 +59,8 @@ agent-kit/
 
 ```bash
 # 基座的单元与集成测试（含纯 Rust 假入口 + 假插件走完整管线与控制连接）
-cd core && cargo test
+# --all-features 开启 test-hooks 测试钩子（spawn 失败注入用例；CI 同款命令）
+cd core && cargo test --all-features
 
 # 纯内置，不需要 Java
 cargo run -- run "what time is it" --manifest ../manifest.minimal.json

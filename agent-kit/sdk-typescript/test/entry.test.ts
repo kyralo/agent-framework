@@ -138,3 +138,27 @@ test("AgentKit.evaluate aggregates pass metrics with rule and judge", async () =
   assert.equal(report.tasks[0].pass_hat_k, 1.0);
   assert.equal(report.tasks[1].pass_hat_k, 0.0);
 });
+
+test("AgentKit.evaluate rule matching trims actual output but not expected", async () => {
+  // 三语言 + 内核一致语义:exact 只忽略实际输出首尾空白,期望值按字面比较;
+  // 缺省 contains 也基于 trim 后的实际输出。
+  const answers = [" abc \n", "abc", " foo ", "foo"];
+  const stub = { run: () => Promise.resolve(new RunResult({
+    run_id: "r", session_id: "s", status: "finished",
+    answer: answers.shift() ?? "", steps: 1, events: [], resume_token: null,
+  })) };
+  const report = await (AgentKit.prototype as any).evaluate.call(
+    stub,
+    [
+      { name: "exact-trims-actual", input: "a", expect: "exact:abc" },
+      { name: "exact-keeps-needle", input: "b", expect: "exact: abc " },
+      { name: "default-trims-actual", input: "c", expect: " foo " },
+      { name: "default-contains", input: "d", expect: "foo" },
+    ],
+    1,
+  );
+  assert.equal(report.tasks[0].runs[0].pass, true);
+  assert.equal(report.tasks[1].runs[0].pass, false);
+  assert.equal(report.tasks[2].runs[0].pass, false);
+  assert.equal(report.tasks[3].runs[0].pass, true);
+});

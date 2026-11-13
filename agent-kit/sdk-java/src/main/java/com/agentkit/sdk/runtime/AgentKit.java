@@ -204,7 +204,9 @@ public final class AgentKit implements AutoCloseable {
             if (expect.startsWith(p[0])) {
                 String needle = expect.substring(p[0].length());
                 boolean pass = switch (p[1]) {
-                    case "exact" -> a.equals(needle.trim());
+                    // 与内核/Python/TS 同语义：只忽略**实际输出**的首尾空白，
+                    // 期望值按字面比较（needle 不 trim）。
+                    case "exact" -> a.equals(needle);
                     case "starts" -> a.startsWith(needle);
                     case "ends" -> a.endsWith(needle);
                     default -> a.contains(needle);

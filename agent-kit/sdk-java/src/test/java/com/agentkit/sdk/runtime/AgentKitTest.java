@@ -115,6 +115,31 @@ class AgentKitTest {
     }
 
     @Test
+    void evaluateWhitespaceSemanticsMatchKernelAndOtherSdks() throws Exception {
+        // 内核 exact 只忽略实际输出的首尾空白,期望值按字面比较:
+        //   exact:abc vs " abc \n" → pass
+        //   exact: abc  vs "abc"    → fail(needle 不 trim)
+        // 缺省 contains 同样基于 trim 后的实际输出:
+        //   " foo " vs " foo "      → fail(实际输出 trim 后是 "foo")
+        String[] answers = {" abc \n", "abc", " foo ", "foo"};
+        AtomicInteger idx = new AtomicInteger();
+        AgentKit.RunFn stub = (input, profile) -> new RunResult(
+                "r", "s", "finished", answers[idx.getAndIncrement()], 1, null, null, null);
+        JsonNode report = AgentKit.evaluateWith(
+                stub,
+                List.of(
+                        Map.of("name", "exact-trims-actual", "input", "a", "expect", "exact:abc"),
+                        Map.of("name", "exact-keeps-needle", "input", "b", "expect", "exact: abc "),
+                        Map.of("name", "default-trims-actual", "input", "c", "expect", " foo "),
+                        Map.of("name", "default-contains", "input", "d", "expect", "foo")),
+                1, null);
+        assertTrue(report.path("tasks").get(0).path("runs").get(0).path("pass").asBoolean());
+        assertFalse(report.path("tasks").get(1).path("runs").get(0).path("pass").asBoolean());
+        assertFalse(report.path("tasks").get(2).path("runs").get(0).path("pass").asBoolean());
+        assertTrue(report.path("tasks").get(3).path("runs").get(0).path("pass").asBoolean());
+    }
+
+    @Test
     void evaluatePassesTaskProfileToRun() throws Exception {
         // "subagent 用其他模型"的前提:task.profile 必须透传给 run——
         // 否则评测跑在默认 profile/主模型上,评的不是目标 agent。

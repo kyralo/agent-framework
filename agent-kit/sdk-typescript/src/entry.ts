@@ -290,21 +290,19 @@ export class AgentKit {
     tasks: { name?: string; input: string; expect: string; runs: { pass: boolean; steps: number; status: string; how: string }[]; pass_at_k: number; pass_hat_k: number }[];
   }> {
     if (k < 1) throw new Error("k must be >= 1");
+    // 规则判分（judge: 由下方 judgeVerify 先行分流，这里只处理规则前缀）。
+    // 与内核/Python/Java 同语义：只忽略**实际输出**的首尾空白，期望值按字面比较。
     const verify = (expect: string, answer: string): [boolean, string] => {
-      if (expect.startsWith("judge:")) {
-        if (!judge) return [false, "judge requested but no judge callable provided"];
-        return [false, "judge-async"]; // 占位,下方异步处理
-      }
       const a = answer.trim();
       for (const [prefix, fn] of [
-        ["exact:", (x: string, y: string) => x === y.trim()],
+        ["exact:", (x: string, y: string) => x === y],
         ["starts:", (x: string, y: string) => y.startsWith(x)],
         ["ends:", (x: string, y: string) => y.endsWith(x)],
         ["contains:", (x: string, y: string) => y.includes(x)],
       ] as const) {
         if (expect.startsWith(prefix)) return [fn(expect.slice(prefix.length), a), prefix.slice(0, -1)];
       }
-      return [answer.includes(expect), "contains"];
+      return [a.includes(expect), "contains"];
     };
     const judgeVerify = async (expect: string, answer: string): Promise<[boolean, string]> => {
       if (!expect.startsWith("judge:")) return verify(expect, answer);
