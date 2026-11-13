@@ -12,8 +12,8 @@
 //!
 //! `expect` 支持内置评测器的规则前缀（`contains:`/`exact:`/`starts:`/`ends:`，缺省 `contains`）
 //! 与 `judge:<评判标准>` 前缀——LLM-as-judge 经当前模型层打分，严格口径：回答不以 PASS
-//! 开头即 FAIL。judge 复用被评模型（自评偏差，已知限制）；profile.llm 路由后，run_loop 的
-//! 评测门用该 profile 的模型而本 CLI 用全局主模型——分层配置下两者不一致，属已知差异。
+//! 开头即 FAIL。judge 经 `--judge-profile <名>` 路由到该 profile 的模型（缺省全局主
+//! 模型；自评偏差仍是已知限制）；传与被评任务相同的 profile 即可复现运行门口径。
 //! echo 内置下开放式任务无法通过，属预期。
 //!
 //! 装配语义与 `run` 命令完全一致：清单声明了扩展才起管线等待接入；required 插件缺失 → 装配
@@ -47,6 +47,10 @@ pub struct EvalOpts {
     pub state_dir: Option<String>,
     /// 汇总以单条 JSON 输出到 stdout（进度仍走 stderr），CI 可直接解析。
     pub json: bool,
+    /// judge 的模型路由：`judge:<标准>` 的打分经该 profile 的模型（缺省全局主模型）。
+    /// 解决"运行门用 profile 模型而 CLI judge 用全局主模型"的口径差异——
+    /// 传与被评任务相同的 profile 即可复现运行门口径。
+    pub judge_profile: Option<String>,
 }
 
 /// 自动批准的前端：评测跑批用；不打印事件（进度由逐 run 行输出承担）。
@@ -117,7 +121,13 @@ pub fn pass_hat_k(passed: &[bool]) -> f64 {
 /// 判分：`judge:` 前缀走 LLM-as-judge（经当前模型层），其余交内置评测器的前缀规则。
 /// 评测槽被清单关闭时回退 `ContainsEvaluator`，保证 eval 始终可用。
 /// judge 调用消耗的 tokens 记入 `judge_tokens`（它不产生 LlmUsage 事件）。
-fn verify(rt: &Runtime, task: &EvalTask, answer: &str, judge_tokens: &AtomicU64) -> (bool, String) {
+fn verify(
+    rt: &Runtime,
+    task: &EvalTask,
+    answer: &str,
+    judge_tokens: &AtomicU64,
+    judge_profile: Option<&str>,
+) -> (bool, String) {
     if let Some(criteria) = task.expect.strip_prefix("judge:") {
         let ctx = CallCtx {
             session_id: String::new(),
@@ -134,7 +144,12 @@ fn verify(rt: &Runtime, task: &EvalTask, answer: &str, judge_tokens: &AtomicU64)
             tools: vec![],
             status_bar: None,
         };
-        return match rt.llm.complete(&ctx, &req) {
+        // judge 模型路由：--judge-profile 指定则用该 profile 的模型，否则全局主模型。
+        let judge_llm = judge_profile
+            .and_then(|p| rt.profile(p).ok())
+            .map(|p| rt.llm_for(&p))
+            .unwrap_or_else(|| rt.llm.clone());
+        return match judge_llm.complete(&ctx, &req) {
             Ok(resp) => {
                 judge_tokens.fetch_add(resp.total_tokens, Ordering::SeqCst);
                 let passed = resp.message.content.trim().to_uppercase().starts_with("PASS");
@@ -246,7 +261,7 @@ pub fn run(manifest_path: &str, task_set_path: &str, k: u32, opts: EvalOpts) -> 
             };
             let status = format!("{:?}", state.status);
             let answer = state.answer.clone().unwrap_or_default();
-            let (passed, detail) = verify(&rt, task, &answer, &judge_tokens);
+            let (passed, detail) = verify(&rt, task, &answer, &judge_tokens, opts.judge_profile.as_deref());
             let note = if state.status != RunStatus::Finished {
                 format!(" ({status})")
             } else {

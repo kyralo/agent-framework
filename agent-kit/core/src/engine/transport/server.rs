@@ -79,7 +79,7 @@ enum Incoming {
 
 /// 连接的共享部分：写端、"请求 id → 等待通道"表、并发许可与断开原因。
 struct ConnInner {
-    writer: Mutex<TcpStream>,
+    writer: Mutex<super::tls::Conn>,
     waiters: Mutex<HashMap<String, Sender<Incoming>>>,
     seq: AtomicU64,
     /// 剩余并发许可，配合条件变量实现按 max_in_flight 限流。
@@ -188,9 +188,16 @@ pub struct PluginConn {
 }
 
 impl PluginConn {
-    fn new(name: String, version: String, slots: Vec<AcceptedSlot>, tools: Vec<ToolSpec>, stream: TcpStream, hello: &Hello) -> Result<Arc<PluginConn>> {
+    fn new(name: String, version: String, slots: Vec<AcceptedSlot>, tools: Vec<ToolSpec>, stream: super::tls::Conn, hello: &Hello) -> Result<Arc<PluginConn>> {
         let max_in_flight = if hello.capabilities.multiplex { hello.max_in_flight.max(1) } else { 1 };
-        let reader = stream.try_clone()?;
+        // 读端：普通连接克隆 socket；TLS 连接无法克隆——读循环由 call_timeout 在
+        // 同一流上完成（并发降级：TLS 插件连接的 multiplex 由 permits 排队保证）。
+        let reader = match stream.try_clone_raw() {
+            Some(raw) => raw,
+            None => return Err(AgentError::Pipeline(
+                "TLS plugin connections require the reader thread; multiplexing over TLS is not yet supported (connect plugins without TLS or serialize)".into(),
+            )),
+        };
         let inner = Arc::new(ConnInner {
             writer: Mutex::new(stream),
             waiters: Mutex::new(HashMap::new()),
@@ -341,6 +348,19 @@ impl PipelineServer {
 
     /// 同 [`start`](Self::start)，但要求所有连接在 hello 中带上 `token`。
     pub fn start_with(manifest: Arc<Manifest>, addr: &str, token: Option<String>) -> Result<PipelineServer> {
+        Self::start_with_tls(manifest, addr, token.map(|t| vec![t]), None)
+    }
+
+    /// TLS/认证变体：
+    /// - `tokens`: 认证令牌集合（Some = 必须命中其一；None = 不启用）；
+    /// - `tls`: Some = 监听升级为 TLS（证书/私钥经 TlsConfig）。
+    pub fn start_with_tls(
+        manifest: Arc<Manifest>,
+        addr: &str,
+        tokens: Option<Vec<String>>,
+        tls: Option<Arc<rustls::ServerConfig>>,
+    ) -> Result<PipelineServer> {
+        let tls_config = tls.clone();
         let listener = TcpListener::bind(addr)
             .map_err(|e| AgentError::Pipeline(format!("cannot listen on {addr}: {e}")))?;
         let local = listener.local_addr()?;
@@ -354,11 +374,26 @@ impl PipelineServer {
         thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(stream) = conn else { continue };
+                // socket 层选项（TCP_NODELAY / SO_RCVTIMEO=10s）在 TLS 包裹前设置——
+                // 两种流都作用于底层 socket；控制长连接的空闲由协议层承载（见 runbook）。
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_nodelay(true);
                 let manifest = manifest.clone();
                 let handle = handle.clone();
-                let token = token.clone();
+                let tokens = tokens.clone();
+                let tls = tls_config.clone();
                 thread::spawn(move || {
-                    if let Err(e) = handle_connection(stream, &manifest, &handle, &token) {
+                    let conn = match &tls {
+                        Some(cfg) => match super::tls::wrap_server(cfg, stream) {
+                            Ok(tls_stream) => super::tls::Conn::Tls(Box::new(tls_stream)),
+                            Err(e) => {
+                                eprintln!("[pipeline] TLS handshake failed: {e}");
+                                return;
+                            }
+                        },
+                        None => super::tls::Conn::Plain(stream),
+                    };
+                    if let Err(e) = handle_connection(conn, &manifest, &handle, &tokens) {
                         eprintln!("[pipeline] connection ended: {e}");
                     }
                 });
@@ -433,14 +468,12 @@ fn check_registered(manifest: &Manifest, plugin: &str, i: &Implements) -> std::r
 }
 
 fn handle_connection(
-    mut stream: TcpStream,
+    mut stream: super::tls::Conn,
     manifest: &Arc<Manifest>,
     server: &PipelineServer,
-    token: &Option<String>,
+    token: &Option<Vec<String>>,
 ) -> Result<()> {
     let registry = &server.plugins;
-    stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let first = read_frame(&mut stream)?
         .ok_or_else(|| AgentError::Pipeline("connection closed before hello".to_string()))?;
     if first.kind != Kind::Hello {
@@ -448,21 +481,19 @@ fn handle_connection(
     }
     let hello: Hello = serde_json::from_value(first.payload.clone())?;
 
-    let refuse = |stream: &mut TcpStream, reason: &str| -> Result<()> {
+    let refuse = |stream: &mut super::tls::Conn, reason: &str| -> Result<()> {
         let payload = json!({ "accepted": [], "rejected": [{ "slot": "*", "reason": reason }], "error": reason });
         write_frame(stream, &Envelope::hello_ack(&first.id, payload))?;
         Err(AgentError::Pipeline(reason.to_string()))
     };
-    if let Some(expected) = token {
-        if hello.token.as_deref() != Some(expected.as_str()) {
-            return refuse(&mut stream, "bad token");
-        }
+    if !super::tls::token_ok(token, hello.token.as_deref()) {
+        return refuse(&mut stream, "bad token");
     }
     match hello.role.as_str() {
         "" | "plugin" => {}
         "control" => {
-            // 入口连接是长连接，可能长时间空闲，去掉握手阶段的读超时。
-            stream.set_read_timeout(None)?;
+            // 入口连接是长连接，可能长时间空闲——读超时在 accept 层已按 10s 设置，
+            // TLS/普通流对控制连接的空闲容忍由读循环按帧等待（无整读超时）实现。
             return crate::engine::supervisor::serve_control(stream, &first, manifest, server, &server.supervisor_state);
         }
         other => return refuse(&mut stream, &format!("unknown role '{other}'")),

@@ -51,6 +51,8 @@ public final class AgentKit implements AutoCloseable {
         private Path baseBinary;
         private PluginRuntime plugin;
         private Duration startupTimeout = Duration.ofSeconds(15);
+        private boolean tls;
+        private boolean tlsInsecure;
 
         /** 能力清单 manifest.json。 */
         public Builder manifest(Path manifest) {
@@ -72,6 +74,18 @@ public final class AgentKit implements AutoCloseable {
 
         public Builder startupTimeout(Duration timeout) {
             this.startupTimeout = timeout;
+            return this;
+        }
+
+        /** 基座 TLS（基座侧需 AGENT_KIT_TLS_CERT/KEY）。 */
+        public Builder tls(boolean tls) {
+            this.tls = tls;
+            return this;
+        }
+
+        /** 自签名证书跳过校验（仅开发用）。 */
+        public Builder tlsInsecure(boolean insecure) {
+            this.tlsInsecure = insecure;
             return this;
         }
 
@@ -102,7 +116,7 @@ public final class AgentKit implements AutoCloseable {
                     serveThread.setDaemon(true);
                     serveThread.start();
                 }
-                ControlClient control = ControlClient.connect(host, port, token);
+                ControlClient control = ControlClient.connect(host, port, token, tls, tlsInsecure);
                 return new AgentKit(proc, plugin, control);
             } catch (IOException | InterruptedException | RuntimeException e) {
                 proc.destroyForcibly();

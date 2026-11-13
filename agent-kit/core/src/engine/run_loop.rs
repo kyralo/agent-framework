@@ -66,6 +66,9 @@ fn ctx_of(state: &RunState) -> CallCtx {
 pub struct AsyncDelegateRegistry {
     entries: std::sync::Mutex<std::collections::BTreeMap<String, AsyncDelegateEntry>>,
     next: AtomicU64,
+    /// 持久化句柄（装配后注入）：条目变更落 scratch（全局会话 "__delegate_registry"），
+    /// 基座重启后 delegate_result / recover 仍可寻址中断的子运行。
+    persistence: std::sync::Mutex<Option<std::sync::Arc<crate::engine::state::StateManager>>>,
 }
 
 /// 进程内在跑的异步 delegate 子运行数（跨 Runtime 实例共享——优雅关停据此排空）。
@@ -78,6 +81,7 @@ pub fn running_async_delegates() -> u64 {
 
 #[derive(Debug, Clone)]
 pub struct AsyncDelegateEntry {
+    pub handle: String,
     pub profile: String,
     /// running / cancelling / cancelled / finished / failed
     pub status: String,
@@ -89,6 +93,14 @@ pub struct AsyncDelegateEntry {
     pub cancel: Arc<AtomicBool>,
     /// 创建序（淘汰按此排序）
     pub seq: u64,
+    /// 父运行的会话（持久化分组与恢复寻址）
+    pub session: String,
+    /// 基座重启后中断子运行转挂起时的恢复令牌（child_run_id:nonce）
+    pub resume_token: Option<String>,
+    /// 异步子运行的独立预算（budget_grant 再协商对象）
+    pub budget: Arc<Budget>,
+    /// 父运行的 run_id（预算授予的授权校验：只有父能给子追加）
+    pub parent_run_id: String,
 }
 
 impl AsyncDelegateRegistry {
@@ -96,15 +108,139 @@ impl AsyncDelegateRegistry {
         Arc::new(AsyncDelegateRegistry {
             entries: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             next: AtomicU64::new(0),
+            persistence: std::sync::Mutex::new(None),
         })
     }
 
     /// 注册表上限：finished/failed 的旧条目按创建序淘汰（running 不动）。
     const MAX_ENTRIES: usize = 256;
 
+    /// 预算再协商：调用方必须是该委派的父运行；从**调用方**预算扣减、向子预算授予。
+    /// 返回子预算剩余。调用方预算来自 RunRegistry（按 run_id 寻址）。
+    pub fn grant_from_parent(
+        &self,
+        handle: &str,
+        caller_run_id: &str,
+        steps: u32,
+        caller_budget: &Budget,
+    ) -> crate::error::Result<u32> {
+        let entries = self.entries.lock().expect("async delegates poisoned");
+        let e = entries
+            .get(handle)
+            .ok_or_else(|| crate::error::AgentError::Tool(format!("unknown delegate handle '{handle}'")))?;
+        if e.parent_run_id != caller_run_id {
+            return Err(crate::error::AgentError::Tool(format!(
+                "only the parent run '{}' may grant budget to '{handle}'",
+                e.parent_run_id
+            )));
+        }
+        if e.status != "running" {
+            return Err(crate::error::AgentError::Tool(format!(
+                "delegate '{handle}' is {status}; nothing to grant",
+                status = e.status
+            )));
+        }
+        if caller_budget.remaining_steps() < steps {
+            return Err(crate::error::AgentError::Tool(format!(
+                "caller budget has only {} step(s) left, cannot grant {steps}",
+                caller_budget.remaining_steps()
+            )));
+        }
+        caller_budget.spend_step_n(steps);
+        e.budget.grant(steps);
+        Ok(e.budget.remaining_steps())
+    }
+
+    /// 注入持久化句柄（装配层调用）。
+    pub fn set_persistence(&self, state: std::sync::Arc<crate::engine::state::StateManager>) {
+        *self.persistence.lock().expect("registry poisoned") = Some(state);
+    }
+
+    /// 委派时回填预生成的 child_run_id（取消/重启路径也能寻址子运行）。
+    pub fn set_child_run_id(&self, handle: &str, child_run_id: &str) {
+        if let Some(e) = self.entries.lock().expect("registry poisoned").get_mut(handle) {
+            e.child_run_id = Some(child_run_id.to_string());
+        }
+        self.persist();
+    }
+
+    /// 条目快照落盘（单一全局会话 "__delegate_registry"；变更即全量重写，量受 MAX_ENTRIES 约束）。
+    fn persist(&self) {
+        let snapshot = Self::snapshot_locked(&self.entries.lock().expect("registry poisoned"));
+        self.persist_after(snapshot);
+    }
+
+    /// 从已加锁的条目表构建快照（调用方持有 entries 锁——persist 路径不得重入该锁）。
+    fn snapshot_locked(entries: &std::collections::BTreeMap<String, AsyncDelegateEntry>) -> Vec<Value> {
+        entries
+            .values()
+            .map(|e| {
+                serde_json::json!({
+                    "handle": e.handle,
+                    "profile": e.profile,
+                    "session": e.session,
+                    "child_run_id": e.child_run_id,
+                    "status": e.status,
+                    "resume_token": e.resume_token,
+                    "seq": e.seq,
+                    "parent_run_id": e.parent_run_id,
+                    "budget_remaining": e.budget.remaining_steps(),
+                })
+            })
+            .collect()
+    }
+
+    /// 写快照（不持 entries 锁——由调用方先构建快照再释放锁）。
+    fn persist_after(&self, snapshot: Vec<Value>) {
+        let state = self.persistence.lock().expect("registry poisoned").clone();
+        let Some(state) = state else { return };
+        let _ = state.scratch_put("__delegate_registry", "__async_delegates", Value::Array(snapshot));
+    }
+
+    /// 恢复流程回写：重启后转为挂起的子运行登记回内存注册表（interrupted 视图），
+    /// 使 delegate_result 能给出恢复令牌。
+    pub fn note_recovered(&self, handle: &str, child_run_id: String, resume_token: String, session: String) {
+        let mut entries = self.entries.lock().expect("async delegates poisoned");
+        entries.insert(
+            handle.to_string(),
+            AsyncDelegateEntry {
+                handle: handle.to_string(),
+                profile: String::new(),
+                status: "interrupted".into(),
+                budget: Arc::new(Budget::new(0, 0)),
+                parent_run_id: String::new(),
+                answer: None,
+                error: None,
+                child_run_id: Some(child_run_id),
+                cancel: Arc::new(AtomicBool::new(false)),
+                seq: 0,
+                session,
+                resume_token: Some(resume_token),
+            },
+        );
+    }
+
+    /// 读取持久化快照（重启后恢复/寻址用）。
+    pub fn persisted_snapshot(&self) -> Vec<Value> {
+        let state = self.persistence.lock().expect("registry poisoned").clone();
+        let Some(state) = state else { return vec![] };
+        state
+            .scratch_get("__delegate_registry", "__async_delegates")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+    }
+
     /// 新建 handle 并返回与之配对的取消标记——调用方（delegate）必须把同一个
     /// Arc 挂到子运行 Budget 上，否则 cancel 永远不会被观察到（历史缺陷）。
-    fn start_handle(&self, profile: &str) -> (String, Arc<AtomicBool>) {
+    fn start_handle(
+        &self,
+        profile: &str,
+        session: &str,
+        budget: Arc<Budget>,
+        parent_run_id: &str,
+    ) -> (String, Arc<AtomicBool>) {
         let n = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         let handle = format!("d-{n}");
         let cancel = Arc::new(AtomicBool::new(false));
@@ -112,6 +248,11 @@ impl AsyncDelegateRegistry {
         entries.insert(
             handle.clone(),
             AsyncDelegateEntry {
+                handle: handle.clone(),
+                session: session.to_string(),
+                resume_token: None,
+                budget,
+                parent_run_id: parent_run_id.to_string(),
                 profile: profile.to_string(),
                 status: "running".into(),
                 answer: None,
@@ -134,29 +275,37 @@ impl AsyncDelegateRegistry {
                 None => break,
             }
         }
+        let snapshot = Self::snapshot_locked(&entries);
+        drop(entries);
+        self.persist_after(snapshot);
         (handle, cancel)
     }
 
     fn finish(&self, handle: &str, child_run_id: Option<String>, answer: Option<String>, error: Option<String>) {
-        if let Some(e) = self.entries.lock().expect("async delegates poisoned").get_mut(handle) {
-            e.child_run_id = child_run_id;
-            // 取消判定（双通道）：① 本 handle 被请求过取消（flag 置位）且以错误收场；
-            // ② 嵌套异步——祖先 handle 被取消，本条目自己的 flag 没置位，但错误消息是
-            //    Budget 取消路径的固定文案"run cancelled by parent"。
-            //    字符串只匹配这一条固定消息，避免把恰好含 "cancelled" 的普通失败误标为已取消。
-            let cancelled = error.is_some()
-                && (e.cancel.load(Ordering::SeqCst)
-                    || error.as_deref().is_some_and(|m| m.contains("run cancelled by parent")));
-            e.status = if cancelled {
-                "cancelled".into()
-            } else if error.is_some() {
-                "failed".into()
-            } else {
-                "finished".into()
-            };
-            e.answer = answer;
-            e.error = error;
-        }
+        let snapshot = {
+            let mut entries = self.entries.lock().expect("async delegates poisoned");
+            if let Some(e) = entries.get_mut(handle) {
+                e.child_run_id = child_run_id;
+                // 取消判定（双通道）：① 本 handle 被请求过取消（flag 置位）且以错误收场；
+                // ② 嵌套异步——祖先 handle 被取消，本条目自己的 flag 没置位，但错误消息是
+                //    Budget 取消路径的固定文案"run cancelled by parent"。
+                //    字符串只匹配这一条固定消息，避免把恰好含 "cancelled" 的普通失败误标为已取消。
+                let cancelled = error.is_some()
+                    && (e.cancel.load(Ordering::SeqCst)
+                        || error.as_deref().is_some_and(|m| m.contains("run cancelled by parent")));
+                e.status = if cancelled {
+                    "cancelled".into()
+                } else if error.is_some() {
+                    "failed".into()
+                } else {
+                    "finished".into()
+                };
+                e.answer = answer;
+                e.error = error;
+            }
+            Self::snapshot_locked(&entries)
+        };
+        self.persist_after(snapshot);
     }
 
     /// handle 级取消：置位子树取消标记，子运行在下一步骤边界到点即停。
@@ -166,6 +315,8 @@ impl AsyncDelegateRegistry {
             Some(e) if e.status == "running" => {
                 e.status = "cancelling".into();
                 e.cancel.store(true, Ordering::SeqCst);
+                drop(entries);
+                self.persist();
                 true
             }
             _ => false,
@@ -179,7 +330,11 @@ impl AsyncDelegateRegistry {
 
 impl Default for AsyncDelegateRegistry {
     fn default() -> Self {
-        AsyncDelegateRegistry { entries: std::sync::Mutex::new(std::collections::BTreeMap::new()), next: AtomicU64::new(0) }
+        AsyncDelegateRegistry {
+            entries: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            next: AtomicU64::new(0),
+            persistence: std::sync::Mutex::new(None),
+        }
     }
 }
 
@@ -198,6 +353,8 @@ pub struct RunInfo {
     pub status: String,
     pub steps: u32,
     pub started_at_ms: u64,
+    /// 该运行持有的预算（budget_grant 再协商的扣减/授予对象）。
+    pub budget: Option<Arc<Budget>>,
 }
 
 #[derive(Default)]
@@ -296,6 +453,127 @@ fn take_forced_spawn_failure() -> bool {
     false
 }
 
+/// budget_grant 内置工具：预算再协商——父运行把自己预算的剩余步数**转入**异步子运行
+/// 的独立预算（授予额用尽时追加，总上限不被突破）。仅父运行可调用；步数不足即报错。
+pub struct BudgetGrantTool {
+    delegates: Arc<AsyncDelegateRegistry>,
+    runs: Arc<RunRegistry>,
+}
+
+impl BudgetGrantTool {
+    pub fn new(delegates: Arc<AsyncDelegateRegistry>, runs: Arc<RunRegistry>) -> Self {
+        BudgetGrantTool { delegates, runs }
+    }
+}
+
+impl Tool for BudgetGrantTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "budget_grant".into(),
+            description: "Grant additional steps to a running async delegate from your own remaining budget (budget renegotiation; total cap preserved). Only the parent run of the delegate may call this.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "handle": { "type": "string", "description": "Delegate handle (from delegate async=true)" },
+                    "steps": { "type": "integer", "description": "Steps to transfer from your remaining budget" }
+                },
+                "required": ["handle", "steps"]
+            }),
+            side_effect: SideEffect::Read,
+            timeout_ms: 2000,
+        }
+    }
+
+    fn invoke(&self, ctx: &CallCtx, args: &Value) -> crate::error::Result<ToolResult> {
+        let Some(handle) = args.get("handle").and_then(Value::as_str) else {
+            return Ok(ToolResult::error("missing required argument: handle"));
+        };
+        let Some(steps) = args.get("steps").and_then(Value::as_u64) else {
+            return Ok(ToolResult::error("missing required argument: steps"));
+        };
+        if steps == 0 {
+            return Ok(ToolResult::error("steps must be >= 1"));
+        }
+        // 调用方的预算来自运行注册表（start 时登记）
+        let caller_budget = self
+            .runs
+            .get(ctx.run_id.as_str())
+            .and_then(|r| r.budget.clone())
+            .ok_or_else(|| ToolResult::error(format!("caller run '{}' has no registered budget", ctx.run_id)));
+        let caller_budget = match caller_budget {
+            Ok(b) => b,
+            Err(e) => return Ok(e),
+        };
+        match self
+            .delegates
+            .grant_from_parent(handle, ctx.run_id.as_str(), steps as u32, &caller_budget)
+        {
+            Ok(remaining) => Ok(ToolResult::ok(format!(
+                "granted {steps} step(s) to '{handle}'; delegate remaining budget now {remaining}"
+            ))),
+            Err(e) => Ok(ToolResult::error(e.to_string())),
+        }
+    }
+}
+
+/// 基座重启恢复：把持久化快照里 running/cancelling 的异步子运行转为**挂起**状态
+/// （合成暂停原因），使其可经标准 `agent.resume` 续跑——异步委派从"尽力而为"
+/// 升级为"重启可恢复"。幂等：已挂起的跳过；恢复后登记进 RunRegistry 可寻址。
+pub fn recover_interrupted_delegates(rt: &Runtime) {
+    for e in rt.async_delegates.persisted_snapshot() {
+        let status = e.get("status").and_then(Value::as_str).unwrap_or("");
+        if status != "running" && status != "cancelling" {
+            continue;
+        }
+        let Some(child_run_id) = e.get("child_run_id").and_then(Value::as_str).map(String::from) else {
+            continue;
+        };
+        let session = e.get("session").and_then(Value::as_str).unwrap_or("").to_string();
+        if session.is_empty() {
+            continue;
+        }
+        let loaded = match rt.state.load(&child_run_id) {
+            Ok(Some(st)) if st.status == RunStatus::Running => st,
+            _ => continue,
+        };
+        let nonce = new_id("n");
+        let mut st = loaded;
+        st.status = RunStatus::Suspended;
+        st.suspended = Some(crate::contracts::Suspension {
+            reason: "base restarted during async delegation".to_string(),
+            call_id: String::new(),
+            tool: "async-delegate".to_string(),
+            nonce: nonce.clone(),
+        });
+        if rt.state.save(&st).is_err() {
+            continue;
+        }
+        rt.run_registry.register(RunInfo {
+            run_id: child_run_id.clone(),
+            profile: st.profile.clone(),
+            depth: st.depth,
+            parent_run_id: st.parent_run_id.clone(),
+            session_id: st.session_id.clone(),
+            status: "suspended".to_string(),
+            steps: st.steps,
+            started_at_ms: st.started_at_ms,
+            budget: None,
+        });
+        rt.bus.publish(Event::RunSuspended {
+            run_id: child_run_id.clone(),
+            reason: "base restarted during async delegation".into(),
+        });
+        let handle = e.get("handle").and_then(Value::as_str).unwrap_or("").to_string();
+        rt.async_delegates.note_recovered(
+            &handle,
+            child_run_id.clone(),
+            format!("{child_run_id}:{nonce}"),
+            session,
+        );
+        crate::elog!("[recover] interrupted async delegate {handle} -> suspended (resume token issued)");
+    }
+}
+
 /// delegate_result 内置工具：按 handle 查询异步 delegate 的状态与结果。
 pub struct DelegateResultTool {
     registry: Arc<AsyncDelegateRegistry>,
@@ -337,6 +615,20 @@ impl Tool for DelegateResultTool {
             };
         }
         let Some(entry) = self.registry.get(handle) else {
+            // 进程重启后内存注册表已空：查持久化快照——中断的子运行给出恢复令牌。
+            let persisted = self.registry.persisted_snapshot();
+            if let Some(e) = persisted
+                .iter()
+                .find(|e| e.get("handle").and_then(Value::as_str) == Some(handle))
+            {
+                let child = e.get("child_run_id").and_then(Value::as_str).unwrap_or("");
+                let token = e.get("resume_token").and_then(Value::as_str).unwrap_or("");
+                let status = e.get("status").and_then(Value::as_str).unwrap_or("interrupted");
+                return Ok(ToolResult::error(format!(
+                    "status=interrupted (base restarted during async delegation) profile={} child_run_id={child} status={status} resume_token={token} — 用 agent.resume 携带该令牌续跑",
+                    e.get("profile").and_then(Value::as_str).unwrap_or("?")
+                )));
+            }
             return Ok(ToolResult::error(format!("unknown delegate handle '{handle}'")));
         };
         let run_info = entry
@@ -349,6 +641,10 @@ impl Tool for DelegateResultTool {
                 ToolResult::ok(format!("status={} profile={}{}{}", entry.status, entry.profile, run_info,
                     if entry.status == "cancelling" { " (cancel requested)" } else { "" }))
             }
+            "interrupted" => ToolResult::error(format!(
+                "status=interrupted (base restarted during async delegation){run_info} resume_token={} — 用 agent.resume 携带该令牌续跑",
+                entry.resume_token.as_deref().unwrap_or("")
+            )),
             "cancelled" => ToolResult::error(format!(
                 "status=cancelled{} error: {}", run_info, entry.error.unwrap_or_default())),
             "finished" => ToolResult::ok(format!("status=finished{} answer: {}", run_info, entry.answer.unwrap_or_default())),
@@ -474,6 +770,7 @@ pub(crate) fn start_with_run_id(rt: &Runtime, req: RunRequest, run_id: String) -
         status: "running".to_string(),
         steps: 0,
         started_at_ms: state.started_at_ms,
+        budget: Some(Arc::new(budget.clone())),
     });
     rt.metrics.runs_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     rt.bus.publish(Event::RunStarted {
@@ -1142,14 +1439,22 @@ fn delegate(rt: &Runtime, state: &RunState, budget: &Budget, call: &ToolCall) ->
     if is_async {
         // start_handle 返回与注册表条目**同一个**取消标记 Arc——
         // delegate_result {cancel} 置位的就是子运行 Budget 监听的那一个（历史缺陷：两个不同 Arc）。
-        let (handle, cancel_flag) = rt.async_delegates.start_handle(&profile);
+        // 异步子运行获得**独立**预算（授予额 = min(父剩余, profile.max_steps)），
+        // 父可经 budget_grant 从自己剩余中追加——总上限不被突破，取消标记仍沿树传播。
+        let granted = budget
+            .remaining_steps()
+            .min(rt.profile(&profile).map(|p| p.max_steps).unwrap_or(rt.limits.total_steps));
+        let budget2 = Arc::new(budget.fork_detached(granted));
+        let (handle, cancel_flag) = rt.async_delegates.start_handle(&profile, &state.session_id, budget2.clone(), &state.run_id);
+        // own 取消标记叠加到 fork 预算（fork 已复制父 cancels——嵌套传播保持）
+        budget2.add_cancel(cancel_flag.clone());
+        let child_run_id2 = crate::engine::state::new_id("r");
+        rt.async_delegates.set_child_run_id(&handle, &child_run_id2);
         ASYNC_RUNNING.fetch_add(1, Ordering::SeqCst);
         let rt2 = rt.clone();
         let profile2 = profile.clone();
         let input2 = input.clone();
         let handle2 = handle.clone();
-        let child_run_id2 = crate::engine::state::new_id("r");
-        let budget2 = budget.clone().with_cancel(cancel_flag.clone());
         let parent_id = state.run_id.clone();
         let state_session = state.session_id.clone();
         let parent_depth = state.depth;
@@ -1167,7 +1472,7 @@ fn delegate(rt: &Runtime, state: &RunState, budget: &Budget, call: &ToolCall) ->
                 parent: Some(Parent {
                     run_id: parent_id,
                     depth: parent_depth + 1,
-                    budget: budget2,
+                    budget: (*budget2).clone(),
                     roles: parent_roles,
                 }),
             };
@@ -1327,27 +1632,27 @@ mod delegate_registry_tests {
         let reg = AsyncDelegateRegistry::default();
 
         // ① 本 handle 被请求取消 + 错误收场 → cancelled
-        let (h1, _) = reg.start_handle("p");
+        let (h1, _) = reg.start_handle("p", "s-test", Arc::new(Budget::new(16, 0)), "parent-r");
         assert!(reg.request_cancel(&h1), "running 条目应可取消");
         reg.finish(&h1, None, None, Some("run cancelled by parent".into()));
         assert_eq!(reg.get(&h1).unwrap().status, "cancelled");
 
         // ② 未请求取消 + 普通错误 → failed（旧实现按"错误含 cancelled"判,会把
         //    恰好含该词的失败误标;现在只认 flag 或 Budget 固定文案）
-        let (h2, _) = reg.start_handle("p");
+        let (h2, _) = reg.start_handle("p", "s-test", Arc::new(Budget::new(16, 0)), "parent-r");
         reg.finish(&h2, None, None, Some("upstream reported: operation cancelled by remote".into()));
         assert_eq!(reg.get(&h2).unwrap().status, "failed");
 
         // ③ 嵌套异步:祖先 handle 被取消,本条目 flag 未置位,但错误是 Budget 取消文案 → cancelled；
         //    Err 路径现在也带预生成的 child_run_id（取消场景可按子 run 回放）
-        let (h3, _) = reg.start_handle("p");
+        let (h3, _) = reg.start_handle("p", "s-test", Arc::new(Budget::new(16, 0)), "parent-r");
         reg.finish(&h3, Some("r-9".to_string()), None, Some("run cancelled by parent".into()));
         let e3 = reg.get(&h3).unwrap();
         assert_eq!(e3.status, "cancelled");
         assert_eq!(e3.child_run_id.as_deref(), Some("r-9"), "取消条目应记录 child_run_id");
 
         // ④ 取消请求后子运行抢先跑完（竞争窗口）→ finished,错误为空
-        let (h4, _) = reg.start_handle("p");
+        let (h4, _) = reg.start_handle("p", "s-test", Arc::new(Budget::new(16, 0)), "parent-r");
         assert!(reg.request_cancel(&h4));
         reg.finish(&h4, Some("r-1".into()), Some("answer".into()), None);
         let e4 = reg.get(&h4).unwrap();

@@ -25,12 +25,11 @@ impl RunCommandTool {
         RunCommandTool { sandbox, cd_prefix: None }
     }
 
-    /// local 内置沙箱：命令进入配置的工作区根（与文件/coding 工具同一 `files::workdir`）。
-    pub fn with_local_workdir(sandbox: Arc<dyn Sandbox>) -> Self {
-        let dir = crate::engine::files::workdir();
+    /// local 内置沙箱：命令进入配置的工作区根（与文件/coding 工具同一 Workspace）。
+    pub fn with_workdir(sandbox: Arc<dyn Sandbox>, ws: &crate::engine::files::Workspace) -> Self {
         RunCommandTool {
             sandbox,
-            cd_prefix: Some(format!("cd {} && ", crate::engine::coding::sh_quote(&dir.to_string_lossy()))),
+            cd_prefix: Some(format!("cd {} && ", crate::engine::coding::sh_quote(&ws.root.to_string_lossy()))),
         }
     }
 }

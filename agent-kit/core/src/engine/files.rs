@@ -5,9 +5,10 @@
 //! - file_edit：精确旧串替换（唯一匹配否则报错并给出候选——防呆设计）
 //! - file_write：整文件写（写副作用，RBAC 管控需审批）
 //!
-//! 安全：路径白名单限定工作区。工作区根优先级：测试覆盖(thread_local) >
-//! manifest `[sandbox.config] workdir` > 环境变量 `AGENT_KIT_WORKDIR` > 进程 cwd。
-//! 拒绝绝对路径穿越与 `..` 逃逸。
+//! 安全：路径白名单限定工作区。工作区根由装配层解析（manifest `[sandbox.config] workdir` >
+//! 环境变量 `AGENT_KIT_WORKDIR` > 进程 cwd）并**注入到工具实例**——每个 Runtime 携带自己的
+//! 工作区，同一进程多 Runtime 互不影响。拒绝绝对路径穿越与 `..` 逃逸；
+//! 目标路径经 canonicalize 校验真实位置（防符号链接逃逸）。
 
 use std::path::{Path, PathBuf};
 
@@ -19,52 +20,75 @@ use crate::error::{AgentError, Result};
 /// 工具结果的最大返回长度（超出截断并提示用 offset 读后续）。
 const MAX_READ: usize = 64 * 1024;
 
-/// manifest `[sandbox.config] workdir` 的运行时覆盖（Runtime::build 装配时设置一次）。
-static WORKDIR_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
-
-/// 设置 manifest 声明的工作区根（`sandbox.config.workdir`）。装配层调用；重复调用以最后一次为准。
-pub fn set_workdir_override(dir: impl Into<PathBuf>) {
-    *WORKDIR_OVERRIDE.write().expect("workdir override poisoned") = Some(dir.into());
+/// 工作区根 + 其规范化形式（构造时解析一次）。每个 Runtime 一份，随工具实例持有。
+#[derive(Clone, Debug)]
+pub struct Workspace {
+    pub(crate) root: PathBuf,
+    canonical_root: PathBuf,
 }
 
-/// 清除 manifest 工作区覆盖（测试隔离用）。
-pub fn clear_workdir_override() {
-    *WORKDIR_OVERRIDE.write().expect("workdir override poisoned") = None;
-}
+impl Workspace {
+    /// 以显式目录构造（测试/嵌入用；生产走 `resolve`）。
+    pub fn from_dir(dir: impl Into<PathBuf>) -> Self {
+        Self::resolve(Some(dir.into().to_string_lossy().as_ref()))
+    }
 
-/// 当前工作区根。文件三件套与 coding 工具共用。
-pub fn workdir() -> PathBuf {
-    if let Some(p) = TEST_WORKDIR.with(|t| t.borrow().clone()) {
-        return p;
+    /// 解析工作区根：显式传入（manifest config）> `AGENT_KIT_WORKDIR` > 进程 cwd。
+    pub fn resolve(explicit: Option<&str>) -> Self {
+        let root = explicit
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| std::env::var("AGENT_KIT_WORKDIR").ok().map(PathBuf::from))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+        Workspace { root, canonical_root }
     }
-    if let Some(p) = WORKDIR_OVERRIDE.read().expect("workdir override poisoned").clone() {
-        return p;
-    }
-    std::env::var("AGENT_KIT_WORKDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default())
-}
 
-thread_local! {
-    /// 测试用的工作区覆盖（避免进程级 env 竞态；优先级最高）。
-    static TEST_WORKDIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
-}
-
-/// 校验路径：必须在工作区内，拒绝绝对路径与 `..` 逃逸。
-fn resolve_path(rel: &str) -> Result<PathBuf> {
-    if rel.is_empty() {
-        return Err(AgentError::Tool("path must not be empty".into()));
-    }
-    let p = Path::new(rel);
-    if p.is_absolute() {
-        return Err(AgentError::Tool(format!("absolute paths not allowed: {rel}")));
-    }
-    for comp in p.components() {
-        if let std::path::Component::ParentDir = comp {
-            return Err(AgentError::Tool(format!("'..' not allowed in path: {rel}")));
+    /// 校验相对路径并解析为绝对路径：拒绝绝对路径与 `..`；目标经 canonicalize
+    /// 校验真实位置在规范化工作区内（防止工作区内符号链接指向外部）。
+    fn resolve_within(&self, rel: &str) -> Result<PathBuf> {
+        if rel.is_empty() {
+            return Err(AgentError::Tool("path must not be empty".into()));
         }
+        let p = Path::new(rel);
+        if p.is_absolute() {
+            return Err(AgentError::Tool(format!("absolute paths not allowed: {rel}")));
+        }
+        for comp in p.components() {
+            if let std::path::Component::ParentDir = comp {
+                return Err(AgentError::Tool(format!("'..' not allowed in path: {rel}")));
+            }
+        }
+        let target = self.root.join(p);
+        // 逐级向上找最深已存在的祖先做 canonicalize（新文件/新目录还没有实体），
+        // 其余未存在部分按字面拼接——符号链接只能在已存在部分逃逸，会被前缀检查拦下。
+        let mut suffix: Vec<std::ffi::OsString> = vec![];
+        let mut ancestor = target.clone();
+        while !ancestor.exists() {
+            match ancestor.parent() {
+                Some(parent) => {
+                    if let Some(name) = ancestor.file_name() {
+                        suffix.push(name.to_os_string());
+                    }
+                    ancestor = parent.to_path_buf();
+                }
+                None => break,
+            }
+        }
+        let canonical = ancestor
+            .canonicalize()
+            .map_err(|e| AgentError::Tool(format!("cannot resolve '{rel}': {e}")))?;
+        if !canonical.starts_with(&self.canonical_root) {
+            return Err(AgentError::Tool(format!(
+                "path '{rel}' escapes the workspace (symlink?)"
+            )));
+        }
+        let mut full = canonical;
+        for c in suffix.into_iter().rev() {
+            full.push(c);
+        }
+        Ok(full)
     }
-    Ok(workdir().join(p))
 }
 
 fn read_spec() -> ToolSpec {
@@ -85,7 +109,15 @@ fn read_spec() -> ToolSpec {
     }
 }
 
-pub struct FileReadTool;
+pub struct FileReadTool {
+    pub(crate) ws: Workspace,
+}
+
+impl FileReadTool {
+    pub fn new(ws: Workspace) -> Self {
+        FileReadTool { ws }
+    }
+}
 
 impl Tool for FileReadTool {
     fn spec(&self) -> ToolSpec {
@@ -97,7 +129,7 @@ impl Tool for FileReadTool {
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let length = args.get("length").and_then(Value::as_u64).unwrap_or(MAX_READ as u64) as usize;
 
-        let full = match resolve_path(path) {
+        let full = match self.ws.resolve_within(path) {
             Ok(p) => p,
             Err(e) => return Ok(ToolResult::error(e.to_string())),
         };
@@ -123,7 +155,15 @@ impl Tool for FileReadTool {
     }
 }
 
-pub struct FileEditTool;
+pub struct FileEditTool {
+    pub(crate) ws: Workspace,
+}
+
+impl FileEditTool {
+    pub fn new(ws: Workspace) -> Self {
+        FileEditTool { ws }
+    }
+}
 
 impl Tool for FileEditTool {
     fn spec(&self) -> ToolSpec {
@@ -152,7 +192,7 @@ impl Tool for FileEditTool {
         if old.is_empty() {
             return Ok(ToolResult::error("old_string must not be empty (use file_write for full rewrite)"));
         }
-        let full = match resolve_path(path) {
+        let full = match self.ws.resolve_within(path) {
             Ok(p) => p,
             Err(e) => return Ok(ToolResult::error(e.to_string())),
         };
@@ -203,7 +243,15 @@ fn hamming(a: &str, b: &str) -> usize {
     a.bytes().zip(b.bytes()).map(|(x, y)| if x == y { 0 } else { 1 }).sum()
 }
 
-pub struct FileWriteTool;
+pub struct FileWriteTool {
+    pub(crate) ws: Workspace,
+}
+
+impl FileWriteTool {
+    pub fn new(ws: Workspace) -> Self {
+        FileWriteTool { ws }
+    }
+}
 
 impl Tool for FileWriteTool {
     fn spec(&self) -> ToolSpec {
@@ -227,7 +275,7 @@ impl Tool for FileWriteTool {
         let path = args.get("path").and_then(Value::as_str).unwrap_or("");
         let content = args.get("content").and_then(Value::as_str).unwrap_or("");
 
-        let full = match resolve_path(path) {
+        let full = match self.ws.resolve_within(path) {
             Ok(p) => p,
             Err(e) => return Ok(ToolResult::error(e.to_string())),
         };
@@ -245,6 +293,10 @@ impl Tool for FileWriteTool {
 mod tests {
     use super::*;
     use crate::contracts::Tool;
+
+    thread_local! {
+        static TEST_WORKDIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
 
     fn ctx() -> CallCtx {
         CallCtx { session_id: "s".into(), run_id: "r".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] }
@@ -265,7 +317,7 @@ mod tests {
     fn file_read_returns_content() {
         let _g = TEST_LOCK.lock().unwrap();
         let dir = setup_workspace();
-        let tool = FileReadTool;
+        let tool = FileReadTool { ws: Workspace::from_dir(&dir) };
         let result = tool.invoke(&ctx(), &json!({"path": "hello.txt"})).unwrap();
         assert!(!result.is_error);
         assert!(result.content.contains("Hello, World!"));
@@ -274,8 +326,8 @@ mod tests {
 
     #[test]
     fn file_read_rejects_path_traversal() {
-        let _dir = setup_workspace();
-        let tool = FileReadTool;
+        let dir = setup_workspace();
+        let tool = FileReadTool { ws: Workspace::from_dir(&dir) };
         let result = tool.invoke(&ctx(), &json!({"path": "../../etc/passwd"})).unwrap();
         assert!(result.is_error);
         assert!(result.content.contains("not allowed"));
@@ -285,7 +337,7 @@ mod tests {
     fn file_edit_replaces_unique_match() {
         let _g = TEST_LOCK.lock().unwrap();
         let dir = setup_workspace();
-        let tool = FileEditTool;
+        let tool = FileEditTool { ws: Workspace::from_dir(&dir) };
         let result = tool.invoke(&ctx(), &json!({
             "path": "hello.txt",
             "old_string": "World",
@@ -302,7 +354,7 @@ mod tests {
         let _g = TEST_LOCK.lock().unwrap();
         let dir = setup_workspace();
         std::fs::write(dir.join("dup.txt"), "line\nline\nline").unwrap();
-        let tool = FileEditTool;
+        let tool = FileEditTool { ws: Workspace::from_dir(&dir) };
         let result = tool.invoke(&ctx(), &json!({
             "path": "dup.txt", "old_string": "line", "new_string": "x"
         })).unwrap();
@@ -315,7 +367,7 @@ mod tests {
     fn file_edit_gives_hint_when_not_found() {
         let _g = TEST_LOCK.lock().unwrap();
         let dir = setup_workspace();
-        let tool = FileEditTool;
+        let tool = FileEditTool { ws: Workspace::from_dir(&dir) };
         let result = tool.invoke(&ctx(), &json!({
             "path": "hello.txt", "old_string": "Wrld", "new_string": "x"
         })).unwrap();
@@ -328,7 +380,7 @@ mod tests {
     fn file_write_creates_and_overwrites() {
         let _g = TEST_LOCK.lock().unwrap();
         let dir = setup_workspace();
-        let tool = FileWriteTool;
+        let tool = FileWriteTool { ws: Workspace::from_dir(&dir) };
         let r1 = tool.invoke(&ctx(), &json!({"path": "new/file.txt", "content": "created"})).unwrap();
         assert!(!r1.is_error);
         assert!(dir.join("new/file.txt").exists());

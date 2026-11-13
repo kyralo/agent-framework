@@ -15,7 +15,7 @@ use crate::engine::remote::{
 };
 use crate::engine::run_loop::{self, RunRequest};
 use crate::engine::state::StateManager;
-use crate::engine::team_notes::{TeamNoteRead, TeamNoteWrite, TeamNotes};
+use crate::engine::team_notes::{TeamNoteRead, TeamNoteWrite};
 use crate::engine::coding::{CodeSearch, GitCommit, GitDiff, GitStatus};
 use crate::engine::files::{FileEditTool, FileReadTool, FileWriteTool};
 use crate::engine::memory::{HybridMemoryStore, MemoryReadTool, MemoryWriteTool, SlotMemoryReadTool, SlotMemoryWriteTool};
@@ -144,16 +144,13 @@ impl Runtime {
             }
         }
 
-        // manifest [sandbox.config] workdir：文件三件套/coding 的工作区根
-        // （优先于 AGENT_KIT_WORKDIR 环境变量；validate 已校验为非空字符串）。
-        if let Some(w) = manifest.resolve("sandbox").config.as_ref()
-            .and_then(|c| c.get("workdir"))
-            .and_then(|w| w.as_str())
-        {
-            if !w.trim().is_empty() {
-                crate::engine::files::set_workdir_override(w);
-                crate::elog!("[registry] sandbox workdir override: {w}");
-            }
+        // 工作区根（per-Runtime，随工具实例持有）：manifest [sandbox.config] workdir
+        // > AGENT_KIT_WORKDIR > 进程 cwd——同一进程多 Runtime 互不影响。
+        let workspace = crate::engine::files::Workspace::resolve(
+            manifest.resolve("sandbox").config.as_ref().and_then(|c| c.get("workdir")).and_then(|w| w.as_str()),
+        );
+        if workspace.root != std::env::current_dir().unwrap_or_default() {
+            crate::elog!("[registry] workspace root: {}", workspace.root.display());
         }
 
         // tools：多实现槽位，add。内置 clock（时钟）与 read_reference（大结果按需读取）。
@@ -166,9 +163,9 @@ impl Runtime {
         tools.register(Arc::new(TodoWriteTool::new(todos.clone(), bus.clone())))?;
 
         // 文件编辑三件套（始终注册——通用 Agent 的基座工具,受 RBAC 管控）
-        tools.register(Arc::new(FileReadTool))?;
-        tools.register(Arc::new(FileEditTool))?;
-        tools.register(Arc::new(FileWriteTool))?;
+        tools.register(Arc::new(FileReadTool { ws: workspace.clone() }))?;
+        tools.register(Arc::new(FileEditTool { ws: workspace.clone() }))?;
+        tools.register(Arc::new(FileWriteTool { ws: workspace.clone() }))?;
 
         // sandbox 扩展:管线代理(exec 转发,超时/输出上限由插件侧负责);
         // 内置 deny(默认,无 exec 工具)/local(超时 + 输出上限)。
@@ -194,7 +191,7 @@ impl Runtime {
             let sandbox_builtin = builtin("sandbox");
             let sandbox_label = if sandbox_ext_connected.is_some() { "plugin" } else { sandbox_builtin.as_str() };
             if sandbox_builtin == "local" || sandbox_ext_connected.is_some() {
-                tools.register(Arc::new(crate::engine::exec::RunCommandTool::with_local_workdir(sb.clone())))?;
+                tools.register(Arc::new(crate::engine::exec::RunCommandTool::with_workdir(sb.clone(), &workspace)))?;
                 crate::elog!(
                     "[registry] sandbox '{}': run_command + coding git commands routed via Sandbox::exec; file tools (workdir-confined) and code_search are NOT sandboxed",
                     sandbox_label
@@ -210,11 +207,12 @@ impl Runtime {
             let coding_sandboxed = builtin("sandbox") == "local" || sandbox_ext_connected.is_some();
             let coding_exec = Arc::new(crate::engine::coding::CodingExec::new(
                 sandbox.as_ref().filter(|_| coding_sandboxed).cloned(),
+                workspace.clone(),
             ));
             tools.register(Arc::new(GitStatus::new(coding_exec.clone())))?;
             tools.register(Arc::new(GitDiff::new(coding_exec.clone())))?;
             tools.register(Arc::new(GitCommit::new(coding_exec)))?;
-            tools.register(Arc::new(CodeSearch))?;
+            tools.register(Arc::new(CodeSearch { ws: workspace.clone() }))?;
             crate::elog!(
                 "[registry] coding tools registered (sandbox routing: {})",
                 if coding_sandboxed { "Sandbox::exec" } else { "direct" }
@@ -265,7 +263,10 @@ impl Runtime {
         let async_delegates = crate::engine::run_loop::AsyncDelegateRegistry::new();
         let run_registry = std::sync::Arc::new(crate::engine::run_loop::RunRegistry::new());
         tools.register(Arc::new(crate::engine::run_loop::DelegateResultTool::new(async_delegates.clone())))?;
-
+        tools.register(Arc::new(crate::engine::run_loop::BudgetGrantTool::new(
+            async_delegates.clone(),
+            run_registry.clone(),
+        )))?;
         // 用户记忆工具：memory 槽位扩展连接时优先绑定槽位实现（简单 key/value 语义，
         // HybridMemoryStore 的高级格式不适用）；否则 AGENT_KIT_MEMORY=on 启用四格式混合存储。
         let mut memory_store: Option<Arc<HybridMemoryStore>> = None;
@@ -392,18 +393,46 @@ impl Runtime {
         let team_notes = Arc::new(crate::engine::team_notes::TeamNotes::new(state.clone()));
         tools.register(Arc::new(TeamNoteWrite::new(team_notes.clone())))?;
         tools.register(Arc::new(TeamNoteRead::new(team_notes.clone())))?;
+        // typed channels：会话级结构化协作状态（schema 校验 + 合并语义）；
+        // 写/读共享同一把锁，同一 Runtime 的读写顺序可见。
+        let channels_lock = Arc::new(std::sync::Mutex::new(()));
+        tools.register(Arc::new(crate::engine::channels::ChannelWriteTool::with_lock(state.clone(), channels_lock.clone())))?;
+        tools.register(Arc::new(crate::engine::channels::ChannelReadTool::with_lock(state.clone(), channels_lock)))?;
         // tool_detail(§4.4 索引模式配套):全部工具注册完成后以快照构造。
         tools.register(Arc::new(crate::engine::tool_registry::ToolDetailTool {
             specs: tools.specs(),
         }))?;
 
-        // BlobStore 启动回收:扫活跃 RunState 的引用 id,删无主溢盘文件(后台,不阻塞装配)。
+        // BlobStore 启动回收(后台,不阻塞装配):
+        // - 本地 state_store:扫全部 RunState 的引用 id,删无主溢盘文件;
+        // - 远端 state_store:检查点在插件侧,改为引用日志(journal)+TTL——StateManager::save
+        //   每次把当前引用刷进本地 sqlite(blob_refs 表);GC 保留日志中出现且未过 TTL 的文件,
+        //   其余视为无主删除。TTL 由 AGENT_KIT_BLOB_TTL_MS 控制,缺省 7 天。
         {
             let blobs_for_gc = blobs.clone();
             let state_for_gc = state.clone();
+            let remote_mode = state_store_is_remote;
+            let ttl_ms: i64 = std::env::var("AGENT_KIT_BLOB_TTL_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(7 * 24 * 60 * 60 * 1000);
             std::thread::spawn(move || {
                 let mut refs = std::collections::BTreeSet::new();
-                if let Some(sqlite) = state_for_gc.sqlite() {
+                if remote_mode {
+                    if let Some(sqlite) = state_for_gc.sqlite() {
+                        if let Ok(journal) = sqlite.blob_journal() {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
+                            for (id, last_seen) in journal {
+                                if now.saturating_sub(last_seen) <= ttl_ms {
+                                    refs.insert(id);
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(sqlite) = state_for_gc.sqlite() {
                     if let Ok(runs) = sqlite.all_run_ids() {
                         for rid in runs {
                             if let Ok(Some(st)) = sqlite.load_run(&rid) {
@@ -414,9 +443,14 @@ impl Runtime {
                         }
                     }
                 }
-                let _ = blobs_for_gc.cleanup_orphans(&refs);
+                let removed = blobs_for_gc.cleanup_orphans(&refs).unwrap_or(0);
+                if removed > 0 {
+                    crate::elog!("[blobs] GC removed {removed} orphaned file(s)");
+                }
             });
         }
+
+        async_delegates.set_persistence(state.clone());
 
         Ok(Runtime {
             bus,

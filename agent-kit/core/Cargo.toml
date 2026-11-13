@@ -18,6 +18,8 @@ path = "src/main.rs"
 # **发布/部署产物请使用默认 features 构建**（`cargo build --release`），勿开启本 feature。
 [features]
 test-hooks = []
+# 自签名证书生成（仅测试用：TLS 集成测试在运行时生成证书）
+test-tls = ["rcgen"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -25,3 +27,7 @@ serde_json = "1"
 signal-hook = "0.3"
 rusqlite = { version = "0.31", features = ["bundled"] }
 toml = "1.1.8"
+libc = "0.2"
+rustls = { version = "0.23", features = ["ring"] }
+rustls-pemfile = "2"
+rcgen = { version = "0.13", optional = true }

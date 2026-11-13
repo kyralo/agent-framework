@@ -32,6 +32,16 @@
 
 - `DelegateStarted { run_id, handle, profile }` 通知父运行。
 
+## 预算再协商（budget_grant）
+
+- 异步子运行获得**独立**预算：`fork_detached(granted)`，授予额 = min(父剩余, profile.max_steps)；deadline 继承父；取消标记复制（嵌套传播不变）。
+- `budget_grant {handle, steps}`：父运行从自己剩余步数**转入**子预算——总上限不被突破；仅父可调（parent_run_id 校验），步数不足即报错。
+
+## 重启恢复（异步委派持久化）
+
+- 委派条目（handle/profile/session/child_run_id/status）落 scratch `__delegate_registry`（变更即全量重写）。
+- 基座重启：`recover_interrupted_delegates` 把 running/cancelling 的子运行**转为挂起**（合成 nonce）并登记 RunRegistry——标准 `agent.resume` 续跑；`delegate_result` 对中断条目返回 interrupted 视图 + 恢复令牌。
+
 ## 运行注册表（RunRegistry）
 
 - **全部活跃运行**（根 / 同步子 / 异步子）在 `start_with_run_id` 登记（run_id/profile/depth/parent/session/status/steps/started_at）；终态由 start/resume 收尾摘除，**挂起保留**（可寻址/可恢复）。

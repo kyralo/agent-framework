@@ -50,8 +50,20 @@ impl StateManager {
     }
 
     /// 检查点：整份运行状态落盘。每次状态机迁移调用一次。
+    /// 顺带刷新 blob 引用日志（远端模式 GC 的存活依据；本地模式 GC 直接扫活跃 RunState，无此需要）。
     pub fn save(&self, state: &RunState) -> Result<()> {
-        self.store.save_run(state)
+        let res = self.store.save_run(state);
+        if let Some(sql) = &self.sqlite {
+            let refs = crate::engine::blobs::BlobStore::refs_in_state(state);
+            if !refs.is_empty() {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let _ = sql.blob_touch(&refs, now);
+            }
+        }
+        res
     }
 
     pub fn load(&self, run_id: &str) -> Result<Option<RunState>> {

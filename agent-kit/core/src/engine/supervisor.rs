@@ -14,7 +14,6 @@
 //! 控制连接断开即视为入口进程已不在，基座随之退出。
 
 use std::io::Write;
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,17 +29,19 @@ use crate::engine::transport::{Envelope, Kind, PipelineServer};
 use crate::error::{AgentError, Result};
 
 /// 控制连接的共享写端：请求响应与实时事件帧都经它写出，锁保证帧不交错。
-type SharedWriter = Arc<Mutex<TcpStream>>;
+/// 控制连接的读写共享句柄：读/写经同一把锁互斥——TLS 连接无法克隆原始 socket，
+/// 统一经共享 `Conn` 读写；run 处理期间读不持锁，事件推送仍可实时写帧。
+type SharedConn = Arc<Mutex<crate::engine::transport::tls::Conn>>;
 
 /// 控制连接上的前端：无法当场审批，遇到"询问"就让运行挂起，等入口用恢复令牌回复。
 /// 事件实时推送：订阅事件总线，把每个事件作为 `event` 帧写到控制连接——
 /// 入口在等待 run 响应期间就能看到 llm_delta 等增量，而不是等任务结束。
 pub struct ControlFrontend {
-    writer: SharedWriter,
+    writer: SharedConn,
 }
 
 impl ControlFrontend {
-    pub fn new(writer: SharedWriter) -> Self {
+    pub fn new(writer: SharedConn) -> Self {
         ControlFrontend { writer }
     }
 }
@@ -92,7 +93,11 @@ pub fn serve_base(manifest_path: &str, listen: Option<&str>, exit_on_stdin_eof: 
     let manifest = Arc::new(Manifest::load(manifest_path)?);
     manifest.validate()?;
     let listen = listen.unwrap_or(&manifest.pipeline.listen).to_string();
-    let token = std::env::var("AGENT_KIT_TOKEN").ok().filter(|t| !t.is_empty());
+    // 认证：AGENT_KIT_TOKENS（逗号分隔集合）优先，兼容 AGENT_KIT_TOKEN（单令牌）；
+    // TLS：AGENT_KIT_TLS_CERT/KEY 设置后监听升级为 TLS（连接方需用原生 TLS 客户端）。
+    let tokens = crate::engine::transport::tls::accepted_tokens();
+    let tls = crate::engine::transport::tls::TlsConfig::from_env()
+        .and_then(|c| c.server_acceptor().ok());
 
     // Prometheus 端点：环境变量优先，其次 manifest `pipeline.metrics_port`。
     // （在 manifest 被 start_with 移动前读取；端点渲染全局共享 Metrics 的真实数据。）
@@ -100,7 +105,7 @@ pub fn serve_base(manifest_path: &str, listen: Option<&str>, exit_on_stdin_eof: 
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .or(manifest.pipeline.metrics_port);
-    let server = PipelineServer::start_with(manifest, &listen, token)?;
+    let server = PipelineServer::start_with_tls(manifest, &listen, tokens, tls)?;
     // 入口靠这一行拿到实际端口；日志都走 stderr，stdout 只留给协议。
     if let Some(port) = metrics_port {
         let _ = crate::engine::metrics::start_metrics_server(
@@ -166,9 +171,10 @@ pub fn serve_base(manifest_path: &str, listen: Option<&str>, exit_on_stdin_eof: 
 }
 
 /// 处理一条控制连接（由 transport 在握手后交过来）。
-pub fn serve_control(stream: TcpStream, hello: &Envelope, manifest: &Arc<Manifest>, server: &PipelineServer, shutdown: &Arc<ShutdownState>) -> Result<()> {
-    // 读用原流，写用克隆流并共享给事件推送线程；同一把锁保证帧不交错。
-    let writer = Arc::new(Mutex::new(stream.try_clone()?));
+pub fn serve_control(stream: crate::engine::transport::tls::Conn, hello: &Envelope, manifest: &Arc<Manifest>, server: &PipelineServer, shutdown: &Arc<ShutdownState>) -> Result<()> {
+    // 读/写共享同一 `Conn`（互斥锁保证帧不交错）：run 处理期间读不持锁，
+    // 事件推送线程（ControlFrontend）可实时写帧——普通与 TLS 连接行为一致。
+    let writer: SharedConn = Arc::new(Mutex::new(stream));
     // 清单里声明的插件先到齐，再装配运行时。
     let names: Vec<String> = manifest.declared_plugins().keys().cloned().collect();
     for m in server.wait_for(&names, Duration::from_millis(manifest.pipeline.connect_timeout_ms)) {
@@ -187,7 +193,10 @@ pub fn serve_control(stream: TcpStream, hello: &Envelope, manifest: &Arc<Manifes
     write_frame(&mut *writer.lock().map_err(|_| AgentError::Pipeline("writer poisoned".to_string()))?, &Envelope::hello_ack(&hello.id, json!({ "accepted": [], "rejected": [], "role": "control" })))?;
     eprintln!("[control] entry connected");
 
-    let result = request_loop(&mut { stream }, &rt, server, &writer, shutdown);
+    // 重启恢复：把上次中断的异步子运行转为挂起（可经 agent.resume 续跑）。
+    crate::engine::run_loop::recover_interrupted_delegates(&rt);
+
+    let result = request_loop(&writer, &rt, server, &writer, shutdown);
     match &result {
         Ok(()) => eprintln!("[control] entry disconnected (clean eof)"),
         Err(e) => eprintln!("[control] read failed, dropping entry: {e}"),
@@ -197,8 +206,13 @@ pub fn serve_control(stream: TcpStream, hello: &Envelope, manifest: &Arc<Manifes
     result
 }
 
-fn request_loop(stream: &mut TcpStream, rt: &Runtime, server: &PipelineServer, writer: &SharedWriter, shutdown: &Arc<ShutdownState>) -> Result<()> {
-    while let Some(req) = read_frame(stream)? {
+fn request_loop(stream: &SharedConn, rt: &Runtime, server: &PipelineServer, writer: &SharedConn, shutdown: &Arc<ShutdownState>) -> Result<()> {
+    loop {
+        let maybe_req = {
+            let mut g = stream.lock().map_err(|_| AgentError::Pipeline("writer poisoned".to_string()))?;
+            read_frame(&mut *g)?
+        };
+        let Some(req) = maybe_req else { return Ok(()) };
         if req.kind != Kind::Request {
             continue;
         }

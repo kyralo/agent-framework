@@ -32,7 +32,7 @@ fn with_control_frontend(extra: &str) -> Runtime {
     Runtime::build(
         &manifest(extra),
         None,
-        Arc::new(ControlFrontend::new(std::sync::Arc::new(std::sync::Mutex::new(server_side)))),
+        Arc::new(ControlFrontend::new(std::sync::Arc::new(std::sync::Mutex::new(agent_kit::engine::transport::tls::Conn::Boxed(Box::new(server_side) as Box<dyn agent_kit::engine::transport::tls::ReadWrite + Send>))))),
     )
     .unwrap()
 }
@@ -638,7 +638,7 @@ fn run_request_roles_allow_ask_and_resume() {
     let mut rt = Runtime::build(
         &rbac_manifest(""),
         None,
-        Arc::new(ControlFrontend::new(std::sync::Arc::new(std::sync::Mutex::new(control_stream_for_tests())))),
+        Arc::new(ControlFrontend::new(std::sync::Arc::new(std::sync::Mutex::new(agent_kit::engine::transport::tls::Conn::Boxed(Box::new(control_stream_for_tests()) as Box<dyn agent_kit::engine::transport::tls::ReadWrite + Send>))))),
     )
     .unwrap();
 
@@ -1082,7 +1082,7 @@ fn hooked_runtime(block_run: bool, rewrite: bool) -> (Runtime, Arc<std::sync::Mu
     let _c = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (server_side, _) = listener.accept().unwrap();
     let mut rt = Runtime::build(&manifest(""), None,
-        Arc::new(ControlFrontend::new(std::sync::Arc::new(std::sync::Mutex::new(server_side))))).unwrap();
+        Arc::new(ControlFrontend::new(std::sync::Arc::new(std::sync::Mutex::new(agent_kit::engine::transport::tls::Conn::Boxed(Box::new(server_side) as Box<dyn agent_kit::engine::transport::tls::ReadWrite + Send>)))))).unwrap();
     let events = Arc::new(std::sync::Mutex::new(vec![]));
     rt.hooks.push(Arc::new(RecordingHook { events: events.clone(), block_run, rewrite }));
     (rt, events)
@@ -1862,7 +1862,7 @@ fn coding_tools_route_through_sandbox_when_local() {
 
     // 1) 沙箱路由形态
     let sb: Arc<dyn Sandbox> = Arc::new(agent_kit::defaults::LocalSandbox::new(std::time::Duration::from_secs(5)));
-    let exec = CodingExec::new(Some(sb));
+    let exec = CodingExec::new(Some(sb), agent_kit::engine::files::Workspace::resolve(None));
     let tool = GitStatus::new(Arc::new(exec));
     let ctx = CallCtx { session_id: "s".into(), run_id: "r".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
     let out = tool.invoke(&ctx, &json!({})).unwrap();
@@ -1870,7 +1870,7 @@ fn coding_tools_route_through_sandbox_when_local() {
     assert!(!out.content.is_empty());
 
     // 2) 直连形态(无沙箱)在真实 git 仓库下可用
-    let direct = CodingExec::new(None);
+    let direct = CodingExec::new(None, agent_kit::engine::files::Workspace::resolve(None));
     let t2 = GitStatus::new(Arc::new(direct));
     let r2 = t2.invoke(&ctx, &json!({})).unwrap();
     assert!(!r2.content.is_empty());
@@ -2088,13 +2088,6 @@ fn sandbox_workdir_config_confines_file_tools() {
     // manifest [sandbox.config] workdir 落地：file 工具的工作区根从 cwd/环境变量
     // 切换到配置目录——校验"文档承诺的工作区边界"真实生效。guard 在 Drop 时清理
     // 全局覆盖，测试 panic 也不会污染其他用例。
-    struct WorkdirGuard;
-    impl Drop for WorkdirGuard {
-        fn drop(&mut self) {
-            agent_kit::engine::files::clear_workdir_override();
-        }
-    }
-    let _guard = WorkdirGuard;
     let dir = std::env::temp_dir().join(format!(
         "akit-workdir-{}-{:?}",
         std::process::id(),
@@ -2115,6 +2108,117 @@ fn sandbox_workdir_config_confines_file_tools() {
     assert!(dir.join("probe.txt").exists(), "文件应落在配置的 workdir: {}", r.content);
     assert!(!std::path::Path::new("probe.txt").exists(), "cwd 不应被写入");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn typed_channels_validate_schema_and_share_across_runs() {
+    // typed channels：schema 校验（type/required）+ append 合并 + 会话内跨运行共享。
+    let rt = builtin(r#""layers":{"foundation":{"state_store":{"builtin":"file"}}}"#);
+    let ctx1 = CallCtx { session_id: "s-ch".into(), run_id: "r1".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let ctx2 = CallCtx { session_id: "s-ch".into(), run_id: "r2".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let w = rt.tools.get("channel_write").unwrap();
+    let r = rt.tools.get("channel_read").unwrap();
+
+    // 首写声明 schema：对象 { task: string, done: boolean, log: array }
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "task": {"type": "string"},
+            "done": {"type": "boolean"},
+            "log": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["task"]
+    });
+    let wr = w.invoke(&ctx1, &json!({"name":"pipeline","value":{"task":"build","done":false,"log":["start"]},"schema":schema})).unwrap();
+    assert!(!wr.is_error, "{}", wr.content);
+
+    // 跨运行共享：r2 追加日志（append 合并）
+    let wr2 = w.invoke(&ctx2, &json!({"name":"pipeline","value":{"log":["build done"]},"merge":"append"})).unwrap();
+    assert!(!wr2.is_error, "{}", wr2.content);
+    let rd = r.invoke(&ctx2, &json!({"name":"pipeline"})).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&rd.content).unwrap();
+    assert_eq!(doc["value"]["task"], "build");
+    assert_eq!(doc["value"]["log"], json!(["start", "build done"]));
+    assert!(doc["schema"].is_object(), "schema 应被存储: {doc}");
+
+    // schema 违例：done 写成字符串
+    let bad = w.invoke(&ctx2, &json!({"name":"pipeline","value":{"task":"x","done":"yes"},"merge":"merge"})).unwrap();
+    assert!(bad.is_error && bad.content.contains("expected type 'boolean'"), "{}", bad.content);
+
+    // required 违例：新通道缺必填字段（合并后仍缺——首个写入即违规）
+    let bad2 = w.invoke(&ctx2, &json!({
+        "name":"pipeline2",
+        "value":{},
+        "schema":{"type":"object","required":["x"]}
+    })).unwrap();
+    assert!(bad2.is_error && bad2.content.contains("missing required field 'x'"), "{}", bad2.content);
+
+    // 未声明 schema 的通道：任意值
+    let free = w.invoke(&ctx1, &json!({"name":"scratch-pad","value":"anything"})).unwrap();
+    assert!(!free.is_error, "{}", free.content);
+}
+
+#[test]
+fn budget_grant_extends_async_delegate_budget() {
+    // 预算再协商：异步子获得独立预算（授予额 = min(父剩余, profile.max_steps)）；
+    // 子预算耗尽 → budget_grant 由父追加 → 子续跑完成。授权：仅父运行可授予。
+    // 场景：total_steps=6；父 a1 委派后剩余 5 → 授予 min(5,6)=5；子需 6 步——
+    // 无授予在第 6 步边界耗尽；父授予 2（父余 5→3，父尾 a3/a4/a5 恰好用完）→ 子完成。
+    let _serial = ASYNC_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let latch = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "limits":{"total_steps":6},
+            "profiles":{"default":{"max_steps":32},"sub":{"llm":"sub","max_steps":6}},
+            "layers":{"capability":{"llm":{"extensions":[
+                {"plugin":"main","mode":"replace"},
+                {"plugin":"other","mode":"replace","model":"sub"}]}}}}"#).unwrap();
+    let mut rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("a1", "delegate", json!({"profile":"sub","input":"long work","async":true}))]),
+        Message::assistant_tool_calls(vec![call("a2", "budget_grant", json!({"handle":"d-1","steps":1}))]),
+        Message::assistant_tool_calls(vec![call("a3", "latch_open", json!({}))]),
+        Message::assistant_tool_calls(vec![call("a4", "delegate_result", json!({"handle":"d-1"}))]),
+        Message::assistant("done"),
+    ]);
+    // 子模型：s1 latch_wait（阻塞）→ s2-s5 clock ×4 → s6 收尾文本（共 6 步 > 授予 5）
+    struct CountingScript { n: std::sync::Mutex<u32> }
+    impl LlmProvider for CountingScript {
+        fn name(&self) -> &str { "counting" }
+        fn complete(&self, _c: &CallCtx, _r: &LlmRequest) -> agent_kit::error::Result<LlmResponse> {
+            let mut n = self.n.lock().unwrap();
+            *n += 1;
+            let k = *n;
+            Ok(LlmResponse {
+                message: match k {
+                    1 => Message::assistant_tool_calls(vec![agent_kit::contracts::ToolCall {
+                        id: "s1".into(), name: "latch_wait".into(), arguments: json!({}),
+                    }]),
+                    2..=5 => Message::assistant_tool_calls(vec![agent_kit::contracts::ToolCall {
+                        id: format!("s{k}"), name: "clock".into(), arguments: json!({}),
+                    }]),
+                    _ => Message::assistant(format!("done after {} ticks", k - 2)),
+                },
+                total_tokens: 0,
+            })
+        }
+    }
+    let counting = Arc::new(CountingScript { n: std::sync::Mutex::new(0) });
+    rt.llm_models.insert("sub".into(), counting.clone());
+    rt.tools.register(Arc::new(NamedLatch { name: "latch_wait".into(), state: latch.clone(), open: false, timed_out: Arc::new(std::sync::atomic::AtomicBool::new(false)) })).unwrap();
+    rt.tools.register(Arc::new(NamedLatch { name: "latch_open".into(), state: latch.clone(), open: true, timed_out: Arc::new(std::sync::atomic::AtomicBool::new(false)) })).unwrap();
+
+    let st = rt.run("budget grant test").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+    let results: Vec<String> = st.messages.iter().filter(|m| m.tool_call_id.is_some()).map(|m| m.content.clone()).collect();
+    assert!(results.iter().any(|a| a.contains("granted 1 step(s)")), "授予应成功: {results:?}");
+    let poll = results.iter().find(|a| a.contains("status=finished")).expect("子运行应完成");
+    assert!(poll.contains("done after 4 ticks"), "子应跑满 6 步: {poll}");
+    // 授权：非父调用被拒（not-running 句柄 + 陌生人）
+    let ctx = CallCtx { session_id: "s".into(), run_id: "stranger".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let grant = rt.tools.get("budget_grant").unwrap();
+    let r = grant.invoke(&ctx, &json!({"handle":"d-1","steps":1})).unwrap();
+    assert!(r.is_error, "已结束的委派不可授予: {}", r.content);
 }
 
 #[test]
@@ -2223,16 +2327,48 @@ fn inbox_messages_auto_inject_into_running_context() {
 }
 
 #[test]
+fn file_tools_reject_symlink_escape() {
+    // 工作区内的符号链接指向外部目录时，读/写必须被拒（canonicalize 前缀校验）。
+    let dir = std::env::temp_dir().join(format!(
+        "akit-symlink-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let outside = std::env::temp_dir().join(format!(
+        "akit-symlink-out-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "top secret").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+
+    let ws = agent_kit::engine::files::Workspace::resolve(Some(dir.to_str().unwrap()));
+    let read = agent_kit::engine::files::FileReadTool::new(ws.clone());
+    let write = agent_kit::engine::files::FileWriteTool::new(ws.clone());
+    let ctx = CallCtx { session_id: "s".into(), run_id: "r".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+
+    let r = read.invoke(&ctx, &json!({"path": "link/secret.txt"})).unwrap();
+    assert!(r.is_error && r.content.contains("escapes the workspace"), "{}", r.content);
+    let r = write.invoke(&ctx, &json!({"path": "link/evil.txt", "content": "pwn"})).unwrap();
+    assert!(r.is_error && r.content.contains("escapes the workspace"), "{}", r.content);
+    assert!(!outside.join("evil.txt").exists(), "外部目录不应被写入");
+
+    // 正常相对路径不受影响
+    let r = write.invoke(&ctx, &json!({"path": "ok.txt", "content": "fine"})).unwrap();
+    assert!(!r.is_error, "{}", r.content);
+    assert!(dir.join("ok.txt").exists());
+
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&outside).ok();
+}
+
+#[test]
 fn run_command_executes_in_configured_workdir() {
     // README 承诺"run_command 经 Sandbox::exec（工作区 cd …）"——local 内置沙箱下
     // 命令应进入 manifest 配置的工作区根（与 file/coding 工具同一解析）。
-    struct WorkdirGuard;
-    impl Drop for WorkdirGuard {
-        fn drop(&mut self) {
-            agent_kit::engine::files::clear_workdir_override();
-        }
-    }
-    let _guard = WorkdirGuard;
     let dir = std::env::temp_dir().join(format!(
         "akit-cmd-workdir-{}-{:?}",
         std::process::id(),
@@ -2267,7 +2403,7 @@ fn coding_git_routes_sandbox_command_with_quoted_workdir() {
         }
     }
     let sb = Arc::new(RecordingSandbox(std::sync::Mutex::new(vec![])));
-    let exec = agent_kit::engine::coding::CodingExec::new(Some(sb.clone()));
+    let exec = agent_kit::engine::coding::CodingExec::new(Some(sb.clone()), agent_kit::engine::files::Workspace::resolve(None));
     exec.git(&["status", "--short"]).unwrap();
     let cmds = sb.0.lock().unwrap();
     assert_eq!(cmds.len(), 1, "git 应恰好经沙箱执行一次");

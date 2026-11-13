@@ -95,3 +95,159 @@ fn model_memory_write_goes_through_hooks() {
         "被拒的写入不应落库(memory_read 应查无记录): {:?}", st.answer);
     std::fs::remove_dir_all(&state_dir).ok();
 }
+
+
+#[test]
+fn async_delegate_persists_and_recovers_after_restart() {
+    // 异步委派持久化：基座"重启"（新 Runtime，同一 state 目录）后，
+    // 中断的子运行转挂起并可经 agent.resume 续跑——"尽力而为"升级为"可恢复"。
+    use agent_kit::engine::run_loop::{self, RunRequest};
+    let state_dir = std::env::temp_dir().join(format!(
+        "agent-kit-delegate-recover-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::env::set_var("AGENT_KIT_STATE_DIR", &state_dir);
+
+    let latch = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    struct InfiniteLatch {
+        state: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl agent_kit::contracts::Tool for InfiniteLatch {
+        fn spec(&self) -> agent_kit::contracts::ToolSpec {
+            agent_kit::contracts::ToolSpec {
+                name: "latch_wait".into(), description: String::new(),
+                parameters: json!({"type": "object"}),
+                side_effect: agent_kit::contracts::SideEffect::Read, timeout_ms: 0,
+            }
+        }
+        fn invoke(&self, _c: &agent_kit::contracts::CallCtx, _a: &serde_json::Value) -> agent_kit::error::Result<agent_kit::contracts::ToolResult> {
+            let (m, cv) = &*self.state;
+            let mut opened = m.lock().unwrap();
+            while !*opened { opened = cv.wait(opened).unwrap(); }
+            Ok(agent_kit::contracts::ToolResult::ok("passed"))
+        }
+    }
+
+    let m = r#"{"manifest_version":1,"protocol_version":1,
+        "profiles":{"default":{"max_steps":16},"sub":{"llm":"sub","max_steps":16}},
+        "layers":{"capability":{"llm":{"extensions":[
+            {"plugin":"main","mode":"replace"},
+            {"plugin":"other","mode":"replace","model":"sub"}]}},
+            "foundation":{"state_store":{"builtin":"file"}}}}"#;
+    let manifest = Arc::new(Manifest::parse(m).unwrap());
+
+    // —— 第一"进程"：父运行委派异步子（阻塞在 latch_wait），父结束，子运行中断 ——
+    let mut rt1 = Runtime::build(&manifest, None, Arc::new(CliFrontend)).unwrap();
+    // 父模型脚本：第一步 delegate async，之后收尾
+    struct SeqScript {
+        steps: std::sync::Mutex<std::collections::VecDeque<agent_kit::contracts::Message>>,
+    }
+    impl agent_kit::contracts::LlmProvider for SeqScript {
+        fn name(&self) -> &str { "seq" }
+        fn complete(&self, _c: &agent_kit::contracts::CallCtx, _r: &agent_kit::contracts::LlmRequest) -> agent_kit::error::Result<agent_kit::contracts::LlmResponse> {
+            let mut q = self.steps.lock().unwrap();
+            let msg = if q.len() > 1 {
+                q.pop_front().expect("非空")
+            } else {
+                q.front().cloned().expect("script 队列为空")
+            };
+            Ok(agent_kit::contracts::LlmResponse { message: msg, total_tokens: 0 })
+        }
+    }
+    rt1.llm = Arc::new(SeqScript {
+        steps: std::sync::Mutex::new(
+            [
+                agent_kit::contracts::Message::assistant_tool_calls(vec![agent_kit::contracts::ToolCall {
+                    id: "a1".into(),
+                    name: "delegate".into(),
+                    arguments: json!({"profile": "sub", "input": "long work", "async": true}),
+                }]),
+                agent_kit::contracts::Message::assistant("done"),
+            ]
+            .into_iter()
+            .collect(),
+        ),
+    });
+    rt1.tools.register(Arc::new(InfiniteLatch { state: latch.clone() })).unwrap();
+    // 子模型：第一步调 latch_wait（阻塞，制造"重启时仍在运行"的现场）
+    struct SubScript;
+    impl agent_kit::contracts::LlmProvider for SubScript {
+        fn name(&self) -> &str { "sub" }
+        fn complete(&self, _c: &agent_kit::contracts::CallCtx, _r: &agent_kit::contracts::LlmRequest) -> agent_kit::error::Result<agent_kit::contracts::LlmResponse> {
+            Ok(agent_kit::contracts::LlmResponse {
+                message: agent_kit::contracts::Message::assistant_tool_calls(vec![agent_kit::contracts::ToolCall {
+                    id: "s1".into(), name: "latch_wait".into(), arguments: json!({}),
+                }]),
+                total_tokens: 0,
+            })
+        }
+    }
+    rt1.llm_models.insert("sub".into(), Arc::new(SubScript));
+
+    let rt1c = rt1.clone();
+    let parent = thread::spawn(move || {
+        run_loop::start(&rt1c, RunRequest {
+            input: "delegate long work".into(),
+            profile: Some("default".into()),
+            session_id: Some("s-recover".into()),
+            roles: vec![],
+            parent: None,
+        }).unwrap()
+    });
+    // 等父运行登记并委派（轮询注册表直到出现 child）
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let child_run_id = loop {
+        let runs = rt1.run_registry.list();
+        if let Some(child) = runs.iter().find(|r| r.depth == 1) {
+            break child.run_id.clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "child 未出现");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let parent_st = parent.join().unwrap();
+    assert_eq!(parent_st.answer.as_deref(), Some("done"));
+    // 子运行仍阻塞（线程活着），但已持久化
+    let snapshot = rt1.async_delegates.persisted_snapshot();
+    assert_eq!(snapshot.len(), 1, "委派条目应落盘: {snapshot:?}");
+    assert_eq!(snapshot[0]["child_run_id"], json!(child_run_id));
+    assert_eq!(snapshot[0]["status"], "running");
+
+    eprintln!("[debug] rt1 persisted snapshot: {snapshot:?}");
+
+    // —— 第二"进程"：新 Runtime（同一 state 目录）恢复 ——
+    let mut rt2 = Runtime::build(&manifest, None, Arc::new(CliFrontend)).unwrap();
+    rt2.llm = Arc::new(agent_kit::defaults::EchoLlm);
+    run_loop::recover_interrupted_delegates(&rt2);
+
+    // 中断子运行转为挂起并出现在注册表
+    let runs = rt2.run_registry.list();
+    assert_eq!(runs.len(), 1, "恢复后应有一个挂起运行: {runs:?}");
+    assert_eq!(runs[0].run_id, child_run_id);
+    assert_eq!(runs[0].status, "suspended");
+
+    // delegate_result 给出恢复令牌
+    let ctx = agent_kit::contracts::CallCtx {
+        session_id: "s-recover".into(), run_id: "tester".into(),
+        call_id: "c".into(), trace_id: "t".into(), roles: vec![],
+    };
+    let tool = rt2.tools.get("delegate_result").unwrap();
+    let handle = snapshot[0]["handle"].as_str().unwrap().to_string();
+    let r = tool.invoke(&ctx, &json!({"handle": handle})).unwrap();
+    assert!(r.is_error && r.content.contains("resume_token="), "{}", r.content);
+
+    // 经 agent.resume 续跑：子运行完成（echo 模型直接收尾）
+    let token = r.content.split("resume_token=").nth(1).unwrap()
+        .split_whitespace().next().unwrap().trim().to_string();
+    let st = run_loop::resume(&rt2, &token, true).unwrap();
+    // 断言核心：挂起→恢复→**完成**（rt2 未注册 latch_wait，在途调用按未知工具报错并收尾——
+    // 证明子运行确实从检查点续跑了，而不是停留在 interrupted）
+    assert_eq!(st.status, agent_kit::contracts::RunStatus::Finished, "子运行应续跑完成: {:?}", st.failure);
+    assert!(rt2.run_registry.list().is_empty(), "完成后注册表清空");
+    // 恢复后注册表清空
+    assert!(rt2.run_registry.list().is_empty());
+
+    // 释放第一进程的阻塞线程
+    { let (m0, cv) = &*latch; *m0.lock().unwrap() = true; cv.notify_all(); }
+    std::fs::remove_dir_all(&state_dir).ok();
+}

@@ -82,11 +82,20 @@ class ControlClient:
         self._seq = 0
 
     @staticmethod
-    def connect(host: str, port: int, token: Optional[str]) -> "ControlClient":
+    def connect(host: str, port: int, token: Optional[str], tls: bool = False,
+                tls_insecure: bool = False) -> "ControlClient":
+        # tls=True 时用语言原生 TLS 包裹（自签名证书可开 tls_insecure）
         import socket as _socket
         sock = _socket.create_connection((host, port), timeout=3.0)
         sock.settimeout(None)
         sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+        if tls:
+            import ssl as _ssl
+            ctx = _ssl.create_default_context()
+            if tls_insecure:
+                ctx.check_hostname = False
+                ctx.verify_mode = _ssl.CERT_NONE
+            sock = ctx.wrap_socket(sock, server_hostname=host)
         hello = {"protocol": 1, "role": "control", "plugin": "entry"}
         if token is not None:
             hello["token"] = token
@@ -162,11 +171,14 @@ class AgentKit:
     """
 
     def __init__(self, manifest: str, plugin: Optional[PluginRuntime] = None,
-                 base: Optional[str] = None, startup_timeout_s: float = 15.0):
+                 base: Optional[str] = None, startup_timeout_s: float = 15.0,
+                 tls: bool = False, tls_insecure: bool = False):
         self.manifest_path = manifest
         self.plugin = plugin
         self.base_path = base
         self.startup_timeout_s = startup_timeout_s
+        self.tls = tls
+        self.tls_insecure = tls_insecure
         self._proc: Optional[subprocess.Popen] = None
         self._control: Optional[ControlClient] = None
 
@@ -196,7 +208,7 @@ class AgentKit:
                 self.plugin.connect(host, int(port), token, retry_for_s=5.0)
                 t = threading.Thread(target=self._serve_quietly, daemon=True, name="agentkit-plugin")
                 t.start()
-            self._control = ControlClient.connect(host, int(port), token)
+            self._control = ControlClient.connect(host, int(port), token, tls=self.tls, tls_insecure=self.tls_insecure)
             return self
         except Exception:
             self._proc.kill()

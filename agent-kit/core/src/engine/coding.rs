@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use crate::contracts::{CallCtx, Sandbox, SideEffect, Tool, ToolResult, ToolSpec};
-use crate::engine::files::workdir;
+use crate::engine::files::Workspace;
 use crate::error::{AgentError, Result};
 
 /// POSIX 单引号转义:模型可控的参数(git commit -m、ref)进 `sh -c` 前必须引用,
@@ -25,17 +25,18 @@ pub fn sh_quote(s: &str) -> String {
 #[derive(Clone)]
 pub struct CodingExec {
     sandbox: Option<Arc<dyn Sandbox>>,
+    ws: Workspace,
 }
 
 impl CodingExec {
-    pub fn new(sandbox: Option<Arc<dyn Sandbox>>) -> Self {
-        CodingExec { sandbox }
+    pub fn new(sandbox: Option<Arc<dyn Sandbox>>, ws: Workspace) -> Self {
+        CodingExec { sandbox, ws }
     }
 
     pub fn git(&self, args: &[&str]) -> Result<String> {
         let quoted = args.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ");
         // 工作区路径同样进 shell:含引号/$/反引号的 AGENT_KIT_WORKDIR 也是注入向量
-        let cmd = format!("cd {} && git {}", sh_quote(&workdir().to_string_lossy()), quoted);
+        let cmd = format!("cd {} && git {}", sh_quote(&self.ws.root.to_string_lossy()), quoted);
         match &self.sandbox {
             Some(sb) => {
                 let out = sb.exec(&cmd).map_err(|e| AgentError::Tool(e.to_string()))?;
@@ -44,7 +45,7 @@ impl CodingExec {
             None => {
                 let out = std::process::Command::new("git")
                     .args(args)
-                    .current_dir(workdir())
+                    .current_dir(&self.ws.root)
                     .output()
                     .map_err(|e| AgentError::Tool(format!("cannot run git: {e}")))?;
                 coding_output(
@@ -173,7 +174,15 @@ impl Tool for GitCommit {
 
 // ---------------------------------------------------------------- 代码搜索
 
-pub struct CodeSearch;
+pub struct CodeSearch {
+    pub(crate) ws: Workspace,
+}
+
+impl CodeSearch {
+    pub fn new(ws: Workspace) -> Self {
+        CodeSearch { ws }
+    }
+}
 
 impl Tool for CodeSearch {
     fn spec(&self) -> ToolSpec {
@@ -196,7 +205,7 @@ impl Tool for CodeSearch {
         let path_filter = args.get("path_filter").and_then(Value::as_str).unwrap_or("").to_lowercase();
         let max = args.get("max_results").and_then(Value::as_u64).unwrap_or(50) as usize;
 
-        let root = workdir();
+        let root = self.ws.root.clone();
         let mut hits = vec![];
         let mut stack = vec![root.clone()];
         let skip = |p: &std::path::Path| {
@@ -248,7 +257,7 @@ mod tests {
         std::fs::write(dir.join("doc.md"), "FINDME in docs\n").unwrap();
         std::env::set_var("AGENT_KIT_WORKDIR", &dir);
 
-        let t = CodeSearch;
+        let t = CodeSearch { ws: Workspace::resolve(None) };
         let all = t.invoke(&ctx(), &json!({"query": "findme"})).unwrap();
         assert!(all.content.contains("src/a.rs:2"), "{}", all.content);
         assert!(all.content.contains("doc.md:1"));

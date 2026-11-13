@@ -7,6 +7,7 @@
 //! - 协议规范见仓库根目录 `docs/protocol.md`。
 
 pub mod codec;
+pub mod tls;
 pub mod envelope;
 pub mod server;
 

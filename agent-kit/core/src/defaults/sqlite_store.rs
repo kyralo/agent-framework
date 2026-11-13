@@ -64,6 +64,13 @@ impl SqliteStateStore {
         "#)
         .map_err(|e| AgentError::Storage(format!("schema init failed: {e}")))?;
 
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS blob_refs (
+                blob_id TEXT PRIMARY KEY,
+                last_seen INTEGER NOT NULL
+            )",
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(SqliteStateStore { conn: Mutex::new(conn) })
     }
 
@@ -92,6 +99,34 @@ impl SqliteStateStore {
     }
 
     /// 写入事件（可选，用于事件持久化）。
+    /// blob 引用日志：某 run 引用的溢盘 id 刷新 last_seen（远端模式 GC 的存活依据）。
+    pub fn blob_touch(&self, ids: &[String], now_ms: i64) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| poisoned())?;
+        for id in ids {
+            conn.execute(
+                "INSERT INTO blob_refs (blob_id, last_seen) VALUES (?, ?)
+                 ON CONFLICT(blob_id) DO UPDATE SET last_seen = excluded.last_seen",
+                params![id, now_ms],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// 全部已登记的 blob 引用及其最近出现时间。
+    pub fn blob_journal(&self) -> Result<Vec<(String, i64)>> {
+        let conn = self.conn.lock().map_err(|_| poisoned())?;
+        let mut stmt = conn
+            .prepare("SELECT blob_id, last_seen FROM blob_refs")
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .map_err(|e| AgentError::Storage(e.to_string()))?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
+    }
+
     pub fn save_event(&self, run_id: &str, event: &Value) -> Result<()> {
         on_locked(|| {
             let conn = self.conn.lock().map_err(|_| poisoned())?;
@@ -313,4 +348,19 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    #[test]
+    fn blob_journal_round_trip_and_touch() {
+        let dir = std::env::temp_dir().join(format!("akit-sqlite-blob-{}-{:?}",
+            std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStateStore::new(dir.join("state.db")).unwrap();
+        store.blob_touch(&["b-1".into(), "b-2".into()], 1000).unwrap();
+        store.blob_touch(&["b-1".into()], 2000).unwrap();
+        let journal = store.blob_journal().unwrap();
+        assert_eq!(journal.len(), 2);
+        assert!(journal.contains(&("b-1".into(), 2000)));
+        assert!(journal.contains(&("b-2".into(), 1000)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 }

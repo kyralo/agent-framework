@@ -9,16 +9,17 @@ use serde_json::Value;
 use crate::contracts::{CallCtx, Decision, PermissionPolicy, RunState, ToolSpec};
 use crate::engine::registry::manifest::Profile;
 
-/// 整棵运行树共享的预算：总步数与总时限。子运行克隆它，扣的是同一份。
+/// 整棵运行树共享的预算：总步数与总时限。同步子运行克隆它扣同一份；异步子经 fork_detached 独立扣减。
 /// 取消标记是**组合**的（Vec）：异步 delegate 在父预算上叠加自己的 handle 标记，
 /// 克隆沿树携带全部祖先标记——嵌套异步委派（root → d-1 → d-2）时 cancel d-1，
 /// d-2 的预算里同样有 d-1 的标记，整棵子树到点即停。
 /// （历史缺陷：替换语义 `cancel = Some(new)` 丢掉祖先标记，嵌套时取消只停一层。）
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Budget {
     remaining_steps: Arc<AtomicU32>,
     deadline: Option<Instant>,
-    cancels: Vec<Arc<AtomicBool>>,
+    /// 组合取消标记：Arc<Mutex> 使 &self 可叠加，且 clone 共享同一集合（与 remaining_steps 同语义）。
+    cancels: std::sync::Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>>,
 }
 
 impl Budget {
@@ -27,15 +28,45 @@ impl Budget {
         Budget {
             remaining_steps: Arc::new(AtomicU32::new(total_steps)),
             deadline: (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms)),
-            cancels: Vec::new(),
+            cancels: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
     /// 给这棵子树**叠加**一个取消标记：guard 在步骤边界检查，任一标记置位即停
     /// （协作式——已开始的工具调用不中断）。
-    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
-        self.cancels.push(cancel);
+    pub fn with_cancel(self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancels.lock().expect("budget poisoned").push(cancel);
         self
+    }
+
+    /// &self 变体：向已有预算叠加取消标记（异步 fork 后叠加 own flag）。
+    pub fn add_cancel(&self, cancel: Arc<AtomicBool>) {
+        self.cancels.lock().expect("budget poisoned").push(cancel);
+    }
+
+    /// 异步子运行的独立预算：从父预算**授予** steps 步（快照父的时限与取消标记）。
+    /// 与同步子运行的"共享同一原子"不同——异步子在线程里独立扣减，父可经
+    /// `budget_grant` 再协商追加（从父预算剩余转入，总上限不被突破）。
+    /// 取消标记复制自父：祖先 handle 取消沿树传播的语义不变。
+    pub fn fork_detached(&self, steps: u32) -> Budget {
+        let deadline = self.deadline;
+        Budget {
+            remaining_steps: Arc::new(AtomicU32::new(steps)),
+            deadline,
+            cancels: std::sync::Arc::new(std::sync::Mutex::new(self.cancels.lock().expect("budget poisoned").clone())),
+        }
+    }
+
+    /// 再协商：向该预算追加 n 步（调用方先从自己的预算扣减）。
+    pub fn grant(&self, n: u32) {
+        self.remaining_steps.fetch_add(n, Ordering::SeqCst);
+    }
+
+    /// 一次扣减 n 步（budget_grant 的父侧扣减）。
+    pub fn spend_step_n(&self, n: u32) {
+        let _ = self
+            .remaining_steps
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| Some(cur.saturating_sub(n)));
     }
 
     pub fn spend_step(&self) {
@@ -47,7 +78,13 @@ impl Budget {
     }
 
     fn exhausted(&self) -> Option<String> {
-        if self.cancels.iter().any(|f| f.load(Ordering::SeqCst)) {
+        if self
+            .cancels
+            .lock()
+            .expect("budget poisoned")
+            .iter()
+            .any(|f| f.load(Ordering::SeqCst))
+        {
             return Some("run cancelled by parent".to_string());
         }
         if self.remaining_steps() == 0 {

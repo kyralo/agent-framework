@@ -16,9 +16,9 @@
 
 | 项 | 说明 | 依赖 |
 |---|---|---|
-| 远端 state_store 的 blob GC | 远端检查点模式下溢盘文件回收目前跳过（本地活跃 RunState 扫描） | state_store 扩展提供引用枚举方法 |
-| file 工具符号链接边界 | 路径约束是词法检查（拒绝绝对路径/`..`），工作区内符号链接可逃逸；考虑 canonicalize + 前缀断言 | 无 |
-| 异步委派持久化（跨进程） | 注册表落 state_store，进程重启后 handle 可恢复——把"尽力而为"升级为"可恢复" | state_store 契约扩展 |
+| ~~远端 state_store 的 blob GC~~ ✅ 已落地 | 引用日志（本地 sqlite blob_refs 表）+ TTL（AGENT_KIT_BLOB_TTL_MS，缺省 7 天）——StateManager::save 刷新引用，GC 保留未过期项 | 无 |
+| ~~file 工具符号链接边界~~ ✅ 已落地 | 目标路径 canonicalize 最深已存在祖先 + 规范化前缀断言——符号链接逃逸直接拒绝（测试锚定） | 无 |
+| ~~异步委派持久化~~ ✅ 已落地 | 委派条目落 scratch（__delegate_registry）；重启恢复：中断子运行转挂起（合成 nonce）→ 标准 agent.resume 续跑 | 无 |
 | TLS / 连接认证增强 | 当前共享令牌 `AGENT_KIT_TOKEN`；多租户需要 per-connection 认证 | 部署需求 |
 
 ## 中期（P2，多 Agent 深化，详见 [multi-agent 路线图](../architecture/multi-agent.md)）
@@ -26,8 +26,8 @@
 | 项 | 说明 |
 |---|---|
 | ~~运行注册表通用化~~ ✅ 已落地 | engine `RunRegistry` + 控制面 `agent.list_runs` + 三语言 SDK `listRuns()`；挂起运行保留可寻址 |
-| ~~delegate_to~~ ✅ 对话往返已落地 | 收件箱自动投递：`team_note_write to=<run_id>` 在目标下一组装周期注入 `[inbox]` 消息（消费即清除），目标经黑板回复；专用 delegate_to 工具按需再加 |
-| 对等通信（非父子 agent 间通道） | 黑板 + 收件箱之外的低延迟点对点 |
+| ~~delegate_to~~ ✅ 对话往返已落地 | 收件箱自动投递（见上）+ `budget_grant` 预算再协商；专用 delegate_to 工具按需再加 | 无 |
+| ~~对等通信~~ ✅ 已落地（收件箱即通道） | 任意运行 → 任意活跃 run_id 的定向消息 + 自动投递；低延迟二进制通道仍路线图 |
 | 跨 agent 预算再协商 | 父运行动态给子运行追加/回收预算 |
 
 ## 远期（P3，需求触发）

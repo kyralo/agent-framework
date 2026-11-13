@@ -24,6 +24,11 @@
 | 私有收件箱（`to` 定向投递，不占板上限） | ✅ | `team_note_write {to:"..."}` | [协作设计](../engineering/design/collaboration.md) |
 | 收件箱自动投递（对活跃运行的消息进入其上下文，消费即清除） | ✅ | `team_note_write {to:"<run_id>"}` | [协作设计](../engineering/design/collaboration.md) |
 | 运行注册表（活跃运行列举 / 按 run_id 寻址） | ✅ | SDK `listRuns()` / 控制协议 `agent.list_runs` | [协作设计](../engineering/design/collaboration.md) |
+| 预算再协商（父向异步子转入步数，总上限不破） | ✅ | 内置工具 `budget_grant {handle, steps}` | [协作设计](../engineering/design/collaboration.md) |
+| typed channels（schema 校验 + replace/append/merge） | ✅ | 内置工具 `channel_write/read` | [typed channels](../engineering/design/typed-channels.md) |
+| 异步委派重启恢复（中断子运行转挂起可续跑） | ✅ | `agent.resume` / `delegate_result`（interrupted 视图） | [协作设计](../engineering/design/collaboration.md) |
+| TLS（rustls，控制+插件共用监听） | ✅ | `AGENT_KIT_TLS_CERT/KEY`；SDK `tls/tlsInsecure` 选项 | [安全指南](../guides/security-rbac.md) |
+| 多令牌认证（AGENT_KIT_TOKENS 集合） | ✅ | env | [安全指南](../guides/security-rbac.md) |
 | 待办板（planner 结果种子化 + 模型重规划） | ✅ | 内置工具 `todo_write` | [engine-internals](../architecture/engine-internals.md) |
 | 会话草稿区（外循环编排状态，随检查点落盘） | ✅ | SDK `scratchPut/scratchGet` | [协议参考](../reference/protocol.md) |
 
@@ -84,4 +89,4 @@
 | 三语言 SDK（入口 + 插件双端，SPI 对等） | ✅ | sdk-java / sdk-python / sdk-typescript | [SDK 设计](../engineering/design/sdk-design.md) |
 | OpenAI 适配器示例 | ✅ | 各 SDK `adapters` | [SDK 设计](../engineering/design/sdk-design.md) |
 | 清单校验（一次性报全部问题 + 保留名/参数校验） | ✅ | `agent-kit validate --manifest ...` | [registry 设计](../engineering/design/registry-manifest.md) |
-| 跨进程 agent 寻址 / typed channels | 📋 | — | [roadmap](../planning/roadmap.md) |
+| 跨进程 agent 寻址（typed channels 已落地） | 📋 | — | [roadmap](../planning/roadmap.md) |

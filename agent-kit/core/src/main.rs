@@ -18,7 +18,7 @@ const USAGE: &str = "usage:
   agent-kit serve [--manifest manifest.json] [--listen host:port] [--exit-on-stdin-eof] [--log-format json]
   agent-kit inspect [--manifest manifest.json] [--session <id>] [--run <id>]
   agent-kit attribute [--run <id>]
-  agent-kit eval --task-set tasks.json [--k 5] [--manifest manifest.json] [--approve] [--state-dir dir] [--json]
+  agent-kit eval --task-set tasks.json [--k 5] [--manifest manifest.json] [--approve] [--state-dir dir] [--judge-profile <name>] [--json]
     serve: launched by an entry process. Prints AGENT_KIT_READY <addr> on stdout.
     inspect: view sessions, runs, and event streams.
     eval: run each task k times; report Pass@k / Pass^k / avg steps / total tokens.
@@ -86,6 +86,7 @@ fn real_main() -> Result<()> {
             }
             let k: u32 = flag(&args, "--k").and_then(|s| s.parse().ok()).unwrap_or(1);
             let opts = eval_cli::EvalOpts {
+                judge_profile: flag(&args, "--judge-profile").map(String::from),
                 approve: args.iter().any(|a| a == "--approve"),
                 state_dir: flag(&args, "--state-dir").map(String::from),
                 json: args.iter().any(|a| a == "--json"),

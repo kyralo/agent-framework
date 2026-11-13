@@ -7,6 +7,7 @@
 import { ChildProcess, spawn } from "child_process";
 import * as crypto from "crypto";
 import * as net from "net";
+import * as tlsLib from "tls";
 import { createInterface } from "readline";
 
 import { PluginRuntime } from "./runtime";
@@ -50,10 +51,12 @@ export class ControlClient {
   private pending = new Map<string, { resolve: (e: Envelope) => void; reject: (e: Error) => void }>();
   private seq = 0;
 
-  static async connect(host: string, port: number, token?: string): Promise<ControlClient> {
+  static async connect(host: string, port: number, token?: string, tls = false, tlsInsecure = false): Promise<ControlClient> {
     const client = new ControlClient();
     client.sock = await new Promise<net.Socket>((resolve, reject) => {
-      const s = net.connect({ host, port });
+      // tls=true 时用 node 原生 TLS 包裹（自签名证书可开 tlsInsecure）
+      const make = tls ? (insecure: boolean) => tlsLib.connect({ host, port, rejectUnauthorized: !insecure }) : null;
+      const s = tls ? make!(tlsInsecure) : net.connect({ host, port });
       const timer = setTimeout(() => {
         s.destroy();
         reject(new Error("control connect timeout"));
@@ -221,6 +224,8 @@ export interface AgentKitOptions {
   /** Rust 基座可执行文件；缺省读环境变量 AGENT_KIT_BASE。 */
   base?: string;
   startupTimeoutMs?: number;
+  tls?: boolean;
+  tlsInsecure?: boolean;
 }
 
 export class AgentKit {
@@ -253,7 +258,7 @@ export class AgentKit {
         await opts.plugin.connect(host, port, token, 5000);
         opts.plugin.serve();
       }
-      kit.control = await ControlClient.connect(host, port, token);
+      kit.control = await ControlClient.connect(host, port, token, opts.tls === true, opts.tlsInsecure === true);
       return kit;
     } catch (e) {
       kit.child.kill("SIGKILL");

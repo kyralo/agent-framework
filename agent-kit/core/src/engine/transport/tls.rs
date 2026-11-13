@@ -1,0 +1,166 @@
+//! 基座 TLS：设置 `AGENT_KIT_TLS_CERT` / `AGENT_KIT_TLS_KEY`（PEM 路径）后，
+//! 管线监听升级为 TLS——控制连接与插件连接共用同一监听，接受后即进入既有帧协议。
+//! SDK 侧（Java/Python/TS）用语言原生 TLS 客户端连接（自签名时提供 insecure 选项）。
+//!
+//! 认证增强：`AGENT_KIT_TOKENS`（逗号分隔多令牌）——任意一个令牌即可通过认证，
+//! 兼容 `AGENT_KIT_TOKEN`（单令牌）。多租户数据隔离仍是路线图。
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+/// TLS 服务端配置（证书 + 私钥 PEM 路径）。
+#[derive(Clone, Debug)]
+pub struct TlsConfig {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+}
+
+impl TlsConfig {
+    /// 从环境变量解析：两个变量都设置才启用 TLS。
+    pub fn from_env() -> Option<Self> {
+        let cert = std::env::var("AGENT_KIT_TLS_CERT").ok()?;
+        let key = std::env::var("AGENT_KIT_TLS_KEY").ok()?;
+        if cert.trim().is_empty() || key.trim().is_empty() {
+            return None;
+        }
+        Some(TlsConfig { cert_path: PathBuf::from(cert), key_path: PathBuf::from(key) })
+    }
+
+    fn load(&self) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+        let cert_pem = fs::read(&self.cert_path)
+            .map_err(|e| format!("cannot read TLS cert {}: {e}", self.cert_path.display()))?;
+        let key_pem = fs::read(&self.key_path)
+            .map_err(|e| format!("cannot read TLS key {}: {e}", self.key_path.display()))?;
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_slice())
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| format!("invalid TLS cert PEM: {e}"))?;
+        let key = rustls_pemfile::private_key(&mut key_pem.as_slice())
+            .map_err(|e| format!("invalid TLS key PEM: {e}"))?
+            .ok_or("TLS key PEM contains no private key")?;
+        Ok((certs, key))
+    }
+
+    /// 构建服务端 acceptor（兼容现代 TLS 客户端）。返回 Arc 供多连接共享。
+    pub fn server_acceptor(&self) -> Result<Arc<rustls::ServerConfig>, String> {
+        let (certs, key) = self.load()?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| format!("TLS server config: {e}"))
+            .map(Arc::new)
+    }
+}
+
+/// 用 TLS 配置包裹已 accept 的 TCP 流（服务端握手）。
+pub fn wrap_server(
+    cfg: &Arc<rustls::ServerConfig>,
+    stream: std::net::TcpStream,
+) -> Result<rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>, String> {
+    let conn = rustls::ServerConnection::new(cfg.clone())
+        .map_err(|e| format!("TLS server handshake setup: {e}"))?;
+    Ok(rustls::StreamOwned::new(conn, stream))
+}
+
+/// 认证：令牌集合校验。`AGENT_KIT_TOKEN`（单令牌）与 `AGENT_KIT_TOKENS`（逗号分隔）任一命中即可。
+pub fn accepted_tokens() -> Option<Vec<String>> {
+    let multi = std::env::var("AGENT_KIT_TOKENS").ok();
+    if let Some(list) = multi {
+        let tokens: Vec<String> = list
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+            .collect();
+        if !tokens.is_empty() {
+            return Some(tokens);
+        }
+    }
+    std::env::var("AGENT_KIT_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .map(|t| vec![t])
+}
+
+/// 令牌校验：accepted 为 None 表示不启用认证。
+pub fn token_ok(accepted: &Option<Vec<String>>, presented: Option<&str>) -> bool {
+    match accepted {
+        None => true,
+        Some(list) => presented.is_some_and(|p| list.iter().any(|t| t == p)),
+    }
+}
+
+
+
+/// 测试/嵌入用的组合读写 trait（trait object 需要）。
+pub trait ReadWrite: std::io::Read + std::io::Write {}
+impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
+
+/// 连接抽象：普通 TCP 或 TLS 包装——上层协议（帧读写）统一经由 `Conn`。
+pub enum Conn {
+    Plain(std::net::TcpStream),
+    /// 任意读写流（TLS 客户端流/测试桩）。
+    Boxed(Box<dyn ReadWrite + Send>),
+    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>>),
+}
+
+impl Conn {
+    pub fn get_ref(&self) -> Option<&std::net::TcpStream> {
+        match self {
+            Conn::Plain(s) => Some(s),
+            Conn::Boxed(_) => None,
+            Conn::Tls(s) => Some(s.get_ref()),
+        }
+    }
+
+    /// socket 层选项（TCP_NODELAY / SO_RCVTIMEO）——对两种流都作用于底层 socket。
+    pub fn set_socket_options(&self, read_timeout: Option<std::time::Duration>) {
+        if let Some(sock) = self.get_ref() {
+            let _ = sock.set_nodelay(true);
+            let _ = sock.set_read_timeout(read_timeout);
+        }
+    }
+
+    /// 事件推送需要克隆底层 socket（非 TLS 可用；TLS 不行——见 serve_control 的
+    /// 可选 writer 设计：TLS 控制连接不推实时事件帧，事件随响应携带，兼容既有入口）。
+    pub fn try_clone_raw(&self) -> Option<std::net::TcpStream> {
+        match self {
+            Conn::Plain(s) => s.try_clone().ok(),
+            Conn::Boxed(_) => None,
+            Conn::Tls(_) => None,
+        }
+    }
+}
+
+impl std::io::Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.read(buf),
+            Conn::Boxed(s) => s.read(buf),
+            Conn::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl std::io::Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.write(buf),
+            Conn::Boxed(s) => s.write(buf),
+            Conn::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Conn::Plain(s) => s.flush(),
+            Conn::Boxed(s) => s.flush(),
+            Conn::Tls(s) => s.flush(),
+        }
+    }
+}

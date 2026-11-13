@@ -30,8 +30,35 @@ public final class ControlClient implements AutoCloseable {
     }
 
     public static ControlClient connect(String host, int port, String token) throws IOException {
-        Socket s = new Socket();
-        s.connect(new InetSocketAddress(host, port), 3000);
+        return connect(host, port, token, false, false);
+    }
+
+    /** tls=true 时用语言原生 TLS 包裹（自签名证书可开 tlsInsecure）。 */
+    public static ControlClient connect(String host, int port, String token, boolean tls, boolean tlsInsecure) throws IOException {
+        Socket s;
+        if (tls) {
+            javax.net.ssl.SSLSocketFactory factory;
+            if (tlsInsecure) {
+                try {
+                    javax.net.ssl.TrustManager trustAll = new javax.net.ssl.X509TrustManager() {
+                        @Override public void checkClientTrusted(java.security.cert.X509Certificate[] c, String a) { }
+                        @Override public void checkServerTrusted(java.security.cert.X509Certificate[] c, String a) { }
+                        @Override public java.security.cert.X509Certificate[] getAcceptedIssuers() { return new java.security.cert.X509Certificate[0]; }
+                    };
+                    javax.net.ssl.SSLContext ctx = javax.net.ssl.SSLContext.getInstance("TLS");
+                    ctx.init(null, new javax.net.ssl.TrustManager[] { trustAll }, new java.security.SecureRandom());
+                    factory = ctx.getSocketFactory();
+                } catch (java.security.GeneralSecurityException e) {
+                    throw new IOException("cannot build trust-all TLS context: " + e.getMessage());
+                }
+            } else {
+                factory = (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault();
+            }
+            s = factory.createSocket(host, port);
+        } else {
+            s = new Socket();
+            s.connect(new InetSocketAddress(host, port), 3000);
+        }
         s.setTcpNoDelay(true);
         ControlClient c = new ControlClient(s);
 
