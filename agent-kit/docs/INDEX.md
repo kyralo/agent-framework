@@ -2,6 +2,11 @@
 
 > 系统化文档目录。按读者意图组织：入门 → 架构 → 按主题指南 → 参考 → 运维。
 > 约定：代码是唯一事实来源；发现文档与代码不一致时以代码为准并修文档。
+>
+> **阅读路线**：`product/`（要不要用）→ `getting-started/`（怎么跑）→ `guides/`（怎么用）→
+> `engineering/`（怎么实现，权威代码设计）→ `reference/`（精确契约）→ `operations/`（怎么运维）。
+> `planning/` 记录设计意图与路线；`process/` 记录评估与修复历史（过程文档，与工程文档分开）。
+> `architecture/` 偏分层叙事与多 Agent 方案评估，与 `engineering/` 互补。
 
 ```
 docs/
@@ -78,7 +83,7 @@ docs/
 
 **我想知道为什么这样设计** → [设计决策](planning/design-decisions.md) → [路线图](planning/roadmap.md)
 
-**我要维护/修改内核代码** → [代码架构](engineering/code-architecture.md) → [design/](engineering/design/run-loop.md) → [测试策略](engineering/testing-strategy.md)
+**我要维护/修改内核代码** → [代码架构](engineering/code-architecture.md) → [design/](engineering/design/run-loop.md)（9 篇模块设计）→ [测试策略](engineering/testing-strategy.md) → [CI](engineering/ci-cd.md)
 
 **我想了解项目的评估修复历史/当前限制** → [过程记录](process/audit-log.md) → [已知限制](process/known-limitations.md)
 

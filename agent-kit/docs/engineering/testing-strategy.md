@@ -6,19 +6,19 @@
 
 | 层 | 位置 | 数量（debug + test-hooks） | 覆盖 |
 |---|---|---|---|
-| 单元（lib） | `core/src/**` 内嵌 `#[cfg(test)]` | 100 | manifest 校验/evaluator 语义/guard/registry 分类/budget |
+| 单元（lib + bin） | `core/src/**` 内嵌 `#[cfg(test)]` | 100 | manifest 校验/evaluator 语义/guard/registry 分类/budget（lib 96 + bin 4） |
 | 集成（engine） | `core/tests/engine_it.rs` | 79 | 状态机/委派/取消/黑板/模型路由/沙箱引述/挂起恢复 |
-| 集成（管线） | `core/tests/pipeline_it.rs` + `engine_it` 后半 | 27+ | 多路复用/增量历史/超时/幂等/流式/熔断 |
+| 集成（管线） | `core/tests/pipeline_it.rs` | 27 | 多路复用/增量历史/超时/幂等/流式/熔断 |
 | MCP | `core/tests/mcp_it.rs` | 2 | Python fake MCP server（配置/side_effect/并发） |
-| 文档契约 | `core/tests/docs_it.rs` | 6 | 命令存在/链接可解析/槽位表一致 |
-| eval | `core/tests/eval_it.rs` | 1 | CLI 判分 |
-| 环境相关 | `core/tests/env_it.rs` | 4 | 依赖 env 的用例（隔离防串扰） |
+| 文档契约 | `core/tests/docs_it.rs` | 7 | 命令存在/链接可解析/槽位表一致/事件数一致 |
+| eval | `core/tests/eval_it.rs` | 4 | CLI 判分/任务集口径 |
+| 环境相关 | `core/tests/env_it.rs` | 1 | 依赖 env 的用例（隔离防串扰） |
 | bench | `core/tests/bench.rs` | 5（默认 ignored） | 12 维度性能，退化时回归可见 |
 | Python SDK | `sdk-python/tests/` | 25 | 入口/插件管线/evaluate 编排 |
 | TS SDK | `sdk-typescript/test/` | 24 | 同上（node:test） |
 | Java SDK | `sdk-java/src/test/` | 34 | 编排/管线/协议/模型 |
 
-合计：Rust `#[test]` 234 个（`--all-features` 实跑 229；默认 features 少 1 个 test-hooks 用例）+ Python 25 + TS 24 + Java 34。
+分文件合计（`grep -c '#\[test\]'` 等实测）：engine_it 79 + pipeline_it 27 + control_it 10 + docs_it 7 + eval_it 4 + mcp_it 2 + env_it 1 + bench 5（ignored）= 135（tests/）+ src 100 = 235；`--all-features` 实跑 230（bench 5 ignored）。
 
 ## 特殊策略
 

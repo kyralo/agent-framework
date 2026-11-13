@@ -87,7 +87,7 @@ Manifest.parse(json|toml)
 |---|---|---|
 | 预算树 | guard.rs | `Budget{remaining_steps, deadline, cancels:Vec}` 克隆传播，任一取消标记置位即在步骤边界停 |
 | 检查点 | state.rs | 每次状态迁移 `save(state)`；file 后端消息级增量追加 |
-| 事件总线 | engine/events.rs | 16 种事件同步分发给订阅者（前端/指标/持久化） |
+| 事件总线 | engine/events.rs | 15 种事件同步分发给订阅者（前端/指标/持久化） |
 | 失败语义 | registry/mod.rs `missing()` | required/fail → 装配错误；否则降级内置 + WARNING |
 | 熔断 | circuit.rs | 插件连续失败后短路，避免每步都等超时 |
 | draining | supervisor.rs | SIGTERM → 拒新任务 → 等在途运行 + 异步 delegate（≤30s grace） |

@@ -62,7 +62,7 @@
 | 预算树（步数+时限，子运行共享扣减） | ✅ | manifest `limits` | [run-loop 设计](../engineering/design/run-loop.md) |
 | handle 级取消（组合标记沿树传播，嵌套异步全停） | ✅ | `delegate_result {cancel:true}` | [协作设计](../engineering/design/collaboration.md) |
 | 优雅关停（SIGTERM draining，等异步子运行） | ✅ | `agent-kit serve` | [runbook](../operations/runbook.md) |
-| Prometheus 指标（/metrics，仅本机 GET） | ✅ | `agent-kit serve` | [runbook](../operations/runbook.md) |
+| Prometheus 指标（/metrics，仅本机 GET） | ✅ | `AGENT_KIT_METRICS_PORT=9090 agent-kit serve ...` | [runbook](../operations/runbook.md) |
 
 ## 7. 评测与可观测
 

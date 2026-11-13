@@ -170,35 +170,56 @@
    "id": "f4",
    "from": "cli",
    "to": "run",
-   "label": "CLI：k 次 run",
-   "variant": "emphasis"
+   "label": "CLI ×k",
+   "variant": "emphasis",
+   "labelAt": [
+    455,
+    205
+   ],
+   "labelDy": 0
   },
   {
    "id": "f5",
    "from": "sdk",
    "to": "run",
-   "label": "SDK：k 次 run",
+   "label": "SDK ×k",
    "variant": "emphasis",
-   "labelDy": 18
+   "labelDy": 18,
+   "labelAt": [
+    427,
+    258
+   ]
   },
   {
    "id": "f6",
    "from": "run",
    "to": "judge",
-   "label": "开放式答案"
+   "label": "开放式答案",
+   "labelAt": [
+    633,
+    128
+   ]
   },
   {
    "id": "f7",
    "from": "run",
    "to": "rule",
    "label": "规则前缀",
-   "labelDy": 20
+   "labelDy": 20,
+   "labelAt": [
+    633,
+    246
+   ]
   },
   {
    "id": "f8",
    "from": "run",
    "to": "gate",
-   "label": "答案产出"
+   "label": "答案产出",
+   "labelAt": [
+    633,
+    390
+   ]
   },
   {
    "id": "f9",
@@ -217,14 +238,22 @@
    "id": "f11",
    "from": "gate",
    "to": "events",
-   "label": "EvalCompleted"
+   "label": "EvalCompleted",
+   "labelAt": [
+    880,
+    440
+   ]
   },
   {
    "id": "f12",
    "from": "events",
    "to": "pipeline",
    "label": "未过 → run 失败",
-   "variant": "security"
+   "variant": "security",
+   "labelAt": [
+    1210,
+    505
+   ]
   }
  ],
  "cards": [

@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 840" role="img" lang="zh-CN" aria-labelledby="archify-diagram-title archify-diagram-description" data-preset="classic" data-quality-profile="standard"><style><![CDATA[
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 840" role="img" lang="zh-CN" aria-labelledby="archify-diagram-title archify-diagram-description" data-preset="classic" data-quality-profile="standard">
+<style><![CDATA[
 
     /* ==========================================================
        THEME VARIABLES — switch by toggling [data-theme] on <html>
@@ -4839,7 +4840,7 @@
         <path data-edge-from="entry" data-edge-to="transport" data-edge-label="TCP JSON 帧" data-edge-key="0" data-composition-points="240,177;340,177" d="M 240 177 L 340 177" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         <path data-edge-from="cli" data-edge-to="transport" data-edge-label="serve 子进程" data-edge-key="1" data-composition-points="240,353;270,353;270,177;340,177" d="M 240 353 L 262 353 Q 270 353 270 345 L 270 185 Q 270 177 278 177 L 340 177" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         <path data-edge-from="transport" data-edge-to="runloop" data-edge-label="run / resume 请求" data-edge-key="2" data-composition-points="560,177;600,177;600,137;640,137" d="M 560 177 L 592 177 Q 600 177 600 169 L 600 145 Q 600 137 608 137 L 640 137" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
-        <path data-edge-from="plugins" data-edge-to="transport" data-edge-label="接入 hello + slot · 槽位方法分发" data-edge-key="3" data-composition-points="450,70;450,140" d="M 450 70 L 450 140" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="plugins" data-edge-to="transport" data-edge-label="接入 hello + slot" data-edge-key="3" data-composition-points="450,70;450,140" d="M 450 70 L 450 140" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         <path data-edge-from="runloop" data-edge-to="toolreg" data-edge-label="工具调用 / 委派" data-edge-key="4" data-composition-points="850,137;940,137" d="M 850 137 L 940 137" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         <path data-edge-from="runloop" data-edge-to="guard" data-edge-label="步骤边界检查" data-edge-key="5" data-composition-points="745,174;745,280" d="M 745 174 L 745 280" class="a-security" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
         <path data-edge-from="registry" data-edge-to="runloop" data-edge-label="装配 Runtime" data-edge-key="6" data-composition-points="550,375;600,375;600,137;640,137" d="M 550 375 L 592 375 Q 600 375 600 367 L 600 145 Q 600 137 608 137 L 640 137" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
@@ -4941,8 +4942,8 @@
         <text data-detail="context" x="745" y="329" class="t-muted" font-size="9" text-anchor="middle">Budget 预算树 / 权限 / 角色</text>
         </g>
 
-        <g id="node-bus" data-node-id="bus" data-node-label="EventBus" tabindex="0" role="button" aria-label="聚焦EventBus，16 种事件 → 前端/指标, 基座进程 agent-kit serve" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="16 种事件 → 前端/指标" data-node-context="基座进程 agent-kit serve">
-          <title>EventBus · 16 种事件 → 前端/指标 · 基座进程 agent-kit serve</title>
+        <g id="node-bus" data-node-id="bus" data-node-label="EventBus" tabindex="0" role="button" aria-label="聚焦EventBus，15 种事件 → 前端/指标, 基座进程 agent-kit serve" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="15 种事件 → 前端/指标" data-node-context="基座进程 agent-kit serve">
+          <title>EventBus · 15 种事件 → 前端/指标 · 基座进程 agent-kit serve</title>
           <rect x="640" y="600" width="200" height="66" rx="6" class="c-mask"/>
           <rect x="640" y="600" width="200" height="66" rx="6" class="c-messagebus" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-messagebus" transform="translate(646 606) scale(0.6875)">
@@ -4952,7 +4953,7 @@
             <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
           </g>
           <text data-node-label="" data-detail-anchor="" x="740" y="631" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">EventBus</text>
-        <text data-detail="context" x="740" y="647" class="t-muted" font-size="9" text-anchor="middle">16 种事件 → 前端/指标</text>
+        <text data-detail="context" x="740" y="647" class="t-muted" font-size="9" text-anchor="middle">15 种事件 → 前端/指标</text>
         </g>
 
         <g id="node-toolreg" data-node-id="toolreg" data-node-label="ToolRegistry" tabindex="0" role="button" aria-label="聚焦ToolRegistry，内置工具 + MCP stdio 客户端, 基座进程 agent-kit serve" aria-pressed="false" data-node-kind="backend" data-node-sublabel="内置工具 + MCP stdio 客户端" data-node-context="基座进程 agent-kit serve">
@@ -5003,9 +5004,9 @@
           <rect x="544.2" y="102" width="91.6" height="14" rx="3" class="c-mask"/>
           <text x="590" y="112" class="t-backend" font-size="8" text-anchor="middle">run / resume 请求</text>
         </g>
-        <g data-detail="context" data-edge-from="plugins" data-edge-to="transport" data-edge-label="接入 hello + slot · 槽位方法分发" data-edge-key="3">
-          <rect x="478.2" y="94" width="163.6" height="14" rx="3" class="c-mask"/>
-          <text x="560" y="104" class="t-muted" font-size="8" text-anchor="middle">接入 hello + slot · 槽位方法分发</text>
+        <g data-detail="context" data-edge-from="plugins" data-edge-to="transport" data-edge-label="接入 hello + slot" data-edge-key="3">
+          <rect x="514.2" y="90" width="91.6" height="14" rx="3" class="c-mask"/>
+          <text x="560" y="100" class="t-muted" font-size="8" text-anchor="middle">接入 hello + slot</text>
         </g>
         <g data-detail="context" data-edge-from="runloop" data-edge-to="toolreg" data-edge-label="工具调用 / 委派" data-edge-key="4">
           <rect x="854" y="102" width="82" height="14" rx="3" class="c-mask"/>

@@ -9,7 +9,7 @@
 - 多 Agent 原语：同步/异步 delegate、handle 级取消（组合标记沿树传播）、团队黑板 + 私有收件箱
 - 每 profile 模型路由（`profile.llm` 命名模型，装配期回退显式 WARNING）
 - 评测三层一语义（运行门 / eval CLI / SDK evaluate，`judge:` LLM-as-judge）
-- 可观测：16 种结构化事件、inspect 回放、attribute 归因、Prometheus 指标
+- 可观测：15 种结构化事件、inspect 回放、attribute 归因、Prometheus 指标
 - 工程质量：Rust 234 测试（实跑 229 + 5 bench ignored）、Python 25 / TS 24 / Java 34，clippy 双 feature 组合门禁，文档契约测试
 
 ## 近期（P1，需求触发即启动）

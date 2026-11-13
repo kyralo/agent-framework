@@ -34,3 +34,4 @@
 | `#[must_use]` 可被 `let _ =` 绕过 | 钩子注入静默失效（仅测试受影响） | 测试内绑定 + 文档 | 永久边界（Rust 语义） |
 | 默认 features 下 spawn 失败用例不编译 | release 测试计数与 TODO 基线差 1 | TODO/README 注明构建条件 | 永久边界（feature 门控即目的） |
 | SDK 判分是内核语义的手工移植 | 三处手工同步 | parity 测试锁定 | 永久边界（跨语言无共享实现） |
+| MCP 工具名不加前缀 | 多个 MCP server 暴露同名工具、或与内置工具同名时 `ToolRegistry::register` 报错（装配失败） | 单 server 部署 / side_effects 区分 | 若需求触发再加 `<server>__` 前缀选项 |

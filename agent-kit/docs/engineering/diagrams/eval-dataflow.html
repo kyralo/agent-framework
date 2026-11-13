@@ -5049,11 +5049,11 @@
         <path data-edge-from="tasks" data-edge-to="cli" data-edge-label="任务集" data-edge-key="0" data-edge-id="f1" data-composition-points="175,153;210,153;210,160;245,160" d="M 175 153 L 210 153 L 210 160 L 245 160" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <path data-edge-from="tasks" data-edge-to="sdk" data-edge-label="任务集" data-edge-key="1" data-edge-id="f2" data-composition-points="175,167;207.5,167;207.5,274;240,274" d="M 175 167 L 207.5 167 L 207.5 274 L 240 274" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <path data-edge-from="profile" data-edge-to="gate" data-edge-label="expect/require_pass" data-edge-key="2" data-edge-id="f3" data-composition-points="605,388;675,388" d="M 605 388 L 675 388" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="cli" data-edge-to="run" data-edge-label="CLI：k 次 run" data-edge-key="3" data-edge-id="f4" data-composition-points="385,160;425,160;425,267;465,267" d="M 385 160 L 425 160 L 425 267 L 465 267" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
-        <path data-edge-from="sdk" data-edge-to="run" data-edge-label="SDK：k 次 run" data-edge-key="4" data-edge-id="f5" data-composition-points="390,274;427.5,274;427.5,281;465,281" d="M 390 274 L 427.5 274 L 427.5 281 L 465 281" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
-        <path data-edge-from="run" data-edge-to="judge" data-edge-label="开放式答案" data-edge-key="5" data-edge-id="f6" data-composition-points="595,260;635,260;635,160;675,160" d="M 595 260 L 635 260 L 635 160 L 675 160" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="cli" data-edge-to="run" data-edge-label="CLI ×k" data-edge-key="3" data-edge-id="f4" data-composition-points="385,160;425,160;425,274;465,274" d="M 385 160 L 425 160 L 425 274 L 465 274" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        <path data-edge-from="sdk" data-edge-to="run" data-edge-label="SDK ×k" data-edge-key="4" data-edge-id="f5" data-composition-points="390,274;465,274" d="M 390 274 L 465 274" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        <path data-edge-from="run" data-edge-to="judge" data-edge-label="开放式答案" data-edge-key="5" data-edge-id="f6" data-composition-points="595,274;635,274;635,160;675,160" d="M 595 274 L 635 274 L 635 160 L 675 160" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <path data-edge-from="run" data-edge-to="rule" data-edge-label="规则前缀" data-edge-key="6" data-edge-id="f7" data-composition-points="595,274;670,274" d="M 595 274 L 670 274" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="run" data-edge-to="gate" data-edge-label="答案产出" data-edge-key="7" data-edge-id="f8" data-composition-points="595,288;635,288;635,388;675,388" d="M 595 288 L 635 288 L 635 388 L 675 388" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="run" data-edge-to="gate" data-edge-label="答案产出" data-edge-key="7" data-edge-id="f8" data-composition-points="595,274;635,274;635,388;675,388" d="M 595 274 L 635 274 L 635 388 L 675 388" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <path data-edge-from="judge" data-edge-to="report" data-edge-label="pass/fail" data-edge-key="8" data-edge-id="f9" data-composition-points="815,160;847.5,160;847.5,153;880,153" d="M 815 160 L 847.5 160 L 847.5 153 L 880 153" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <path data-edge-from="rule" data-edge-to="report" data-edge-label="pass/fail" data-edge-key="9" data-edge-id="f10" data-composition-points="820,274;850,274;850,167;880,167" d="M 820 274 L 850 274 L 850 167 L 880 167" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <path data-edge-from="gate" data-edge-to="events" data-edge-label="EvalCompleted" data-edge-key="10" data-edge-id="f11" data-composition-points="815,388;850,388;850,274;885,274" d="M 815 388 L 850 388 L 850 274 L 885 274" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
@@ -5204,25 +5204,25 @@
           <rect x="647.45" y="469" width="105.1" height="16" rx="4" class="c-mask"/>
           <text x="700" y="480" class="t-muted" font-size="8" text-anchor="middle">expect/require_pass</text>
         </g>
-        <g data-detail="context" data-edge-from="cli" data-edge-to="run" data-edge-label="CLI：k 次 run" data-edge-key="3" data-edge-id="f4">
-          <rect x="387.15" y="192.5" width="75.7" height="16" rx="4" class="c-mask"/>
-          <text x="425" y="203.5" class="t-backend" font-size="8" text-anchor="middle">CLI：k 次 run</text>
+        <g data-detail="context" data-edge-from="cli" data-edge-to="run" data-edge-label="CLI ×k" data-edge-key="3" data-edge-id="f4">
+          <rect x="434.3" y="194" width="41.4" height="16" rx="4" class="c-mask"/>
+          <text x="455" y="205" class="t-backend" font-size="8" text-anchor="middle">CLI ×k</text>
         </g>
-        <g data-detail="context" data-edge-from="sdk" data-edge-to="run" data-edge-label="SDK：k 次 run" data-edge-key="4" data-edge-id="f5">
-          <rect x="389.65" y="274.5" width="75.7" height="16" rx="4" class="c-mask"/>
-          <text x="427.5" y="285.5" class="t-backend" font-size="8" text-anchor="middle">SDK：k 次 run</text>
+        <g data-detail="context" data-edge-from="sdk" data-edge-to="run" data-edge-label="SDK ×k" data-edge-key="4" data-edge-id="f5">
+          <rect x="406.3" y="247" width="41.4" height="16" rx="4" class="c-mask"/>
+          <text x="427" y="258" class="t-backend" font-size="8" text-anchor="middle">SDK ×k</text>
         </g>
         <g data-detail="context" data-edge-from="run" data-edge-to="judge" data-edge-label="开放式答案" data-edge-key="5" data-edge-id="f6">
-          <rect x="604.5" y="189" width="61" height="16" rx="4" class="c-mask"/>
-          <text x="635" y="200" class="t-muted" font-size="8" text-anchor="middle">开放式答案</text>
+          <rect x="602.5" y="117" width="61" height="16" rx="4" class="c-mask"/>
+          <text x="633" y="128" class="t-muted" font-size="8" text-anchor="middle">开放式答案</text>
         </g>
         <g data-detail="context" data-edge-from="run" data-edge-to="rule" data-edge-label="规则前缀" data-edge-key="6" data-edge-id="f7">
-          <rect x="606.9" y="273" width="51.2" height="16" rx="4" class="c-mask"/>
-          <text x="632.5" y="284" class="t-muted" font-size="8" text-anchor="middle">规则前缀</text>
+          <rect x="607.4" y="235" width="51.2" height="16" rx="4" class="c-mask"/>
+          <text x="633" y="246" class="t-muted" font-size="8" text-anchor="middle">规则前缀</text>
         </g>
         <g data-detail="context" data-edge-from="run" data-edge-to="gate" data-edge-label="答案产出" data-edge-key="7" data-edge-id="f8">
-          <rect x="609.4" y="317" width="51.2" height="16" rx="4" class="c-mask"/>
-          <text x="635" y="328" class="t-muted" font-size="8" text-anchor="middle">答案产出</text>
+          <rect x="607.4" y="379" width="51.2" height="16" rx="4" class="c-mask"/>
+          <text x="633" y="390" class="t-muted" font-size="8" text-anchor="middle">答案产出</text>
         </g>
         <g data-detail="context" data-edge-from="judge" data-edge-to="report" data-edge-label="pass/fail" data-edge-key="8" data-edge-id="f9">
           <rect x="819.45" y="135.5" width="56.1" height="16" rx="4" class="c-mask"/>
@@ -5233,12 +5233,12 @@
           <text x="850" y="226.5" class="t-muted" font-size="8" text-anchor="middle">pass/fail</text>
         </g>
         <g data-detail="context" data-edge-from="gate" data-edge-to="events" data-edge-label="EvalCompleted" data-edge-key="10" data-edge-id="f11">
-          <rect x="812.15" y="310" width="75.7" height="16" rx="4" class="c-mask"/>
-          <text x="850" y="321" class="t-muted" font-size="8" text-anchor="middle">EvalCompleted</text>
+          <rect x="842.15" y="429" width="75.7" height="16" rx="4" class="c-mask"/>
+          <text x="880" y="440" class="t-muted" font-size="8" text-anchor="middle">EvalCompleted</text>
         </g>
         <g data-detail="context" data-edge-from="events" data-edge-to="pipeline" data-edge-label="未过 → run 失败" data-edge-key="11" data-edge-id="f12">
-          <rect x="917.25" y="310" width="85.5" height="16" rx="4" class="c-mask"/>
-          <text x="960" y="321" class="t-security" font-size="8" text-anchor="middle">未过 → run 失败</text>
+          <rect x="1167.25" y="494" width="85.5" height="16" rx="4" class="c-mask"/>
+          <text x="1210" y="505" class="t-security" font-size="8" text-anchor="middle">未过 → run 失败</text>
         </g>
 
         <!-- Legend -->

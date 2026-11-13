@@ -128,6 +128,58 @@ fn documented_cli_commands_exist_in_usage() {
     }
 }
 
+/// 事件数断言：文档里写 "N 种事件 / N 种结构化事件 / 事件（N 种）" 的 N
+/// 必须与 contracts/events.rs 的 enum Event 变体数一致——防止事件增减后文档漂移。
+#[test]
+fn documented_event_count_matches_source() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/contracts/events.rs"))
+        .expect("read events.rs");
+    let body = src.split("pub enum Event {").nth(1).expect("enum Event missing");
+    let body = body.split("\n}").next().expect("enum body");
+    let mut count = 0usize;
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with("///") || t.starts_with("//") || t.is_empty() {
+            continue;
+        }
+        let first = t.split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')).next().unwrap_or("");
+        if !first.is_empty() && first.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+            count += 1;
+        }
+    }
+    assert!(count >= 10, "events.rs 解析异常，变体数 {count}");
+
+    for file in doc_files() {
+        let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        for (li, line) in text.lines().enumerate() {
+            if line.starts_with("```") {
+                continue;
+            }
+            // 只认 "N 种"（紧跟"种"字）的事件数声明——其余数字（端口/测试数/上限）不受约束
+            let mut rest = line;
+            let mut col = 0usize;
+            while let Some(pos) = rest.find(|c: char| c.is_ascii_digit()) {
+                let digits: String = rest[pos..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                let after = &rest[pos + digits.len()..];
+                if after.trim_start().starts_with("种") {
+                    let n: usize = digits.parse().expect("digits");
+                    assert_eq!(
+                        n, count,
+                        "{}:{} 声明 {} 种，但 events.rs 实际有 {} 个事件变体——事件增减必须同步文档",
+                        file.display(),
+                        li + 1,
+                        n,
+                        count
+                    );
+                }
+                col += pos + digits.len();
+                rest = &rest[pos + digits.len()..];
+            }
+            let _ = col;
+        }
+    }
+}
+
 #[test]
 fn documented_relative_links_resolve() {
     for file in doc_files() {

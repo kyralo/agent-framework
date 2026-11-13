@@ -128,7 +128,7 @@
    "id": "bus",
    "type": "messagebus",
    "label": "EventBus",
-   "sublabel": "16 种事件 → 前端/指标",
+   "sublabel": "15 种事件 → 前端/指标",
    "pos": [
     640,
     600
@@ -241,13 +241,13 @@
   {
    "from": "plugins",
    "to": "transport",
-   "label": "接入 hello + slot · 槽位方法分发",
+   "label": "接入 hello + slot",
    "fromSide": "bottom",
    "toSide": "top",
    "route": "straight",
    "labelAt": [
     560,
-    104
+    100
    ]
   },
   {
@@ -366,7 +366,7 @@
    "title": "进程边界",
    "items": [
     "入口进程（SDK / CLI）↔ 基座进程：TCP JSON 帧",
-    "插件进程 ↔ 基座：管线接入 11 槽位，方法带 deadline",
+    "插件进程 ↔ 基座：hello/slot 接入与槽位方法分发（deadline）共用同一管线、方向相反",
     "MCP server 由基座 stdio 拉起，Drop 时优雅关停"
    ]
   }

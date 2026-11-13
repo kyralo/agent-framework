@@ -17,7 +17,7 @@ agent-kit 是一个**生产导向的 Agent 基座（skeleton）**：Rust 内核�
 |---|---|
 | Agent 跑飞、成本失控 | 整棵运行树共享一棵**预算树**（步数 + 时限），子运行扣同一份 |
 | Agent 不可信、工具乱用 | 权限策略按 side_effect 分级裁决（Allow/Deny/Ask），危险操作走人工审批（挂起/恢复） |
-| 出问题无法排查 | 每步迁移存检查点；16 种结构化事件；`agent-kit inspect` 回放会话、`attribute` 按运行归因 |
+| 出问题无法排查 | 每步迁移存检查点；15 种结构化事件；`agent-kit inspect` 回放会话、`attribute` 按运行归因 |
 | 模型/工具绑定死 | 11 个槽位 + manifest 校验，替换模型或工具不改引擎代码 |
 | 长任务中断即丢 | 挂起/恢复带 resume_token；检查点文件后端按消息级增量追加 |
 | 无法回归 | `profile.eval` 运行门、`agent-kit eval` CLI、三语言 SDK `evaluate()`——三层同一套判分语义 |

@@ -43,7 +43,7 @@ pub struct Budget {
 - `finish()` 取消判定是**双通道**：本 handle flag 置位，或错误消息 == Budget 固定文案 `"run cancelled by parent"`（嵌套祖先取消时本条目 flag 未置位）。普通失败即便消息含 "cancelled" 也判 failed（单元测试锚定四种分类）。
 - 进程 draining：`supervisor` 等待 `in_flight + running_async_delegates()` 归零，上限 30s。
 
-## 事件（16 种）
+## 事件（15 种）
 
 `RunStarted(parent_run_id/session_id/profile)` · `LlmDelta` · `ContextCompressed` · `TodoUpdated` · `ReviewLooped` · `EvalCompleted(answer_preview)` · `DelegateStarted(handle/profile)` · `LlmUsage(tokens/duration)` · `LlmResponded` · `ToolStarted/Finished` · `RunSuspended/Resumed` · `RunFinished/Failed`
 

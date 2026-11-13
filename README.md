@@ -47,6 +47,10 @@ agent-kit/
 │   └── test/                # 14 个单元测试
 ├── docs/                     # 系统化文档（正本）
 │   ├── INDEX.md                # 文档索引（按读者意图导航）
+│   ├── product/                # 产品文档（定位/功能清单）
+│   ├── planning/               # 策划文档（设计决策 ADR/路线图）
+│   ├── engineering/            # 工程文档（代码架构/9 篇模块设计/测试/CI/架构图）
+│   └── process/                # 过程文档（评估修复历史/已知限制）
 │   ├── getting-started/        # quickstart + integration
 │   ├── architecture/           # 分层架构 + 引擎内部机制 + 图
 │   ├── guides/                 # 上下文/安全/工具/记忆/SDK 五大主题
