@@ -1,0 +1,85 @@
+# 功能清单（功能文档）
+
+> 状态口径：✅ 已落地（有测试锚定） · 🔨 部分落地 · 📋 路线图（见 [roadmap](../planning/roadmap.md)）。
+> 每项功能标注入口（怎么用）与深入文档（怎么读）。
+
+## 1. 运行与编排
+
+| 功能 | 状态 | 入口 | 深入文档 |
+|---|---|---|---|
+| ReAct 运行循环（显式状态机 + 每步检查点） | ✅ | `agent-kit run "<prompt>"` | [run-loop 设计](../engineering/design/run-loop.md) |
+| 多 profile（每个 agent 一套步数/工具白名单/模型） | ✅ | manifest `profiles` | [registry 设计](../engineering/design/registry-manifest.md) |
+| 每 profile 模型路由（评审者便宜模型/执行者强模型） | ✅ | `profile.llm = "<命名模型>"` | [registry 设计](../engineering/design/registry-manifest.md) |
+| 同步委派（父→子运行，共享预算树/会话/角色） | ✅ | 内置工具 `delegate` | [协作设计](../engineering/design/collaboration.md) |
+| 异步委派（后台线程 + handle 轮询 + handle 级取消） | ✅ | `delegate {async:true}` + `delegate_result` | [协作设计](../engineering/design/collaboration.md) |
+| 挂起/恢复（人工审批，resume_token） | ✅ | SDK `resume(token, approve)` / 控制协议 `agent.resume` | [run-loop 设计](../engineering/design/run-loop.md) |
+| 反思评审门（critic profile 审查 + 修订循环） | ✅ | `profile.review` | [run-loop 设计](../engineering/design/run-loop.md) |
+| 流式输出（llm_delta 事件，前端订阅） | ✅ | Frontend 契约 | [协议参考](../reference/protocol.md) |
+
+## 2. 协作与共享状态
+
+| 功能 | 状态 | 入口 | 深入文档 |
+|---|---|---|---|
+| 团队黑板（会话级广播，CAS 版本乐观锁） | ✅ | 内置工具 `team_note_write/read` | [协作设计](../engineering/design/collaboration.md) |
+| 私有收件箱（`to` 定向投递，不占板上限） | ✅ | `team_note_write {to:"..."}` | [协作设计](../engineering/design/collaboration.md) |
+| 待办板（planner 结果种子化 + 模型重规划） | ✅ | 内置工具 `todo_write` | [engine-internals](../architecture/engine-internals.md) |
+| 会话草稿区（外循环编排状态，随检查点落盘） | ✅ | SDK `scratchPut/scratchGet` | [协议参考](../reference/protocol.md) |
+
+## 3. 工具与执行
+
+| 功能 | 状态 | 入口 | 深入文档 |
+|---|---|---|---|
+| 文件三件套（读/精确替换/整写，工作区约束） | ✅ | `file_read` / `file_edit` / `file_write` | [工具设计](../engineering/design/tools-and-sandbox.md) |
+| git 三件套 + 代码搜索 | ✅ | `AGENT_KIT_CODING=on` | [工具设计](../engineering/design/tools-and-sandbox.md) |
+| 沙箱（本地命令隔离执行；deny 默认） | ✅ | manifest `sandbox.builtin = "local"` | [工具设计](../engineering/design/tools-and-sandbox.md) |
+| MCP stdio 客户端（多路复用/超时/side_effect） | ✅ | tools 槽位 `builtin = "mcp"` | [工具设计](../engineering/design/tools-and-sandbox.md) |
+| 大结果溢盘 + 按需读取 | ✅ | 自动（`result_ref_bytes`）+ `read_reference` | [上下文指南](../guides/context-engineering.md) |
+| 工具索引模式（>20 个工具自动降 token） | ✅ | 自动 | [tool_detail](../guides/tool-development.md) |
+| Skills 渐进披露 | ✅ | `AGENT_KIT_SKILLS_DIR` | [工具开发指南](../guides/tool-development.md) |
+
+## 4. 记忆与检索
+
+| 功能 | 状态 | 入口 | 深入文档 |
+|---|---|---|---|
+| 用户记忆（混合存储 + 记忆工具挂钩） | ✅ | `AGENT_KIT_MEMORY=on` | [memory-and-rag](../guides/memory-and-rag.md) |
+| 会话内检索知识库（中文分块） | ✅ | `retrieval_add` / `retrieval_search` | [memory-and-rag](../guides/memory-and-rag.md) |
+| 经验沉淀（运行复盘→记忆） | ✅ | memory 槽位 | [memory-and-rag](../guides/memory-and-rag.md) |
+
+## 5. 上下文工程
+
+| 功能 | 状态 | 入口 | 深入文档 |
+|---|---|---|---|
+| 预算两级压缩（工具结果截断→消息丢弃） | ✅ | `limits.context_budget` | [context-engineering](../guides/context-engineering.md) |
+| 分层组装 + LLM 摘要器 | ✅ | `context.builtin = "layered"` | [context-engineering](../guides/context-engineering.md) |
+| 增量历史（只传后缀，provider 缓存友好） | ✅ | 管线自动 | [管线设计](../engineering/design/pipeline-protocol.md) |
+
+## 6. 安全与治理
+
+| 功能 | 状态 | 入口 | 深入文档 |
+|---|---|---|---|
+| RBAC 角色 + 工具白名单 | ✅ | manifest `permission.builtin = "rbac"` | [security-rbac](../guides/security-rbac.md) |
+| Hook 六类挂点（run/llm/tool/context/memory/suspend） | ✅ | hooks 槽位扩展 | [hooks-guide](../guides/hooks-guide.md) |
+| 预算树（步数+时限，子运行共享扣减） | ✅ | manifest `limits` | [run-loop 设计](../engineering/design/run-loop.md) |
+| handle 级取消（组合标记沿树传播，嵌套异步全停） | ✅ | `delegate_result {cancel:true}` | [协作设计](../engineering/design/collaboration.md) |
+| 优雅关停（SIGTERM draining，等异步子运行） | ✅ | `agent-kit serve` | [runbook](../operations/runbook.md) |
+| Prometheus 指标（/metrics，仅本机 GET） | ✅ | `agent-kit serve` | [runbook](../operations/runbook.md) |
+
+## 7. 评测与可观测
+
+| 功能 | 状态 | 入口 | 深入文档 |
+|---|---|---|---|
+| 运行门（每次运行自动判分，可 fail run） | ✅ | `profile.eval.require_pass` | [评测设计](../engineering/design/eval-system.md) |
+| eval CLI（Pass@k / Pass^k / 步数 / tokens） | ✅ | `agent-kit eval --task-set ...` | [评测设计](../engineering/design/eval-system.md) |
+| SDK evaluate（三语言，judge 回调） | ✅ | `AgentKit.evaluate(...)` | [评测设计](../engineering/design/eval-system.md) |
+| LLM-as-judge（`judge:<标准>` 前缀） | ✅ | expect 前缀 | [评测设计](../engineering/design/eval-system.md) |
+| 会话回放 / 运行归因 | ✅ | `agent-kit inspect` / `attribute` | [runbook](../operations/runbook.md) |
+
+## 8. 扩展与集成
+
+| 功能 | 状态 | 入口 | 深入文档 |
+|---|---|---|---|
+| 11 槽位全接通（进程外插件） | ✅ | manifest `extensions` | [registry 设计](../engineering/design/registry-manifest.md) |
+| 三语言 SDK（入口 + 插件双端，SPI 对等） | ✅ | sdk-java / sdk-python / sdk-typescript | [SDK 设计](../engineering/design/sdk-design.md) |
+| OpenAI 适配器示例 | ✅ | 各 SDK `adapters` | [SDK 设计](../engineering/design/sdk-design.md) |
+| 清单校验（一次性报全部问题 + 保留名/参数校验） | ✅ | `agent-kit validate --manifest ...` | [registry 设计](../engineering/design/registry-manifest.md) |
+| 跨进程 agent 寻址 / typed channels | 📋 | — | [roadmap](../planning/roadmap.md) |

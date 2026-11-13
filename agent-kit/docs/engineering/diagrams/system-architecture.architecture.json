@@ -1,0 +1,374 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "agent-kit 系统架构：入口进程 / 基座进程 / 插件进程",
+  "locale": "zh-CN",
+  "quality_profile": "showcase",
+  "viewBox": [
+   1400,
+   840
+  ],
+  "output": "system-architecture.html"
+ },
+ "components": [
+  {
+   "id": "entry",
+   "type": "external",
+   "label": "入口 SDK AgentKit",
+   "sublabel": "Java / Python / TS",
+   "pos": [
+    40,
+    144
+   ],
+   "size": [
+    200,
+    66
+   ]
+  },
+  {
+   "id": "cli",
+   "type": "external",
+   "label": "CLI agent-kit",
+   "sublabel": "run / serve / eval / inspect",
+   "pos": [
+    40,
+    320
+   ],
+   "size": [
+    200,
+    66
+   ]
+  },
+  {
+   "id": "plugins",
+   "type": "external",
+   "label": "外部插件进程",
+   "sublabel": "PluginRuntime（Java/Py/TS）",
+   "pos": [
+    340,
+    8
+   ],
+   "size": [
+    220,
+    62
+   ]
+  },
+  {
+   "id": "transport",
+   "type": "backend",
+   "label": "transport/server",
+   "sublabel": "控制通道 + 插件管线（JSON 帧）",
+   "pos": [
+    340,
+    140
+   ],
+   "size": [
+    220,
+    74
+   ]
+  },
+  {
+   "id": "registry",
+   "type": "backend",
+   "label": "registry",
+   "sublabel": "manifest 校验 → 11 槽位装配",
+   "pos": [
+    340,
+    340
+   ],
+   "size": [
+    210,
+    70
+   ]
+  },
+  {
+   "id": "remote",
+   "type": "backend",
+   "label": "remote 槽位代理",
+   "sublabel": "fail-open / fail-closed",
+   "pos": [
+    340,
+    560
+   ],
+   "size": [
+    210,
+    70
+   ]
+  },
+  {
+   "id": "runloop",
+   "type": "backend",
+   "label": "run_loop",
+   "sublabel": "ReAct 步进 · 委派 · 门 · 挂起恢复",
+   "pos": [
+    640,
+    100
+   ],
+   "size": [
+    210,
+    74
+   ]
+  },
+  {
+   "id": "guard",
+   "type": "security",
+   "label": "guard",
+   "sublabel": "Budget 预算树 / 权限 / 角色",
+   "pos": [
+    640,
+    280
+   ],
+   "size": [
+    210,
+    70
+   ]
+  },
+  {
+   "id": "bus",
+   "type": "messagebus",
+   "label": "EventBus",
+   "sublabel": "16 种事件 → 前端/指标",
+   "pos": [
+    640,
+    600
+   ],
+   "size": [
+    200,
+    66
+   ]
+  },
+  {
+   "id": "toolreg",
+   "type": "backend",
+   "label": "ToolRegistry",
+   "sublabel": "内置工具 + MCP stdio 客户端",
+   "pos": [
+    940,
+    100
+   ],
+   "size": [
+    210,
+    74
+   ]
+  },
+  {
+   "id": "state",
+   "type": "database",
+   "label": "StateManager",
+   "sublabel": "sqlite / file / in_memory + BlobStore",
+   "pos": [
+    940,
+    560
+   ],
+   "size": [
+    220,
+    74
+   ]
+  },
+  {
+   "id": "inspect",
+   "type": "external",
+   "label": "inspect / attribute CLI",
+   "sublabel": "回放 · 归因",
+   "pos": [
+    1190,
+    564
+   ],
+   "size": [
+    200,
+    66
+   ]
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "region",
+   "label": "基座进程 agent-kit serve",
+   "wraps": [
+    "transport",
+    "registry",
+    "remote",
+    "runloop",
+    "guard",
+    "bus",
+    "toolreg",
+    "state"
+   ],
+   "pad": 22
+  }
+ ],
+ "connections": [
+  {
+   "from": "entry",
+   "to": "transport",
+   "label": "TCP JSON 帧",
+   "variant": "emphasis",
+   "labelAt": [
+    290,
+    150
+   ]
+  },
+  {
+   "from": "cli",
+   "to": "transport",
+   "label": "serve 子进程",
+   "via": [
+    [
+     270,
+     353
+    ],
+    [
+     270,
+     177
+    ]
+   ],
+   "labelAt": [
+    320,
+    250
+   ]
+  },
+  {
+   "from": "transport",
+   "to": "runloop",
+   "label": "run / resume 请求",
+   "variant": "emphasis",
+   "labelAt": [
+    590,
+    112
+   ]
+  },
+  {
+   "from": "plugins",
+   "to": "transport",
+   "label": "接入 hello + slot · 槽位方法分发",
+   "fromSide": "bottom",
+   "toSide": "top",
+   "route": "straight",
+   "labelAt": [
+    560,
+    104
+   ]
+  },
+  {
+   "from": "runloop",
+   "to": "toolreg",
+   "label": "工具调用 / 委派",
+   "variant": "emphasis",
+   "labelAt": [
+    895,
+    112
+   ]
+  },
+  {
+   "from": "runloop",
+   "to": "guard",
+   "label": "步骤边界检查",
+   "variant": "security",
+   "labelAt": [
+    640,
+    225
+   ]
+  },
+  {
+   "from": "registry",
+   "to": "runloop",
+   "label": "装配 Runtime",
+   "via": [
+    [
+     600,
+     375
+    ],
+    [
+     600,
+     137
+    ]
+   ],
+   "labelAt": [
+    640,
+    398
+   ]
+  },
+  {
+   "from": "registry",
+   "to": "remote",
+   "label": "装配槽位代理",
+   "labelAt": [
+    540,
+    485
+   ]
+  },
+  {
+   "from": "runloop",
+   "to": "bus",
+   "label": "事件发布",
+   "via": [
+    [
+     890,
+     137
+    ],
+    [
+     890,
+     633
+    ]
+   ],
+   "labelAt": [
+    960,
+    400
+   ],
+   "fromSide": "right",
+   "toSide": "right"
+  },
+  {
+   "from": "runloop",
+   "to": "state",
+   "label": "检查点 / 草稿区 / 笔记",
+   "via": [
+    [
+     912,
+     137
+    ],
+    [
+     912,
+     597
+    ]
+   ],
+   "labelAt": [
+    990,
+    300
+   ],
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "from": "state",
+   "to": "inspect",
+   "label": "回放 / 归因",
+   "labelAt": [
+    1190,
+    530
+   ]
+  }
+ ],
+ "cards": [
+  {
+   "dot": "cyan",
+   "title": "失败语义（装配期固定）",
+   "items": [
+    "fail-open：context / tracer / hooks 降级内置",
+    "fail-closed：permission / evals / state_store",
+    "错误透传：planner / memory",
+    "required / fallback 由清单声明"
+   ]
+  },
+  {
+   "dot": "amber",
+   "title": "进程边界",
+   "items": [
+    "入口进程（SDK / CLI）↔ 基座进程：TCP JSON 帧",
+    "插件进程 ↔ 基座：管线接入 11 槽位，方法带 deadline",
+    "MCP server 由基座 stdio 拉起，Drop 时优雅关停"
+   ]
+  }
+ ]
+}

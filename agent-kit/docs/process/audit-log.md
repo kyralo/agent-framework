@@ -1,0 +1,61 @@
+# 过程记录：评估 → 修复时间线
+
+> 本文是**过程文档**：记录项目工业化过程中的评估结论与修复轨迹，供回溯"为什么改成现在这样"。
+> 设计意图见 [planning](../planning/design-decisions.md)，当前能力见 [feature-matrix](../product/feature-matrix.md)。
+
+## R0 · 初始生产就绪审计
+
+**评估**（三风险）：① 槽位 `wired:false` 与实际不符；② 协作式超时缺失；③ 默认内存态/无 TLS/无沙箱未如实声明。
+
+**修复**：11 槽位全部接通（远端代理 + 三语言 SDK）；本地工具硬超时；默认值如实声明 + runbook 承诺。
+
+## R1–R4 · 功能缺失多轮评估与修复（摘要）
+
+每轮"评估缺失 → 执行修复"沉淀的能力（详见各设计文档）：
+
+- 沙箱从 no-op → `run_command` + coding git 沙箱路由 + sh_quote 注入防御
+- 异步 delegate：child_run_id / 注册表上限 / handle 级取消 / RAII 计数 / spawn 失败回退
+- 团队黑板：私有收件箱 / CAS / 写入锁 / 板满仍可定向投递
+- 每 profile 模型路由：命名模型 + `builtin` 保留名 + 装配期回退 WARNING
+- 评测三层（运行门 / CLI / SDK evaluate）+ judge 回调 + parity
+- SQLite 锁竞争修复（busy_timeout + 重试 + env 用例隔离）
+- 文档契约测试（docs_it）建立
+
+## R5 · 提交评审（v6 系列）
+
+**发现**：P0 取消 Arc 不配对（cancel 死代码）；P0 Python evaluate 挂在 `unittest.main()` 之后（死测试 + 错误期望值）；P1 Java profile 不透传 / team_note schema 缺 `to` / 空板吞收件箱 / `cd` 路径注入 / 沙箱日志失实；P2 MCP 日志污染、args 元素未校验、收件箱并发覆盖等。
+
+**修复**：全部落地；新增回归测试（含变异验证）。
+
+## R6 · 修复批次评审（嵌套取消）
+
+**发现**：
+- **P1** `Budget.with_cancel` 替换语义——嵌套异步委派取消不沿树传播。
+- **P2** `profile.llm="builtin"` 文档承诺未实现；Java judge 异常炸整批；测试有效性（时序赛跑 / 全局计数并行污染 / sh_quote 未测调用点 / profile 透传未断言 / Py 测试类位置）。
+
+**修复**：`cancels: Vec` 组合标记（**变异验证**：改回旧语义测试精确失败）+ `WaitForHandle` 会合 + 闩锁去时序化；builtin 显式路由；Java try/catch + 默认 profile；Py/TS/Java profile 透传断言；finish 双通道判定；spawn 失败回退；广播板入锁；TODO/README/multi-agent 文档同步。
+
+**提交事故与纠正**：amend 已推送的 v6 导致本地/远端分叉——回退到已发布提交、优化作为新提交叠加；确立"已推送不 amend"纪律（记入 [ci-cd](../engineering/ci-cd.md)）。
+
+## R7 · 语义对齐评审
+
+**发现**：Java `exact:` 多 trim 期望值；TS 缺省 contains 用未 trim 输出 + verify 不可达 judge 分支；Java `how` 按第一个冒号伪报前缀；spawn 失败路径无测试；`profile.llm="builtin"` 保留名可被扩展声明（死配置）；板满不能定向投递（行为未固定）；钩子 API 泄漏到 release。
+
+**修复**：三语言空白语义对齐内核（`evaluateWhitespaceSemanticsMatchKernelAndOtherSdks` 四条断言）；Java `Verdict(pass, how)` 按实际匹配前缀；TS 清理死分支；`FORCE_SPAWN_FAILURE` 测试钩子（先 debug_assertions，后升级为 `test-hooks` feature + `#[must_use]` guard）；manifest 拒绝保留名；`targeted_delivery_works_when_board_is_full`；闩锁限时失败标志。
+
+## R8 · 文档与 CI 收口
+
+- CI 双 feature 组合门禁（test + clippy 各两步）。
+- `test-hooks` 升级为显式 Cargo feature（默认关，发布边界写入 Cargo.toml 注释）。
+- 本文档集建立：product / planning / engineering / process 四区。
+
+## 验证基线演进
+
+| 时点 | Rust | Python | TS | Java |
+|---|---|---|---|---|
+| R5 前 | 222 | 22 | 23 | 29 |
+| R6 后 | 226+5i | 24 | 23 | 32 |
+| R7 后 | 229+5i | 25 | 24 | 34 |
+| R8 后（当前） | 234 声明 / 229 实跑（+5i bench） | 25 | 24 | 34 |
+
+（i = ignored bench；数字为各轮全量回归实测，命令见 [ci-cd](../engineering/ci-cd.md)。）

@@ -1,0 +1,50 @@
+# 测试策略
+
+> 基线数字的事实来源：[TODO_PLAN](../../TODO_PLAN.md)（仓库根）。本文讲策略与结构。
+
+## 分层
+
+| 层 | 位置 | 数量（debug + test-hooks） | 覆盖 |
+|---|---|---|---|
+| 单元（lib） | `core/src/**` 内嵌 `#[cfg(test)]` | 100 | manifest 校验/evaluator 语义/guard/registry 分类/budget |
+| 集成（engine） | `core/tests/engine_it.rs` | 79 | 状态机/委派/取消/黑板/模型路由/沙箱引述/挂起恢复 |
+| 集成（管线） | `core/tests/pipeline_it.rs` + `engine_it` 后半 | 27+ | 多路复用/增量历史/超时/幂等/流式/熔断 |
+| MCP | `core/tests/mcp_it.rs` | 2 | Python fake MCP server（配置/side_effect/并发） |
+| 文档契约 | `core/tests/docs_it.rs` | 6 | 命令存在/链接可解析/槽位表一致 |
+| eval | `core/tests/eval_it.rs` | 1 | CLI 判分 |
+| 环境相关 | `core/tests/env_it.rs` | 4 | 依赖 env 的用例（隔离防串扰） |
+| bench | `core/tests/bench.rs` | 5（默认 ignored） | 12 维度性能，退化时回归可见 |
+| Python SDK | `sdk-python/tests/` | 25 | 入口/插件管线/evaluate 编排 |
+| TS SDK | `sdk-typescript/test/` | 24 | 同上（node:test） |
+| Java SDK | `sdk-java/src/test/` | 34 | 编排/管线/协议/模型 |
+
+合计：Rust `#[test]` 234 个（`--all-features` 实跑 229；默认 features 少 1 个 test-hooks 用例）+ Python 25 + TS 24 + Java 34。
+
+## 特殊策略
+
+### 文档即契约（docs_it.rs）
+
+- 文档中每条 `agent-kit <子命令>` 与二进制 usage 比对——"文档教用户跑不存在的命令"直接红。
+- 全部 docs/*.md + 根 README 的相对链接（.md/.svg/.png）必须可解析。
+- `interfaces.md` 槽位表与 `slots::SLOTS` 逐行比对（builtins + wired），分节必须列全内置实现。
+
+### 变异验证（防假测试）
+
+关键修复用"临时改回缺陷实现 → 确认测试失败"验证抓错能力：
+- `Budget.cancels` 替换语义 → `nested_async_delegate_cancel_propagates_to_grandchildren` 精确失败（d-2 跑完 finished）。
+- spawn 失败漏 `fetch_sub` → `spawn_failure_rolls_back_counter_and_marks_entry_failed` 精确失败（计数未归零）。
+
+### 确定性手段
+
+- **闩锁**（`Latch`/`NamedLatch`）：子运行阻塞在确定位置，替代 sleep 赛跑；5s 超时 + `timed_out` 标志断言（回归时显式失败而非挂死 CI）。
+- **会合工具**（`WaitForHandle`）：嵌套取消测试先等孙委派注册再 cancel。
+- **进程级计数互斥**（`ASYNC_TEST_LOCK`）：异步 delegate 测试串行，避免并行测试互相污染 `running_async_delegates()==0` 断言；归零断言用轮询（finish 与 RAII 递减间的 µs 窗口）。
+- **SQLite 锁竞争**：busy_timeout + on_locked 重试；env 依赖用例隔离到 `env_it.rs`。
+
+### test-hooks feature
+
+spawn 失败注入经 `test-hooks`（默认关），CI `--all-features` 开启；CI **两种 feature 组合都跑** test + clippy（防默认分支回归无人看见）。
+
+## 稳定性记录
+
+engine_it 连续压测：15/15 与 12/12、10/10 轮 0 失败（多轮会话中重复验证）。

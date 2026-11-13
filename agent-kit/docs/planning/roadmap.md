@@ -1,0 +1,42 @@
+# 路线图
+
+> 状态口径与 [feature-matrix](../product/feature-matrix.md) 一致。已完成项的验证基线见 [TODO_PLAN](../../TODO_PLAN.md)（仓库根）。
+
+## 已落地（基线）
+
+- 引擎内核：ReAct 状态机 + 检查点 + 预算树 + 挂起恢复 + 评审门 + 评测门
+- 11 槽位全接通（进程外插件，三语言 SDK 对等）
+- 多 Agent 原语：同步/异步 delegate、handle 级取消（组合标记沿树传播）、团队黑板 + 私有收件箱
+- 每 profile 模型路由（`profile.llm` 命名模型，装配期回退显式 WARNING）
+- 评测三层一语义（运行门 / eval CLI / SDK evaluate，`judge:` LLM-as-judge）
+- 可观测：16 种结构化事件、inspect 回放、attribute 归因、Prometheus 指标
+- 工程质量：Rust 234 测试（实跑 229 + 5 bench ignored）、Python 25 / TS 24 / Java 34，clippy 双 feature 组合门禁，文档契约测试
+
+## 近期（P1，需求触发即启动）
+
+| 项 | 说明 | 依赖 |
+|---|---|---|
+| 远端 state_store 的 blob GC | 远端检查点模式下溢盘文件回收目前跳过（本地活跃 RunState 扫描） | state_store 扩展提供引用枚举方法 |
+| file 工具符号链接边界 | 路径约束是词法检查（拒绝绝对路径/`..`），工作区内符号链接可逃逸；考虑 canonicalize + 前缀断言 | 无 |
+| 异步委派持久化（跨进程） | 注册表落 state_store，进程重启后 handle 可恢复——把"尽力而为"升级为"可恢复" | state_store 契约扩展 |
+| TLS / 连接认证增强 | 当前共享令牌 `AGENT_KIT_TOKEN`；多租户需要 per-connection 认证 | 部署需求 |
+
+## 中期（P2，多 Agent 深化，详见 [multi-agent 路线图](../architecture/multi-agent.md)）
+
+| 项 | 说明 |
+|---|---|
+| 运行注册表通用化 | 列举活跃运行、按 run_id 寻址（现注册表只记 child_run_id） |
+| delegate_to（对已运行实例的对话往返） | 现有 delegate 每次新起子运行；delegate_to 复用会话往返 |
+| 对等通信（非父子 agent 间通道） | 黑板 + 收件箱之外的低延迟点对点 |
+| 跨 agent 预算再协商 | 父运行动态给子运行追加/回收预算 |
+
+## 远期（P3，需求触发）
+
+- 跨进程 agent（方案 A：inbox 落共享存储；方案 B：独立 agent 服务进程）
+- typed channels（schema + reducer 的结构化 agent 间通信）
+- 前端契约的多实现（Web UI 经 Frontend trait 接入）
+- 管线二进制编码（大负载压缩，当前 JSON 帧）
+
+## 明确不做
+
+见 [product-overview 边界](../product/product-overview.md#不做什么边界)。

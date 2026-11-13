@@ -1,0 +1,241 @@
+{
+ "schema_version": 1,
+ "diagram_type": "dataflow",
+ "meta": {
+  "title": "评测体系：运行门 / eval CLI / SDK evaluate 三层一语义",
+  "locale": "zh-CN",
+  "quality_profile": "showcase",
+  "viewBox": [
+   1300,
+   800
+  ],
+  "output": "eval-dataflow.html"
+ },
+ "stages": [
+  {
+   "label": "输入"
+  },
+  {
+   "label": "触发层"
+  },
+  {
+   "label": "执行"
+  },
+  {
+   "label": "判分"
+  },
+  {
+   "label": "输出"
+  }
+ ],
+ "nodes": [
+  {
+   "id": "tasks",
+   "type": "external",
+   "label": "任务集 tasks.json",
+   "sublabel": "expect / profile / name",
+   "stage": 0,
+   "row": 0,
+   "tag": "CLI+SDK",
+   "height": 64,
+   "width": 150
+  },
+  {
+   "id": "cli",
+   "type": "backend",
+   "label": "eval CLI",
+   "sublabel": "装配语义与 run 一致",
+   "stage": 1,
+   "row": 0,
+   "height": 64,
+   "width": 140
+  },
+  {
+   "id": "sdk",
+   "type": "backend",
+   "label": "SDK evaluate",
+   "sublabel": "入口进程内跑批（Java/Py/TS）",
+   "stage": 1,
+   "row": 1,
+   "height": 64,
+   "width": 150
+  },
+  {
+   "id": "profile",
+   "type": "database",
+   "label": "manifest profile.eval",
+   "sublabel": "expect / require_pass",
+   "stage": 2,
+   "row": 2,
+   "tag": "运行门",
+   "height": 64,
+   "width": 150
+  },
+  {
+   "id": "run",
+   "type": "backend",
+   "label": "run ×k",
+   "sublabel": "逐任务采样 k 次",
+   "stage": 2,
+   "row": 1,
+   "height": 64,
+   "width": 130
+  },
+  {
+   "id": "judge",
+   "type": "backend",
+   "label": "LLM-as-judge",
+   "sublabel": "非 PASS 开头即 FAIL",
+   "stage": 3,
+   "row": 0,
+   "height": 64,
+   "width": 140
+  },
+  {
+   "id": "rule",
+   "type": "backend",
+   "label": "规则判分",
+   "sublabel": "exact/starts/ends + evaluator 槽位",
+   "stage": 3,
+   "row": 1,
+   "height": 64,
+   "width": 150
+  },
+  {
+   "id": "gate",
+   "type": "backend",
+   "label": "run_loop 评测门",
+   "sublabel": "答案产出后自动判分",
+   "stage": 3,
+   "row": 2,
+   "height": 64,
+   "width": 140
+  },
+  {
+   "id": "report",
+   "type": "external",
+   "label": "Pass@k / Pass^k 报告",
+   "sublabel": "summary + 逐任务 runs 明细",
+   "stage": 4,
+   "row": 0,
+   "height": 64,
+   "width": 160
+  },
+  {
+   "id": "events",
+   "type": "messagebus",
+   "label": "EvalCompleted 事件",
+   "sublabel": "passed / detail / answer_preview",
+   "stage": 4,
+   "row": 1,
+   "height": 64,
+   "width": 150
+  },
+  {
+   "id": "pipeline",
+   "type": "external",
+   "label": "流水线回归门",
+   "sublabel": "require_pass=true 未过 → run 失败",
+   "stage": 4,
+   "row": 2,
+   "tag": "CI",
+   "height": 64,
+   "width": 150
+  }
+ ],
+ "flows": [
+  {
+   "id": "f1",
+   "from": "tasks",
+   "to": "cli",
+   "label": "任务集"
+  },
+  {
+   "id": "f2",
+   "from": "tasks",
+   "to": "sdk",
+   "label": "任务集"
+  },
+  {
+   "id": "f3",
+   "from": "profile",
+   "to": "gate",
+   "label": "expect/require_pass",
+   "labelAt": [
+    700,
+    480
+   ]
+  },
+  {
+   "id": "f4",
+   "from": "cli",
+   "to": "run",
+   "label": "CLI：k 次 run",
+   "variant": "emphasis"
+  },
+  {
+   "id": "f5",
+   "from": "sdk",
+   "to": "run",
+   "label": "SDK：k 次 run",
+   "variant": "emphasis",
+   "labelDy": 18
+  },
+  {
+   "id": "f6",
+   "from": "run",
+   "to": "judge",
+   "label": "开放式答案"
+  },
+  {
+   "id": "f7",
+   "from": "run",
+   "to": "rule",
+   "label": "规则前缀",
+   "labelDy": 20
+  },
+  {
+   "id": "f8",
+   "from": "run",
+   "to": "gate",
+   "label": "答案产出"
+  },
+  {
+   "id": "f9",
+   "from": "judge",
+   "to": "report",
+   "label": "pass/fail"
+  },
+  {
+   "id": "f10",
+   "from": "rule",
+   "to": "report",
+   "label": "pass/fail",
+   "labelDy": 16
+  },
+  {
+   "id": "f11",
+   "from": "gate",
+   "to": "events",
+   "label": "EvalCompleted"
+  },
+  {
+   "id": "f12",
+   "from": "events",
+   "to": "pipeline",
+   "label": "未过 → run 失败",
+   "variant": "security"
+  }
+ ],
+ "cards": [
+  {
+   "dot": "cyan",
+   "title": "三语言一致语义",
+   "items": [
+    "how 报实际匹配前缀，未知前缀报 contains",
+    "只 trim 实际输出，期望值按字面比较",
+    "任务 profile 空串视同未设置，回退调用方默认"
+   ]
+  }
+ ]
+}

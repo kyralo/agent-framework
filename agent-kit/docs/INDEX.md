@@ -6,6 +6,28 @@
 ```
 docs/
 ├── INDEX.md                      ← 你在这里
+├── product/                      产品文档（价值与能力全景，面向决策者/产品）
+│   ├── product-overview.md         定位/解决的问题/目标用户/设计原则/边界
+│   └── feature-matrix.md           功能清单×状态×入口×文档链接
+├── planning/                     策划文档（设计意图与演进，面向架构评审）
+│   ├── design-decisions.md         关键设计决策 ADR 摘要（12 条）
+│   └── roadmap.md                  已落地/近期/中期/远期/明确不做
+├── engineering/                  工程文档（代码设计，面向维护者）
+│   ├── code-architecture.md        代码架构总览（系统架构图+模块地图+装配流）
+│   ├── design/                     按模块的设计详述
+│   │   ├── run-loop.md               运行循环/预算树/取消/挂起（含状态机图）
+│   │   ├── registry-manifest.md      清单校验/槽位/装配/失败语义
+│   │   ├── pipeline-protocol.md      帧层/多路复用/增量历史/槽位代理
+│   │   ├── collaboration.md          异步委派/组合取消/黑板与收件箱
+│   │   ├── tools-and-sandbox.md      工具注册/文件/coding/MCP/沙箱边界
+│   │   ├── eval-system.md            评测三层一语义（含数据流图）
+│   │   └── sdk-design.md             三语言 SDK 分层与 parity
+│   ├── testing-strategy.md         测试矩阵/文档契约/变异验证/确定性手段
+│   ├── ci-cd.md                    CI 步骤与本地对齐命令
+│   └── diagrams/                   架构图（archify 规格+SVG+交互 HTML）
+├── process/                      过程文档（评估与修复记录，与工程文档分开）
+│   ├── audit-log.md                评估→修复时间线（R0-R8）与基线演进
+│   └── known-limitations.md        已知限制与未决项（影响/缓解/去向）
 ├── getting-started/              入门
 │   ├── quickstart.md               5 分钟跑通第一个 Agent
 │   └── integration.md              接入文档(四条路径/内置能力/配置/FAQ)
@@ -51,6 +73,14 @@ docs/
 **我在部署与排障** → [runbook](operations/runbook.md)
 
 **我要实现协议/扩展 SDK 到新语言** → [protocol](reference/protocol.md) → [interfaces](reference/interfaces.md)
+
+**我在评估要不要采用** → [产品概览](product/product-overview.md) → [功能清单](product/feature-matrix.md)
+
+**我想知道为什么这样设计** → [设计决策](planning/design-decisions.md) → [路线图](planning/roadmap.md)
+
+**我要维护/修改内核代码** → [代码架构](engineering/code-architecture.md) → [design/](engineering/design/run-loop.md) → [测试策略](engineering/testing-strategy.md)
+
+**我想了解项目的评估修复历史/当前限制** → [过程记录](process/audit-log.md) → [已知限制](process/known-limitations.md)
 
 ## 其他仓库级文档
 

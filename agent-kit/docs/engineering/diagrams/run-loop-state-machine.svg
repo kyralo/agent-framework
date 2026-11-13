@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 640" width="1240" height="640" role="img" aria-label="run_loop 状态机" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Helvetica, Arial, sans-serif" font-size="13">
+<defs><marker id="g-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9CA3AF"/></marker></defs>
+<rect width="1240" height="640" fill="#FFFFFF"/>
+<text x="24" y="28" font-weight="600" font-size="15" fill="#1F2937">run_loop 状态机：ReAct 步进 · 评测/评审门 · 挂起 · 异步委派</text>
+<text x="24" y="48" font-size="11.5" fill="#6B7280">显式状态机，每次迁移存一次检查点；步骤边界统一做预算与取消检查（Budget.cancels 任一置位即停）</text>
+<g id="st-start">
+<rect x="40" y="90" width="130" height="56" rx="8" fill="#2F6FEB" fill-opacity="0.2" stroke="#2F6FEB" stroke-width="2"/>
+<text x="105.0" y="112" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">RunStarted</text>
+<text x="105.0" y="130" text-anchor="middle" font-size="11.5" fill="#6B7280">预算树初始化</text>
+</g>
+<g id="st-compose">
+<rect x="220" y="90" width="160" height="56" rx="8" fill="#2F6FEB" fill-opacity="0.12" stroke="#2F6FEB" stroke-width="1.25"/>
+<text x="300.0" y="112" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">组装上下文</text>
+<text x="300.0" y="130" text-anchor="middle" font-size="11.5" fill="#6B7280">context 槽位 → LlmRequest</text>
+</g>
+<g id="st-model">
+<rect x="430" y="90" width="170" height="56" rx="8" fill="#2F6FEB" fill-opacity="0.12" stroke="#2F6FEB" stroke-width="1.25"/>
+<text x="515.0" y="112" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">调用模型</text>
+<text x="515.0" y="130" text-anchor="middle" font-size="11.5" fill="#6B7280">llm 槽位 · profile.llm 路由</text>
+</g>
+<g id="st-act">
+<rect x="650" y="90" width="160" height="56" rx="8" fill="#E8590C" fill-opacity="0.14" stroke="#E8590C" stroke-width="1.25"/>
+<text x="730.0" y="112" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">执行分支</text>
+<text x="730.0" y="130" text-anchor="middle" font-size="11.5" fill="#6B7280">工具批 / 委派 / 答案</text>
+</g>
+<g id="st-gates">
+<rect x="890" y="90" width="170" height="56" rx="8" fill="#E8590C" fill-opacity="0.14" stroke="#E8590C" stroke-width="1.25"/>
+<text x="975.0" y="112" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">评测门 / 评审门</text>
+<text x="975.0" y="130" text-anchor="middle" font-size="11.5" fill="#6B7280">profile.eval · review.critic</text>
+</g>
+<g id="st-finished">
+<rect x="1090" y="90" width="120" height="56" rx="8" fill="#12A06B" fill-opacity="0.12" stroke="#12A06B" stroke-width="1.25"/>
+<text x="1150.0" y="112" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">Finished</text>
+<text x="1150.0" y="130" text-anchor="middle" font-size="11.5" fill="#6B7280">answer + 检查点</text>
+</g>
+<path d="M170 118 L220 118" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-end="url(#g-arrow)"/><text x="195" y="108" text-anchor="middle" font-size="11" fill="#6B7280">开始</text>
+<path d="M380 118 L430 118" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-end="url(#g-arrow)"/>
+<path d="M600 118 L650 118" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-end="url(#g-arrow)"/>
+<path d="M810 118 L890 118" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-end="url(#g-arrow)"/><text x="850" y="108" text-anchor="middle" font-size="11" fill="#6B7280">纯文本答案</text>
+<path d="M1060 118 L1090 118" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-end="url(#g-arrow)"/><text x="1075" y="108" text-anchor="middle" font-size="11" fill="#6B7280">通过</text>
+<path d="M730 146 L730 210 L300 210 L300 146" fill="none" stroke="#9CA3AF" stroke-width="1.25" stroke-dasharray="5 4" marker-end="url(#g-arrow)"/><text x="515" y="228" text-anchor="middle" font-size="11" fill="#6B7280">工具结果回灌 → 下一步骤边界检查（协作式取消到点即停）</text>
+<g id="st-suspended">
+<rect x="650" y="300" width="160" height="64" rx="8" fill="#D6336C" fill-opacity="0.12" stroke="#D6336C" stroke-width="1.25"/>
+<text x="730.0" y="322" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">suspended</text>
+<text x="730.0" y="340" text-anchor="middle" font-size="11.5" fill="#6B7280">resume_token 等审批</text>
+</g>
+<path d="M700 146 L700 300" fill="none" stroke="#D6336C" stroke-width="1.25" marker-end="url(#g-arrow)"/><text x="615" y="225" text-anchor="end" font-size="11" fill="#D6336C">Dangerous 需审批</text>
+<path d="M760 300 L760 146" fill="none" stroke="#12A06B" stroke-width="1.25" marker-end="url(#g-arrow)"/><text x="775" y="225" text-anchor="start" font-size="11" fill="#12A06B">resume approve</text>
+<g id="st-failed">
+<rect x="890" y="300" width="170" height="64" rx="8" fill="#D6336C" fill-opacity="0.12" stroke="#D6336C" stroke-width="1.25"/>
+<text x="975.0" y="322" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">Failed</text>
+<text x="975.0" y="340" text-anchor="middle" font-size="11.5" fill="#6B7280">预算耗尽 / 门未过 / 错误</text>
+</g>
+<path d="M975 146 L975 300" fill="none" stroke="#D6336C" stroke-width="1.25" marker-end="url(#g-arrow)"/><text x="985" y="225" text-anchor="start" font-size="11" fill="#D6336C">require_pass 未过 / 修订超顶</text>
+<path d="M810 332 L890 332" fill="none" stroke="#D6336C" stroke-width="1.25" marker-end="url(#g-arrow)"/><text x="850" y="322" text-anchor="middle" font-size="11" fill="#D6336C">预算耗尽 / max_steps / 取消</text>
+<g id="delegate-band">
+<rect x="40" y="430" width="1170" height="160" rx="10" fill="#2F6FEB" fill-opacity="0.05" stroke="#2F6FEB" stroke-width="1.5"/>
+<text x="56" y="456" font-weight="600" font-size="13" fill="#1F2937">异步委派 · 独立线程（AsyncDelegateRegistry）</text>
+<text x="250" y="456" font-size="11.5" fill="#6B7280">handle=d-n；注册表上限 256，按创建序淘汰；同一会话/角色/深度，同一棵预算树</text>
+</g>
+<g id="st-d-running">
+<rect x="180" y="480" width="170" height="56" rx="8" fill="#2F6FEB" fill-opacity="0.12" stroke="#2F6FEB" stroke-width="1.25"/>
+<text x="265.0" y="502" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">delegate running</text>
+<text x="265.0" y="520" text-anchor="middle" font-size="11.5" fill="#6B7280">子线程驱动 · 立即返回 handle</text>
+</g>
+<g id="st-d-cancelled">
+<rect x="470" y="480" width="180" height="56" rx="8" fill="#D6336C" fill-opacity="0.12" stroke="#D6336C" stroke-width="1.25"/>
+<text x="560.0" y="502" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">cancelled</text>
+<text x="560.0" y="520" text-anchor="middle" font-size="11.5" fill="#6B7280">组合标记到点即停（双通道判定）</text>
+</g>
+<g id="st-d-finished">
+<rect x="760" y="480" width="180" height="56" rx="8" fill="#12A06B" fill-opacity="0.12" stroke="#12A06B" stroke-width="1.25"/>
+<text x="850.0" y="502" text-anchor="middle" font-weight="600" font-size="13" fill="#1F2937">finished</text>
+<text x="850.0" y="520" text-anchor="middle" font-size="11.5" fill="#6B7280">delegate_result 取回 child_run_id</text>
+</g>
+<path d="M680 146 L680 430 L265 430 L265 480" fill="none" stroke="#9CA3AF" stroke-width="1.25" marker-end="url(#g-arrow)"/><text x="470" y="422" text-anchor="middle" font-size="11" fill="#2F6FEB">delegate async=true</text>
+<path d="M265 480 L265 452" fill="none" stroke="#2F6FEB" stroke-width="1.25" marker-end="url(#g-arrow)"/>
+<path d="M350 508 L470 508" fill="none" stroke="#D6336C" stroke-width="1.25" marker-end="url(#g-arrow)"/><text x="410" y="498" text-anchor="middle" font-size="11" fill="#D6336C">delegate_result cancel=true</text>
+<path d="M350 522 L470 522" fill="none" stroke="#12A06B" stroke-width="1.25" marker-end="url(#g-arrow)"/><text x="410" y="546" text-anchor="middle" font-size="11" fill="#12A06B">子运行正常收尾</text>
+<path d="M760 508 L730 508 L730 430 L740 430 L740 146" fill="none" stroke="#12A06B" stroke-width="1.25" stroke-dasharray="5 4" marker-end="url(#g-arrow)"/><text x="930" y="442" text-anchor="middle" font-size="11" fill="#12A06B">父轮询取回答案（poll → 回灌主循环）</text>
+<g id="footnote">
+<text x="24" y="618" font-size="11" fill="#6B7280">取消语义：Budget.cancels 为组合 Vec，祖先 handle 取消沿树传播；finish() 按本 handle flag 置位或 Budget 固定文案双通道判定 cancelled / failed / finished。</text>
+</g>
+</svg>
