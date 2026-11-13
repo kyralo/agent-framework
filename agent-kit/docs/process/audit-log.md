@@ -58,6 +58,7 @@
 | R7 后 | 229+5i | 25 | 24 | 34 |
 | R8 后 | 234 声明 / 229 实跑（+5i bench） | 25 | 24 | 34 |
 | R9 后 | 235 声明 / 230 实跑（+5i bench；docs_it 7） | 25 | 24 | 34 |
-| R10 后（当前） | 238 声明 / 233 实跑（+5i bench；workdir/metrics_port/child_run_id 落地） | 25 | 24 | 34 |
+| R10 后 | 238 声明 / 233 实跑（+5i bench；workdir/metrics_port/child_run_id 落地） | 25 | 24 | 34 |
+| R11 后（当前） | 239 声明 / 234 实跑（+5i bench；run_command 工作区 cd 落地） | 25 | 24 | 34 |
 
 （i = ignored bench；数字为各轮全量回归实测，命令见 [ci-cd](../engineering/ci-cd.md)。）

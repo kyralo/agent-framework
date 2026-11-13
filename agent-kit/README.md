@@ -158,7 +158,7 @@ fallback = "builtin"
 - **token 成本**：工具结果超过 `limits.result_ref_bytes`（缺省 64 KiB）即溢盘为引用，历史留摘要、模型经内置 `read_reference` 按需读取；上下文组装按 `limits.context_budget`（缺省 24000 字符）两级压缩并发布 `context_compressed` 事件。检查点的 file 后端按消息级增量追加（每步 O(新增) 而非 O(全部历史)）。
 - 没有心跳与断线重连；管线增量历史传输与大负载二进制编码未做。
 - 入口的任务串行：控制连接上同一时刻只有一个在途任务（事件本身已实时推送）。
-- **沙箱覆盖命令执行**：`sandbox.builtin = "local"` 显式配置后，`run_command` 与 coding 工具（git 三件套）的命令执行都经 `Sandbox::exec`（工作区 cd + 超时强杀 + 输出上限，非隔离；git 参数经 shell 引用转义防注入）；`deny`（默认）不注册 `run_command`、coding 工具直接执行（受 RBAC/审批管控）。文件三件套是 fs 操作而非命令执行——`AGENT_KIT_WORKDIR` 路径约束即其边界，不经沙箱；code_search 只读文件内容，同样不经沙箱。本地与 MCP 工具受各自 `ToolSpec.timeout_ms` 硬超时约束：超时返回错误结果、运行继续（同步 trait 无抢占式取消，卡死的调用线程被放弃）。
+- **沙箱覆盖命令执行**：`sandbox.builtin = "local"` 显式配置后，`run_command` 与 coding 工具（git 三件套）的命令执行都经 `Sandbox::exec`（工作区 cd + 超时强杀 + 输出上限，非隔离；git 参数经 shell 引用转义防注入；工作区根 = manifest `[sandbox.config] workdir` > `AGENT_KIT_WORKDIR` > cwd，远端沙箱的目录语义由插件定义）；`deny`（默认）不注册 `run_command`、coding 工具直接执行（受 RBAC/审批管控）。文件三件套是 fs 操作而非命令执行——`AGENT_KIT_WORKDIR` 路径约束即其边界，不经沙箱；code_search 只读文件内容，同样不经沙箱。本地与 MCP 工具受各自 `ToolSpec.timeout_ms` 硬超时约束：超时返回错误结果、运行继续（同步 trait 无抢占式取消，卡死的调用线程被放弃）。
 - 基座与入口走本机回环 TCP，用随机口令防止其他本机进程接入；没有加密，也不适用于跨机部署。
 - 基座二进制的分发（按平台打进 jar、版本校验）尚未做，目前由使用者指定路径。
 - 会话状态在内核；检查点默认在内存，清单选 `state_store: file` 后跨重启持久化（仍是整状态追加，不是增量快照）。

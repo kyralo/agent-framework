@@ -24,6 +24,7 @@
 ## run_command（exec.rs）
 
 - 仅当沙箱在位（local 或插件）才注册；side_effect = **Dangerous** → 权限 Ask → 挂起审批。
+- **工作区**：local 内置沙箱时命令自动前置 `cd '<workdir>' &&`（sh_quote 转义，与文件/coding 同一根）；**远端沙箱不前置**——目录语义由插件定义（README 已注明）。
 - 超时与输出上限内置。
 
 ## MCP stdio 客户端（mcp.rs）

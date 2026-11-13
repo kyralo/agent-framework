@@ -37,3 +37,5 @@
 | MCP 工具名不加前缀 | 多个 MCP server 暴露同名工具、或与内置工具同名时 `ToolRegistry::register` 报错（装配失败） | 单 server 部署；部署前确保工具名唯一 | 若需求触发再加 `<server>__` 前缀选项 |
 | 非 LLM 远端槽位无重试/熔断 | tools/permission/hooks/state_store 等插件僵死时每次调用等满超时 | llm 有熔断+重试；其余靠 deadline 快速失败 | 需求触发：熔断器推广到全部槽位 |
 | LocalSandbox 非隔离沙箱 | `local` 只做超时/输出上限，无文件系统/网络隔离 | 文档明示仅供本机可信命令；不可信代码接沙箱扩展 | 永久边界（沙箱强度取决于扩展实现） |
+| workdir 覆盖是进程级全局 | 同进程先后构建多个 Runtime 时，最后配置的 workdir 对全部 file/coding/run_command(local) 生效 | 单基座进程单 Runtime 的部署形态；测试用 thread_local 覆盖隔离 | 出现多 Runtime 嵌入需求时改为 per-Runtime 字段 |
+| run_command 工作区仅 local 沙箱前置 cd | 远端沙箱扩展不注入 cd——命令在插件定义的目录语义下执行 | 远端插件文档需声明其工作区语义 | 由远端沙箱契约演进 |

@@ -2118,6 +2118,39 @@ fn sandbox_workdir_config_confines_file_tools() {
 }
 
 #[test]
+fn run_command_executes_in_configured_workdir() {
+    // README 承诺"run_command 经 Sandbox::exec（工作区 cd …）"——local 内置沙箱下
+    // 命令应进入 manifest 配置的工作区根（与 file/coding 工具同一解析）。
+    struct WorkdirGuard;
+    impl Drop for WorkdirGuard {
+        fn drop(&mut self) {
+            agent_kit::engine::files::clear_workdir_override();
+        }
+    }
+    let _guard = WorkdirGuard;
+    let dir = std::env::temp_dir().join(format!(
+        "akit-cmd-workdir-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = agent_kit::manifest::Manifest::parse(&format!(
+        r#"{{"manifest_version":1,"protocol_version":1,
+            "layers":{{"foundation":{{"sandbox":{{"builtin":"local","config":{{"workdir":"{}"}}}}}}}}}}"#,
+        dir.display()
+    ))
+    .unwrap();
+    let rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    let ctx = CallCtx { session_id: "s".into(), run_id: "r".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let tool = rt.tools.get("run_command").expect("local 沙箱应注册 run_command");
+    let r = tool.invoke(&ctx, &json!({ "command": "pwd" })).unwrap();
+    assert!(!r.is_error, "{}", r.content);
+    let configured = dir.canonicalize().unwrap().to_string_lossy().to_string();
+    assert!(r.content.contains(&configured), "pwd 应在配置工作区: {} | 期望含 {}", r.content, configured);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn coding_git_routes_sandbox_command_with_quoted_workdir() {
     // sh_quote 的调用点测试:只测 helper 输出时,git() 回退成 cd "{}" 也照样通过。
     // fake Sandbox 记录收到的命令——工作区路径在沙箱命令里必须单引号包裹。

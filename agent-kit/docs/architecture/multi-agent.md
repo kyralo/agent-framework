@@ -42,9 +42,9 @@
 2. **命名 inbox**：每个运行实例一个收件队列；`team_note_write` 的 `to` 升级为投递到
    目标运行的 inbox（而非共享板），`team_note_read` 从自己的 inbox 消费——定向消息从
    "过滤过的共享板"升级为"真正的信箱"，语义清晰且实现只是换存储位置。
-3. **delegate 增强**：`delegate` 已支持按 profile 寻址（静态 agent 定义）；增加
-   `async`（✅ 已落地）与 `await`/超时参数；后续按 run_id 寻址已运行的实例
-   （`delegate_to`），实现 agent 间对话往返。
+3. **delegate 增强**：`delegate` 已支持按 profile 寻址（静态 agent 定义）与
+   `async`（✅ 已落地，经 `delegate_result` 轮询/取消）；`await`/超时参数与按
+   run_id 寻址已运行实例（`delegate_to`，agent 间对话往返）在路线图。
 4. **每 profile 模型**（✅ 已落地）：`profile.llm` 按命名模型路由。
 5. **跨 agent 取消/预算**：树预算已覆盖同步树；异步子运行挂到父的 Budget 上（✅）；
    取消经 handle 级联 ✅ 已落地（组合标记沿树传播，嵌套异步同样到点即停）；跨 agent 预算再协商在路线图。

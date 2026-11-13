@@ -190,7 +190,7 @@ impl Runtime {
             let sandbox_builtin = builtin("sandbox");
             let sandbox_label = if sandbox_ext_connected.is_some() { "plugin" } else { sandbox_builtin.as_str() };
             if sandbox_builtin == "local" || sandbox_ext_connected.is_some() {
-                tools.register(Arc::new(crate::engine::exec::RunCommandTool::new(sb.clone())))?;
+                tools.register(Arc::new(crate::engine::exec::RunCommandTool::with_local_workdir(sb.clone())))?;
                 crate::elog!(
                     "[registry] sandbox '{}': run_command + coding git commands routed via Sandbox::exec; file tools (workdir-confined) and code_search are NOT sandboxed",
                     sandbox_label

@@ -4,6 +4,8 @@
 //! 不注册，"看不见即不可用"。side_effect = Dangerous：read_only 内置策略默认拒绝、
 //! RBAC 显式管控（allow/ask）；执行受沙箱超时强杀与输出上限约束。
 //! 覆盖面说明：内置文件/coding 工具不走沙箱（见 security-rbac.md）。
+//! 工作区：local 内置沙箱时命令自动前置 `cd <workdir> &&`（与文件/coding 工具同一
+//! 工作区根）；**远端沙箱扩展不前置**——工作区语义由插件定义。
 
 use std::sync::Arc;
 
@@ -14,11 +16,22 @@ use crate::error::Result;
 
 pub struct RunCommandTool {
     sandbox: Arc<dyn Sandbox>,
+    /// local 沙箱时为 `cd '<workdir>' && `（sh_quote 转义）；远端沙箱为 None。
+    cd_prefix: Option<String>,
 }
 
 impl RunCommandTool {
     pub fn new(sandbox: Arc<dyn Sandbox>) -> Self {
-        RunCommandTool { sandbox }
+        RunCommandTool { sandbox, cd_prefix: None }
+    }
+
+    /// local 内置沙箱：命令进入配置的工作区根（与文件/coding 工具同一 `files::workdir`）。
+    pub fn with_local_workdir(sandbox: Arc<dyn Sandbox>) -> Self {
+        let dir = crate::engine::files::workdir();
+        RunCommandTool {
+            sandbox,
+            cd_prefix: Some(format!("cd {} && ", crate::engine::coding::sh_quote(&dir.to_string_lossy()))),
+        }
     }
 }
 
@@ -42,7 +55,11 @@ impl Tool for RunCommandTool {
         let Some(command) = args.get("command").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty()) else {
             return Ok(ToolResult::error("run_command requires a non-empty 'command'"));
         };
-        match self.sandbox.exec(command) {
+        let full = match &self.cd_prefix {
+            Some(prefix) => format!("{prefix}{command}"),
+            None => command.to_string(),
+        };
+        match self.sandbox.exec(&full) {
             Ok(out) => {
                 let mut text = format!("exit_code={}\n", out.exit_code);
                 if !out.stdout.trim().is_empty() {

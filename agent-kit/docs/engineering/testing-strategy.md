@@ -7,7 +7,7 @@
 | 层 | 位置 | 数量（debug + test-hooks） | 覆盖 |
 |---|---|---|---|
 | 单元（lib + bin） | `core/src/**` 内嵌 `#[cfg(test)]` | 102 | manifest 校验(含 sandbox.config/metrics_port)/evaluator 语义/guard/registry 分类/budget（lib 98 + bin 4） |
-| 集成（engine） | `core/tests/engine_it.rs` | 80 | 状态机/委派/取消/黑板/模型路由/沙箱引述/挂起恢复/workdir 约束 |
+| 集成（engine） | `core/tests/engine_it.rs` | 81 | 状态机/委派/取消/黑板/模型路由/沙箱引述/挂起恢复/workdir 约束（file+run_command） |
 | 集成（管线） | `core/tests/pipeline_it.rs` | 27 | 多路复用/增量历史/超时/幂等/流式/熔断 |
 | MCP | `core/tests/mcp_it.rs` | 2 | Python fake MCP server（配置/side_effect/并发） |
 | 控制通道 | `core/tests/control_it.rs` | 10 | run/resume/status/scratch/shutdown 端到端 |
@@ -19,7 +19,7 @@
 | TS SDK | `sdk-typescript/test/` | 24 | 同上（node:test） |
 | Java SDK | `sdk-java/src/test/` | 34 | 编排/管线/协议/模型 |
 
-分文件合计（`grep -c '#\[test\]'` 等实测）：engine_it 80 + pipeline_it 27 + control_it 10 + docs_it 7 + eval_it 4 + mcp_it 2 + env_it 1 + bench 5（ignored）= 136（tests/）+ src 102 = 238；`--all-features` 实跑 233（bench 5 ignored）。
+分文件合计（`grep -c '#\[test\]'` 等实测）：engine_it 81 + pipeline_it 27 + control_it 10 + docs_it 7 + eval_it 4 + mcp_it 2 + env_it 1 + bench 5（ignored）= 137（tests/）+ src 102 = 239；`--all-features` 实跑 234（bench 5 ignored）。
 
 ## 特殊策略
 
