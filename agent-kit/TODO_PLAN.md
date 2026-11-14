@@ -117,7 +117,7 @@
 | 任务 | 状态 | 说明 |
 |---|---|---|
 | 第 2 层：噪声直接删除（低价值不摘要直接删） | ✅ | `defaults/context.rs` 层 2 已实现 |
-| 第 4 层：归档式逐轮摘要（git-log 式保留脉络） | ⬜ | 每轮独立记录 |
+| 第 4 层：归档式逐轮摘要（git-log 式保留脉络） | ✅ | 窗口丢弃段提炼每轮「目标 → 结论」脉络行入 notes（`archived_rounds_digest`），原文仍溢盘可取回；无 user 边界时跳过 |
 | 第 5 层：LLM 全量压缩（带熔断器） | ✅ | `context.summarizer = "llm"` 装配 LlmSummarizer（调用计入 LlmUsage 事件与 metrics）；连续失败熔断跳过摘要层 |
 | 任务相关性策略（CompressionMode 按 profile 调整预算加成） | ✅ | breadth/depth/inspiration |
 

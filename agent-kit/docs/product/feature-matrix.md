@@ -57,7 +57,7 @@
 
 | 功能 | 状态 | 入口 | 深入文档 |
 |---|---|---|---|
-| 预算两级压缩（工具结果截断→消息丢弃） | ✅ | `limits.context_budget` | [context-engineering](../guides/context-engineering.md) |
+| 预算两级压缩（截断→丢弃，丢弃段附归档脉络行） | ✅ | `limits.context_budget`（layered） | [context-engineering](../guides/context-engineering.md) |
 | 分层组装 + LLM 摘要器 | ✅ | `context.builtin = "layered"` + `summarizer = "llm"` | [context-engineering](../guides/context-engineering.md) |
 | 增量历史（只传后缀，provider 缓存友好） | ✅ | 管线自动 | [管线设计](../engineering/design/pipeline-protocol.md) |
 

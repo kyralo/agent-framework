@@ -747,6 +747,57 @@ impl Tool for DelegateResultTool {
     }
 }
 
+/// 归档式逐轮摘要（§2.7.4 层 4 的"git-log 式保留脉络"）：从滚动窗口丢弃的
+/// 消息里按 user 边界提炼每轮"目标 → 结论"一行摘要——丢弃段原文仍溢盘
+/// （read_reference 可取回），摘要把**脉络**留在上下文里。无 user 边界
+/// （丢弃段不含任何用户消息）时返回 None（没有可提炼的轮次结构）。
+pub fn archived_rounds_digest(dropped: &[Message]) -> Option<String> {
+    // 轮次切分：user 消息开启一轮；同一轮内的 tool_calls 归属该轮。
+    let mut rounds: Vec<(String, Option<String>, usize)> = vec![]; // (goal, outcome, tool_calls)
+    for m in dropped {
+        match m.role {
+            Role::User => {
+                let goal = crate::engine::preview(m.content.lines().next().unwrap_or("").trim(), 48);
+                rounds.push((goal, None, 0));
+            }
+            Role::Assistant => {
+                let outcome = m.content.lines().last().unwrap_or("").trim().to_string();
+                let n = rounds.len();
+                if n == 0 {
+                    continue; // 丢弃段以 assistant 开头且无 user 边界——跳过
+                }
+                if !outcome.is_empty() {
+                    rounds[n - 1].1 = Some(outcome);
+                }
+                rounds[n - 1].2 += m.tool_calls.len();
+            }
+            Role::Tool => {
+                if let Some(r) = rounds.last_mut() {
+                    r.2 += 1;
+                }
+            }
+            Role::System => {}
+        }
+    }
+    if rounds.is_empty() {
+        return None;
+    }
+    const MAX_DIGEST_ROUNDS: usize = 20;
+    let mut lines = vec!["[archived rounds]".to_string()];
+    let shown = rounds.len().min(MAX_DIGEST_ROUNDS);
+    for (i, (goal, outcome, tools)) in rounds.iter().enumerate().take(shown) {
+        let outcome = outcome
+            .as_deref()
+            .map(|s| crate::engine::preview(s, 48))
+            .unwrap_or_else(|| "(无结论)".to_string());
+        lines.push(format!("#{i} 目标: {goal} → 结论: {outcome} (tools {tools})"));
+    }
+    if rounds.len() > MAX_DIGEST_ROUNDS {
+        lines.push(format!("…(另有 {} 轮，原文见引用)", rounds.len() - MAX_DIGEST_ROUNDS));
+    }
+    Some(lines.join("\n"))
+}
+
 /// 验证子运行的输入（PASS 协议与评审门一致：验收通过以 PASS 开头）。
 fn verifier_input(expect: &str, child_answer: &str) -> String {
     format!(
@@ -1136,10 +1187,18 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                             .join("\n");
                         let count = assembled.dropped.len();
                         match rt.blobs.spill(&text) {
-                            Ok(reference) => state.notes.push(format!(
-                                "{count} older messages were dropped by the context window; full text stored as reference {}; use read_reference with {{\"id\":\"{}\"}} to view",
-                                reference.id, reference.id
-                            )),
+                            Ok(reference) => {
+                                // 归档式逐轮摘要（git-log 式脉络）：丢弃原文溢盘的同时，
+                                // 把每轮"目标 → 结论"提炼成行留在 notes——模型不取回
+                                // 原文也能看到历史走向。
+                                let digest = archived_rounds_digest(&assembled.dropped)
+                                    .map(|d| format!("{d}\n\n"))
+                                    .unwrap_or_default();
+                                state.notes.push(format!(
+                                    "{digest}{count} older messages were dropped by the context window; full text stored as reference {}; use read_reference with {{\"id\":\"{}\"}} to view",
+                                    reference.id, reference.id
+                                ));
+                            }
                             Err(e) => eprintln!("[context] spill of dropped messages failed: {e}"),
                         }
                     }
@@ -1665,7 +1724,7 @@ fn delegate(rt: &Runtime, state: &RunState, budget: &Budget, call: &ToolCall) ->
                     let answer = c.answer.clone().unwrap_or_default();
                     let answer = match (&v_profile2, &v_expect2) {
                         (Some(vp), Some(ve)) => {
-                            match run_verifier(&rt2, &c.run_id, c.depth, &(*budget2), &c.session_id, &c.roles, vp, ve, &answer) {
+                            match run_verifier(&rt2, &c.run_id, c.depth, &budget2, &c.session_id, &c.roles, vp, ve, &answer) {
                                 Ok((passed, verdict)) => {
                                     format!("{answer}\n\n{}", verification_note(passed, vp, &verdict))
                                 }

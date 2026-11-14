@@ -2615,7 +2615,7 @@ fn budget_reclaim_takes_unused_steps_back_to_parent() {
     // 授权与授予一致（仅父）；实际取回 = min(请求额, 子剩余)；已消耗不可追回；
     // 子已结束仍可回收（闲置剩余是可取回资源——与授予要求 running 相反）。
     let _serial = ASYNC_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut rt = builtin("");
+    let rt = builtin("");
 
     let parent_budget = Arc::new(agent_kit::engine::guard::Budget::new(5, 0));
     let child_budget = Arc::new(parent_budget.fork_detached(3));
@@ -2760,7 +2760,7 @@ fn async_delegate_verify_uses_child_budget_for_verifier() {
                    "verify":{"profile":"verifier","expect":"结论必须成立"}}))]),
         Message::assistant("opened"),
     ]);
-    let st = rt.run("async verify").unwrap();
+    let _st = rt.run("async verify").unwrap();
     // 父运行结束后子线程可能仍在跑验证——轮询等待 delegate_result 出现 finished 标注
     let mut poll_content = String::new();
     for _ in 0..100 {
@@ -2776,4 +2776,69 @@ fn async_delegate_verify_uses_child_budget_for_verifier() {
     assert!(poll_content.contains("status=finished"), "轮询应等到子完成: {poll_content}");
     assert!(poll_content.contains("子运行结论"), "{}", poll_content);
     assert!(poll_content.contains("[verification: PASS (verifier)]"), "异步验证标注: {poll_content}");
+}
+
+#[test]
+fn archived_rounds_digest_and_spill_note_preserve_context_thread() {
+    // 层 4 归档式逐轮摘要：窗口丢弃的多轮历史提炼成 git-log 式"目标 → 结论"
+    // 脉络行（留在 notes），原文仍溢盘为引用——脉络在上下文里，细节可取回。
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let dir = std::path::PathBuf::from(format!("/tmp/ak-digest-{}-{}", std::process::id(), nanos % 1_000_000));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    agent_kit::engine::blobs::BlobStore::set_test_dir(dir.clone());
+    let prev_state_dir = std::env::var("AGENT_KIT_STATE_DIR").ok();
+    std::env::set_var("AGENT_KIT_STATE_DIR", &dir);
+
+    // 纯函数：多轮 user 边界 → 每轮一行
+    let dropped = vec![
+        Message::user("部署服务到生产环境\n以及回滚预案"),
+        Message::assistant_tool_calls(vec![call("t1", "clock", json!({}))]),
+        Message::tool_result("t1", "12:00"),
+        Message::assistant("部署完成，健康检查通过"),
+        Message::user("验证回滚脚本可执行"),
+        Message::assistant("回滚演练 PASS"),
+    ];
+    let digest = agent_kit::engine::run_loop::archived_rounds_digest(&dropped).unwrap();
+    assert!(digest.contains("[archived rounds]"), "{digest}");
+    assert!(digest.contains("目标: 部署服务到生产环境"), "{digest}");
+    assert!(digest.contains("结论: 部署完成，健康检查通过"), "{digest}");
+    assert!(digest.contains("目标: 验证回滚脚本可执行"), "{digest}");
+    assert!(digest.contains("结论: 回滚演练 PASS"), "{digest}");
+    // 无 user 边界 → None（无可提炼轮次）
+    let no_rounds = vec![Message::assistant("孤立的助手消息")];
+    assert!(agent_kit::engine::run_loop::archived_rounds_digest(&no_rounds).is_none());
+
+    // 集成：layered 组装 + 极小预算 → 窗口丢弃多轮历史 → note 带脉络 + 原文引用
+    struct BigTool;
+    impl Tool for BigTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "big".into(), description: String::new(), parameters: json!({"type":"object"}), side_effect: SideEffect::Read, timeout_ms: 5000 }
+        }
+        fn invoke(&self, _c: &CallCtx, _a: &serde_json::Value) -> agent_kit::error::Result<ToolResult> {
+            Ok(ToolResult::ok("x".repeat(2000)))
+        }
+    }
+    let mut rt = builtin(
+        r#""limits":{"context_budget":300},"layers":{"capability":{"context":{"builtin":"layered"}}}"#,
+    );
+    rt.tools.register(Arc::new(BigTool)).unwrap();
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("b1", "big", json!({}))]),
+        Message::assistant("done"),
+    ]);
+    let long_goal = format!("部署服务到生产环境\n{}", "填充内容 ".repeat(120));
+    let st = rt.run(&long_goal).unwrap();
+    let digest_note = st.notes.iter().find(|n| n.contains("[archived rounds]"));
+    assert!(digest_note.is_some(), "溢盘 note 应带归档脉络: {:?}", st.notes);
+    let note = digest_note.unwrap();
+    assert!(note.contains("目标: 部署服务到生产环境"), "首轮目标入脉络: {note}");
+    assert!(note.contains("stored as reference"), "原文仍溢盘可取回: {note}");
+
+    agent_kit::engine::blobs::BlobStore::set_test_dir(std::path::PathBuf::from(format!("/tmp/ak-blobs-{}", std::process::id())));
+    match prev_state_dir {
+        Some(v) => std::env::set_var("AGENT_KIT_STATE_DIR", v),
+        None => std::env::remove_var("AGENT_KIT_STATE_DIR"),
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }
