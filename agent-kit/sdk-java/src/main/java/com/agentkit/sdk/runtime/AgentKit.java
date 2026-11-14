@@ -111,7 +111,7 @@ public final class AgentKit implements AutoCloseable {
                 int port = Integer.parseInt(addr.substring(colon + 1));
 
                 if (plugin != null) {
-                    plugin.connect(host, port, token, 5_000);
+                    plugin.connect(host, port, token, 5_000, tls, tlsInsecure);
                     Thread serveThread = new Thread(() -> serveQuietly(plugin), "agentkit-plugin");
                     serveThread.setDaemon(true);
                     serveThread.start();

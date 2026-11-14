@@ -84,13 +84,21 @@ class PluginRuntime:
 
     # ---- 连接与握手 ----
 
-    def connect(self, host: str, port: int, token: Optional[str] = None, retry_for_s: float = 5.0) -> None:
+    def connect(self, host: str, port: int, token: Optional[str] = None, retry_for_s: float = 5.0,
+                tls: bool = False, tls_insecure: bool = False) -> None:
         deadline = time.monotonic() + retry_for_s
         while True:
             try:
                 sock = socket.create_connection((host, port), timeout=1.0)
                 sock.settimeout(None)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if tls:
+                    import ssl as _ssl
+                    ctx = _ssl.create_default_context()
+                    if tls_insecure:
+                        ctx.check_hostname = False
+                        ctx.verify_mode = _ssl.CERT_NONE
+                    sock = ctx.wrap_socket(sock, server_hostname=host)
                 break
             except OSError:
                 if time.monotonic() >= deadline:

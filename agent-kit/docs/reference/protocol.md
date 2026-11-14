@@ -46,7 +46,7 @@ Rust 基座与对外扩展层（各语言 SDK）之间的通信约定。协议�
        { "slot": "tools", "mode": "add", "tools": [ { "name": "greet", "parameters": {"type":"object"} } ] } ] }
    ```
 
-   `capabilities` 与 `max_in_flight` 可省略，表示旧插件：内核对它保持串行（同一时刻一个在途请求）、不发取消帧、不走流式。声明 `multiplex` 后 `max_in_flight`（缺省 1，0 视为 1）是内核对该插件的并发上限。
+   `capabilities` 与 `max_in_flight` 可省略，表示旧插件：内核对它保持串行（同一时刻一个在途请求）、不发取消帧、不走流式。声明 `multiplex` 后 `max_in_flight`（缺省 1，0 视为 1）是内核对该插件的并发上限。TLS 监听下插件连接自动进入**串行模式**（TLS 流无法克隆专用读线程）——`multiplex` 降级为 1，调用超时会关闭连接。
 
    - `multiplex`：同连接多个在途请求。
    - `cancel`：支持 cancel 帧（内核超时后请求插件放弃执行）。

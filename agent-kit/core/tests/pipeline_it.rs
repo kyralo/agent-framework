@@ -74,7 +74,9 @@ fn serve(mut s: TcpStream) {
             }
             "tools" => match req.payload["name"].as_str().unwrap_or("") {
                 "slow" => {
-                    thread::sleep(StdDuration::from_millis(400));
+                    // 1200ms：与 800ms 测试预算之间留足判别间隔——并行负载下
+                    // 调度抖动（数百 ms）不会把正确行为误判成"等插件睡醒"
+                    thread::sleep(StdDuration::from_millis(1200));
                     json!({ "content": "too late", "is_error": false })
                 }
                 "keyed" => json!({ "content": req.payload["idempotency_key"].as_str().unwrap_or("MISSING"), "is_error": false }),
@@ -171,7 +173,9 @@ fn a_remote_tool_that_exceeds_its_timeout_becomes_an_error_result() {
 
     let started = std::time::Instant::now();
     let st = rt.run("go").unwrap();
-    assert!(started.elapsed() < StdDuration::from_millis(350), "应在 100ms 超时后放弃等待，而不是等插件睡醒");
+    // 预算 800ms << 插件睡眠 1200ms：等插件睡醒必然失败；正确路径 ~110-200ms
+    //（并行负载抖动数百 ms 仍留一倍余量）
+    assert!(started.elapsed() < StdDuration::from_millis(800), "应在 100ms 超时后放弃等待，而不是等插件睡醒");
     assert_eq!(st.answer.as_deref(), Some("moved on"));
     let tool_msg = st.messages.iter().find(|m| m.tool_call_id.as_deref() == Some("t1")).unwrap();
     assert!(tool_msg.content.contains("timed out"), "{}", tool_msg.content);

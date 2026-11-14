@@ -212,13 +212,42 @@ public final class PluginRuntime {
      */
     public void connect(String host, int port, String token, long retryForMillis)
             throws IOException, InterruptedException {
+        connect(host, port, token, retryForMillis, false, false);
+    }
+
+    /** tls=true 时用语言原生 TLS 包裹（自签名证书可开 tlsInsecure）。 */
+    public void connect(String host, int port, String token, long retryForMillis,
+                        boolean tls, boolean tlsInsecure)
+            throws IOException, InterruptedException {
         this.token = token;
         long deadline = System.currentTimeMillis() + retryForMillis;
         while (true) {
             try {
-                socket = new Socket();
-                socket.connect(new InetSocketAddress(host, port), 1000);
-                socket.setTcpNoDelay(true);
+                Socket raw = new Socket();
+                raw.connect(new InetSocketAddress(host, port), 1000);
+                raw.setTcpNoDelay(true);
+                if (tls) {
+                    javax.net.ssl.SSLSocketFactory factory;
+                    if (tlsInsecure) {
+                        try {
+                            javax.net.ssl.TrustManager trustAll = new javax.net.ssl.X509TrustManager() {
+                                @Override public void checkClientTrusted(java.security.cert.X509Certificate[] c, String a) { }
+                                @Override public void checkServerTrusted(java.security.cert.X509Certificate[] c, String a) { }
+                                @Override public java.security.cert.X509Certificate[] getAcceptedIssuers() { return new java.security.cert.X509Certificate[0]; }
+                            };
+                            javax.net.ssl.SSLContext ctx = javax.net.ssl.SSLContext.getInstance("TLS");
+                            ctx.init(null, new javax.net.ssl.TrustManager[] { trustAll }, new java.security.SecureRandom());
+                            factory = ctx.getSocketFactory();
+                        } catch (java.security.GeneralSecurityException e) {
+                            throw new IOException("cannot build trust-all TLS context: " + e.getMessage());
+                        }
+                    } else {
+                        factory = (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault();
+                    }
+                    socket = factory.createSocket(raw, host, port, true);
+                } else {
+                    socket = raw;
+                }
                 break;
             } catch (IOException e) {
                 if (System.currentTimeMillis() >= deadline) throw e;

@@ -5,6 +5,7 @@
 
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 
 use agent_kit::manifest::Manifest;
@@ -121,4 +122,80 @@ fn multi_token_auth_accepts_any_listed_token() {
         let ok = ack.payload.get("error").is_none();
         assert_eq!(ok, expect_ok, "{id}: {token:?} -> {ack:?}");
     }
+}
+
+#[test]
+fn tls_plugin_connection_runs_tasks_serially() {
+    // R17：TLS 插件连接（读线程不可克隆）→ 串行模式——同一连接多次调用、
+    // required 插件经 TLS 接入后 run 端到端可用（此前直接拒绝连接）。
+    let (cert, key) = generate_certs();
+    let dir = std::env::temp_dir().join(format!("akit-tls-plugin-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, cert.pem().into_bytes()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem().into_bytes()).unwrap();
+
+    let manifest = Arc::new(Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,"layers":{"capability":{"llm":{"extensions":[{"plugin":"tlsplug","mode":"replace","required":true}]}}}}"#,
+    ).unwrap());
+    let cfg = TlsConfig { cert_path, key_path };
+    let acceptor = cfg.server_acceptor().unwrap();
+    let server = PipelineServer::start_with_tls(manifest, "127.0.0.1:0", None, Some(acceptor)).unwrap();
+
+    // TLS 插件客户端（rustls）：握手 llm replace
+    let tcp = TcpStream::connect(server.local_addr()).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let client_conn = tls_client(&cert);
+    let mut conn = Conn::Boxed(Box::new(rustls::StreamOwned::new(client_conn, tcp))
+        as Box<dyn agent_kit::engine::transport::tls::ReadWrite + Send>);
+    let mut hello_payload = json!({ "protocol": 1, "role": "plugin", "plugin": "tlsplug", "version": "0.1.0" });
+    hello_payload["implements"] = json!([{ "slot": "llm", "mode": "replace" }]);
+    write_frame(&mut conn, &Envelope { v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload: hello_payload, error: None, deadline_ms: None }).unwrap();
+    let ack = read_frame(&mut conn).unwrap().unwrap();
+    assert_eq!(ack.kind, Kind::HelloAck);
+    assert!(ack.payload.get("error").is_none(), "{:?}", ack.payload);
+
+    // 等服务端注册（握手处理在 accept 线程）
+    for _ in 0..100 {
+        if server.plugin("tlsplug").is_some() { break; }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(server.plugin("tlsplug").is_some(), "TLS 插件必须注册成功");
+
+    // 插件响应线程：串行复用同一 TLS 连接应答多次 llm 调用
+    thread::spawn(move || loop {
+        match read_frame(&mut conn) {
+            Ok(Some(env)) if env.kind == Kind::Request => {
+                let last = env.payload["messages"].as_array().unwrap().iter().rev()
+                    .find(|m| m["role"] == "user" || m["role"] == "tool")
+                    .map(|m| m["content"].as_str().unwrap_or("")).unwrap_or("");
+                let payload = json!({ "message": { "role": "assistant", "content": format!("tls-echo: {last}") } });
+                let _ = write_frame(&mut conn, &Envelope::response(&env.id, payload));
+            }
+            _ => break,
+        }
+    });
+
+    // 控制连接（同样走 TLS——TLS 监听下所有连接统一升级）：连续两次 run，
+    // 都经同一条 TLS 插件连接完成
+    let raw = TcpStream::connect(server.local_addr()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut c = Conn::Boxed(Box::new(rustls::StreamOwned::new(tls_client(&cert), raw))
+        as Box<dyn agent_kit::engine::transport::tls::ReadWrite + Send>);
+    write_frame(&mut c, &control_hello("h2", None)).unwrap();
+    let cack = read_frame(&mut c).unwrap().unwrap();
+    assert_eq!(cack.kind, Kind::HelloAck);
+    assert!(cack.payload.get("error").is_none(), "{:?}", cack.payload);
+    write_frame(&mut c, &Envelope::request("r1", "agent", "run", "", json!({ "input": "hello" }))).unwrap();
+    let resp = read_response(&mut c, "r1");
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+    assert_eq!(resp.payload["answer"], "tls-echo: hello");
+    assert_eq!(resp.payload["status"], "finished");
+
+    write_frame(&mut c, &Envelope::request("r2", "agent", "run", "", json!({ "input": "again" }))).unwrap();
+    let resp2 = read_response(&mut c, "r2");
+    assert_eq!(resp2.payload["answer"], "tls-echo: again", "第二次串行调用必须复用同一 TLS 连接");
+
+    std::fs::remove_dir_all(&dir).ok();
 }

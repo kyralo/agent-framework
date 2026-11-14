@@ -205,7 +205,7 @@ class AgentKit:
             addr = self._await_ready(self._proc)
             host, _, port = addr.rpartition(":")
             if self.plugin is not None:
-                self.plugin.connect(host, int(port), token, retry_for_s=5.0)
+                self.plugin.connect(host, int(port), token, retry_for_s=5.0, tls=self.tls, tls_insecure=self.tls_insecure)
                 t = threading.Thread(target=self._serve_quietly, daemon=True, name="agentkit-plugin")
                 t.start()
             self._control = ControlClient.connect(host, int(port), token, tls=self.tls, tls_insecure=self.tls_insecure)

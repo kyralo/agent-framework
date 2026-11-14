@@ -28,7 +28,7 @@
 | 预算再协商（父向异步子转入步数，总上限不破） | ✅ | 内置工具 `budget_grant {handle, steps}` | [协作设计](../engineering/design/collaboration.md) |
 | typed channels（schema 校验 + replace/append/merge） | ✅ | 内置工具 `channel_write/read` | [typed channels](../engineering/design/typed-channels.md) |
 | 异步委派重启恢复（中断子运行转挂起可续跑） | ✅ | `agent.resume` / `delegate_result`（interrupted 视图） | [协作设计](../engineering/design/collaboration.md) |
-| TLS（rustls，控制连接；插件连接须明文） | ✅ | `AGENT_KIT_TLS_CERT/KEY`；SDK `tls/tlsInsecure` 选项 | [安全指南](../guides/security-rbac.md) |
+| TLS（rustls，控制 + 插件连接；插件串行） | ✅ | `AGENT_KIT_TLS_CERT/KEY`；SDK `tls/tlsInsecure` 选项（控制与插件双端） | [安全指南](../guides/security-rbac.md) |
 | 多令牌认证（AGENT_KIT_TOKENS 集合） | ✅ | env | [安全指南](../guides/security-rbac.md) |
 | 待办板（planner 结果种子化 + 模型重规划） | ✅ | 内置工具 `todo_write` | [engine-internals](../architecture/engine-internals.md) |
 | 会话草稿区（外循环编排状态，随检查点落盘） | ✅ | SDK `scratchPut/scratchGet` | [协议参考](../reference/protocol.md) |

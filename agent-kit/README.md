@@ -155,7 +155,7 @@ fallback = "builtin"
 - **typed channels**：`channel_write/read`——会话级结构化协作状态（JSON schema 校验 + replace/append/merge 合并语义），与黑板（便签）互补。
 - **预算再协商**：异步子运行持独立预算（授予额 = min(父剩余, profile.max_steps)），`budget_grant` 由父从自己剩余中转入——总上限不被突破。
 - **异步委派重启恢复**：委派条目持久化，基座重启后中断子运行自动转挂起（合成 resume token），标准 `agent.resume` 续跑。
-- **TLS 与多令牌认证**：`AGENT_KIT_TLS_CERT/KEY` 使基座监听升级为 rustls TLS（SDK 三语言 tls/tlsInsecure 选项）；`AGENT_KIT_TOKENS` 多令牌集合认证。
+- **TLS 与多令牌认证**：`AGENT_KIT_TLS_CERT/KEY` 使基座监听升级为 rustls TLS——控制与插件连接共用同一监听（插件连接为串行，multiplex 自动降级为 1）；SDK 三语言 tls/tlsInsecure 选项覆盖控制与插件双端；`AGENT_KIT_TOKENS` 多令牌集合认证。
 - **异步 delegate**：`delegate` 增加可选 `async = true`——子运行在独立线程驱动（同一棵预算树、同一会话、角色/深度与同步同语义），立即返回 handle；内置 `delegate_result` 按 handle 轮询结果（含 child_run_id）或 `cancel=true` 在子树步骤边界取消（取消标记组合式沿预算树传播，嵌套异步子委派一并停止）；事件 `delegate_started` 通知父运行。进程退出时未完成的子运行被放弃（尽力而为语义），draining 会等待后台子运行排空。
 - **多智能体（共享黑板 + 定向消息）**：内置 `team_note_write`/`team_note_read` 会话级团队笔记，同会话所有运行（含子运行）可见，存储复用草稿区受 64 KiB 上限约束；`team_note_write` 支持 `to` 定向收件人（run_id/profile 名），`team_note_read` 用 `for` 只看广播与发给自己的条目。
 - **规划（Planning）**：引擎内置待办板机制——`todo_write` 工具供模型自我规划/重规划（当前计划每步注入 system 提示）；Planner 槽位的分解结果自动种子化为初始待办（plan-then-execute）；待办随检查点保存，挂起/恢复不丢计划，变更发 `todo_updated` 事件。分解与重规划的策略归模型/扩展。

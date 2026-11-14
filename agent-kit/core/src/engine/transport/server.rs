@@ -87,6 +87,9 @@ struct ConnInner {
     permits_cv: Condvar,
     /// Some(原因) 表示连接已断开，之后所有调用立刻失败。
     closed: Mutex<Option<String>>,
+    /// 串行模式（TLS/Boxed 流无法克隆专用读线程）：整个调用持写锁——
+    /// 写请求后同一连接读到响应；multiplex 能力自动降级为单在途。
+    serial: bool,
 }
 
 fn epoch_ms() -> u64 {
@@ -170,8 +173,13 @@ impl Drop for CallSlot {
 
 /// 一个已握手成功的插件连接。
 ///
-/// 多路复用：`call_*` 只在写帧时短暂持写锁，随后在自己的通道上等待；
-/// 专门的读线程按请求 id 分发响应与流式增量，连接断开时唤醒所有等待者。
+/// 两种驱动方式（握手时按流类型自动选择）：
+/// - **多路复用**（普通 TCP，可克隆读线程）：`call_*` 只在写帧时短暂持写锁，
+///   随后在自己的通道上等待；专门的读线程按请求 id 分发响应与流式增量，
+///   连接断开时唤醒所有等待者。
+/// - **串行**（TLS/Boxed 流，读线程不可克隆）：同一连接同时一个在途请求，
+///   写请求后原地读到响应；multiplex 能力自动降级为 1，超时会关闭连接。
+///
 /// 并发上限来自握手的 `max_in_flight`（未声明为 1，即旧插件的串行语义）。
 pub struct PluginConn {
     pub name: String,
@@ -189,14 +197,22 @@ pub struct PluginConn {
 
 impl PluginConn {
     fn new(name: String, version: String, slots: Vec<AcceptedSlot>, tools: Vec<ToolSpec>, stream: super::tls::Conn, hello: &Hello) -> Result<Arc<PluginConn>> {
-        let max_in_flight = if hello.capabilities.multiplex { hello.max_in_flight.max(1) } else { 1 };
-        // 读端：普通连接克隆 socket；TLS 连接无法克隆——读循环由 call_timeout 在
-        // 同一流上完成（并发降级：TLS 插件连接的 multiplex 由 permits 排队保证）。
-        let reader = match stream.try_clone_raw() {
-            Some(raw) => raw,
-            None => return Err(AgentError::Pipeline(
-                "TLS plugin connections require the reader thread; multiplexing over TLS is not yet supported (connect plugins without TLS or serialize)".into(),
-            )),
+        // 读端：普通连接克隆 socket 给专用读线程（多路复用）；TLS/Boxed 流无法
+        // 克隆 → 串行模式——同一连接同时一个在途请求（写请求后原地读到响应），
+        // multiplex 能力自动降级为 1。
+        let (max_in_flight, serial, reader) = match stream.try_clone_raw() {
+            Some(raw) => (
+                if hello.capabilities.multiplex { hello.max_in_flight.max(1) } else { 1 },
+                false,
+                Some(raw),
+            ),
+            None => {
+                crate::elog!(
+                    "[pipeline] plugin '{}' over TLS/Boxed stream: serial mode（读线程不可克隆，multiplex 降级为单在途）",
+                    name
+                );
+                (1, true, None)
+            }
         };
         let inner = Arc::new(ConnInner {
             writer: Mutex::new(stream),
@@ -205,9 +221,12 @@ impl PluginConn {
             permits: Mutex::new(max_in_flight),
             permits_cv: Condvar::new(),
             closed: Mutex::new(None),
+            serial,
         });
-        let inner_for_reader = inner.clone();
-        thread::spawn(move || read_loop(reader, &inner_for_reader));
+        if let Some(raw) = reader {
+            let inner_for_reader = inner.clone();
+            thread::spawn(move || read_loop(raw, &inner_for_reader));
+        }
         Ok(Arc::new(PluginConn { name, version, slots, tools, max_in_flight, capabilities: hello.capabilities, inner }))
     }
 
@@ -234,12 +253,17 @@ impl PluginConn {
         let deadline = Instant::now() + timeout;
         self.inner.acquire_permit(deadline)?;
         let id = format!("c{}", self.inner.seq.fetch_add(1, Ordering::SeqCst));
+        // 清理哨兵：下面的任何返回路径（含 ? 提前返回）都会注销等待者并归还许可。
+        let _slot = CallSlot { inner: self.inner.clone(), id: id.clone() };
+
+        if self.inner.serial {
+            return self.call_serial(&id, slot, method, trace_id, payload, deadline, timeout, on_delta);
+        }
+
         let (tx, rx) = std::sync::mpsc::channel();
         if let Ok(mut waiters) = self.inner.waiters.lock() {
             waiters.insert(id.clone(), tx);
         }
-        // 清理哨兵：下面的任何返回路径（含 ? 提前返回）都会注销等待者并归还许可。
-        let _slot = CallSlot { inner: self.inner.clone(), id: id.clone() };
 
         {
             let mut guard = self.inner.writer.lock().map_err(|_| AgentError::Pipeline(format!("connection to '{}' is poisoned", self.name)))?;
@@ -280,6 +304,82 @@ impl PluginConn {
                         self.inner.close_reason()
                     )));
                 }
+            }
+        }
+    }
+
+    /// 串行模式调用（TLS/Boxed 连接）：整个调用持写锁——写请求后在同一连接上
+    /// 读帧直到本请求的响应。读超时作用于底层 socket（每次调用设置剩余时限）；
+    /// **超时或传输错误会关闭连接**（帧边界可能已被部分消费，无法安全续用）。
+    /// 非本请求 id 的响应/事件是此前超时调用的残留——排干丢弃。
+    #[allow(clippy::too_many_arguments)]
+    fn call_serial(
+        &self,
+        id: &str,
+        slot: &str,
+        method: &str,
+        trace_id: &str,
+        payload: Value,
+        deadline: Instant,
+        timeout: Duration,
+        on_delta: &mut dyn FnMut(&Value) -> Result<()>,
+    ) -> Result<Value> {
+        let mut guard = self
+            .inner
+            .writer
+            .lock()
+            .map_err(|_| AgentError::Pipeline(format!("connection to '{}' is poisoned", self.name)))?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(AgentError::Pipeline(format!("plugin '{}' timed out after {} ms", self.name, timeout.as_millis())));
+        }
+        guard.set_socket_options(Some(left));
+        let env = Envelope::request(id, slot, method, trace_id, payload)
+            .with_deadline(epoch_ms().saturating_add(timeout.as_millis() as u64));
+        if let Err(e) = write_frame(&mut *guard, &env) {
+            self.inner.close(&e.to_string());
+            return Err(e);
+        }
+        let outcome: Result<Value> = loop {
+            if Instant::now() >= deadline {
+                break Err(AgentError::Pipeline(format!("plugin '{}' timed out after {} ms", self.name, timeout.as_millis())));
+            }
+            match read_frame(&mut *guard) {
+                Ok(None) => break Err(AgentError::Pipeline(format!("plugin '{}' disconnected (eof)", self.name))),
+                Ok(Some(frame)) => match frame.kind {
+                    Kind::Response if frame.id == id => break match frame.error {
+                        Some(e) => Err(AgentError::Remote(e.code, e.message)),
+                        None => Ok(frame.payload),
+                    },
+                    Kind::Event if frame.id == id => {
+                        // 流式增量（llm.delta）：回调失败时连接帧边界完好，
+                        // 保留连接（残留响应用下一次调用排干）。
+                        if let Err(e) = on_delta(&frame.payload) {
+                            break Err(e);
+                        }
+                    }
+                    // 串行下没有并发在途：其他 id 的帧是历史残留——排干。
+                    _ => {}
+                },
+                Err(e) => break Err(e),
+            }
+        };
+        guard.set_socket_options(None);
+        match outcome {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                let terminal = self.inner.is_closed()
+                    || matches!(e, AgentError::Io(ref io) if matches!(io.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
+                    || e.to_string().contains("timed out")
+                    || e.to_string().contains("disconnected");
+                if terminal {
+                    // 帧边界不可信/对端可能仍在发旧响应——先 cancel 再关闭连接。
+                    if self.capabilities.cancel {
+                        let _ = write_frame(&mut *guard, &Envelope::cancel(id));
+                    }
+                    self.inner.close(&e.to_string());
+                }
+                Err(e)
             }
         }
     }

@@ -258,7 +258,7 @@ export class AgentKit {
       const port = Number(addr.slice(colon + 1));
 
       if (opts.plugin) {
-        await opts.plugin.connect(host, port, token, 5000);
+        await opts.plugin.connect(host, port, token, 5000, opts.tls === true, opts.tlsInsecure === true);
         opts.plugin.serve();
       }
       kit.control = await ControlClient.connect(host, port, token, opts.tls === true, opts.tlsInsecure === true);

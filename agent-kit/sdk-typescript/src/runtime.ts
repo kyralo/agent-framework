@@ -6,6 +6,7 @@
  * 声明 streaming() 的模型层可经 DeltaEmitter 发流式增量。 */
 
 import * as net from "net";
+import * as tlsLib from "tls";
 
 import { CallContext, Message, parseLlmRequest } from "./model";
 import {
@@ -90,12 +91,16 @@ export class PluginRuntime {
     }
   }
 
-  async connect(host: string, port: number, token?: string, retryForMs = 5000): Promise<void> {
+  async connect(host: string, port: number, token?: string, retryForMs = 5000,
+                tls = false, tlsInsecure = false): Promise<void> {
     const deadline = Date.now() + retryForMs;
     for (;;) {
       try {
         this.sock = await new Promise<net.Socket>((resolve, reject) => {
-          const s = net.connect({ host, port });
+          // tls=true 时用 node 原生 TLS 包裹（自签名证书可开 tlsInsecure）
+          const s = tls
+            ? tlsLib.connect({ host, port, rejectUnauthorized: !tlsInsecure })
+            : net.connect({ host, port });
           s.once("connect", () => resolve(s));
           s.once("error", reject);
         });
