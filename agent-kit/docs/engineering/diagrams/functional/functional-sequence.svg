@@ -1,107 +1,134 @@
-<svg xmlns="http://www.w3.org/2000/svg" id="fig-seq" viewBox="0 0 1160 500" role="img" aria-label="agent-kit 功能时序：从 SDK 提交运行到评测评审与事件输出的六步时序">
+<svg xmlns="http://www.w3.org/2000/svg" id="fig-seq" viewBox="0 0 1400 1120" role="img" aria-label="agent-kit 详细功能时序：SDK、控制通道、引擎、run_loop、插件与工具状态之间的消息">
   <defs>
-    <marker id="fig-seq-a-violet" markerWidth="9" markerHeight="8" refX="7" refY="4" orient="auto"><polygon points="0 0, 9 4, 0 8" fill="#7c3aed"></polygon></marker>
+    <marker id="fig-seq-a-blue" markerWidth="9" markerHeight="8" refX="7" refY="4" orient="auto"><polygon points="0 0, 9 4, 0 8" fill="#2563eb"></polygon></marker>
     <marker id="fig-seq-a-orange" markerWidth="9" markerHeight="8" refX="7" refY="4" orient="auto"><polygon points="0 0, 9 4, 0 8" fill="#f97316"></polygon></marker>
+    <marker id="fig-seq-a-violet" markerWidth="9" markerHeight="8" refX="7" refY="4" orient="auto"><polygon points="0 0, 9 4, 0 8" fill="#7c3aed"></polygon></marker>
     <filter id="fig-seq-shadow" x="-20%" y="-20%" width="140%" height="160%"><feDropShadow dx="0" dy="3" stdDeviation="6" flood-color="#0f172a" flood-opacity="0.12"></feDropShadow></filter>
     <style>
       #fig-seq text{font-family:"PingFang SC","HarmonyOS Sans SC","Microsoft YaHei",-apple-system,"Segoe UI",Arial,sans-serif}
       #fig-seq .f-title{font-size:30px;font-weight:700;fill:#111827}
       #fig-seq .f-subtitle{font-size:14px;font-weight:500;fill:#6b7280}
-      #fig-seq .f-section{font-size:13px;font-weight:700;fill:#2563eb;letter-spacing:1.2px}
+      #fig-seq .f-section{font-size:12px;font-weight:700;fill:#2563eb;letter-spacing:1.1px}
       #fig-seq .f-nt{font-size:15px;font-weight:700;fill:#111827}
       #fig-seq .f-ns{font-size:11px;font-weight:500;fill:#6b7280}
-      #fig-seq .f-num{font-size:15px;font-weight:700;fill:#ffffff}
       #fig-seq .f-al{font-size:11px;font-weight:600;fill:#6b7280}
+      #fig-seq .f-alt{font-size:11px;font-weight:700;fill:#f97316}
       #fig-seq .f-lg{font-size:12px;font-weight:500;fill:#6b7280}
       #fig-seq .f-fn{font-size:12px;font-weight:500;fill:#64748b}
     </style>
   </defs>
-  <rect width="1160" height="500" fill="#ffffff"></rect>
-  <text x="580" y="58" text-anchor="middle" class="f-title">功能时序：一次带工具调用的运行</text>
-  <text x="580" y="86" text-anchor="middle" class="f-subtitle">控制通道串行受理 · ReAct 循环 · 工具/委派 · 评测评审 · 事件与检查点</text>
-  <line x1="120" y1="104" x2="1040" y2="104" stroke="#e2e8f0" stroke-width="1"></line>
-  <text x="1040" y="150" text-anchor="end" class="f-al">时间 →</text>
+  <rect width="1400" height="1120" fill="#ffffff"></rect>
+  <text x="700" y="58" text-anchor="middle" class="f-title">功能时序（详细）：一次带工具调用与审批恢复的运行</text>
+  <text x="700" y="86" text-anchor="middle" class="f-subtitle">控制通道串行受理 · 引擎装配 · ReAct 循环 · 插件/工具调用 · 挂起恢复 · 门与事件</text>
+  <line x1="120" y1="104" x2="1280" y2="104" stroke="#e2e8f0" stroke-width="1"></line>
 
-  <!-- edges first -->
-  <path d="M 220,260 H 234" fill="none" stroke="#7c3aed" stroke-width="2.4" stroke-linecap="round" marker-end="url(#fig-seq-a-violet)"></path>
-  <path d="M 396,260 H 410" fill="none" stroke="#7c3aed" stroke-width="2.4" stroke-linecap="round" marker-end="url(#fig-seq-a-violet)"></path>
-  <path d="M 572,260 H 586" fill="none" stroke="#7c3aed" stroke-width="2.4" stroke-linecap="round" marker-end="url(#fig-seq-a-violet)"></path>
-  <path d="M 748,260 H 762" fill="none" stroke="#7c3aed" stroke-width="2.4" stroke-linecap="round" marker-end="url(#fig-seq-a-violet)"></path>
-  <path d="M 924,260 H 938" fill="none" stroke="#7c3aed" stroke-width="2.4" stroke-linecap="round" marker-end="url(#fig-seq-a-violet)"></path>
-  <path d="M 844,330 V 372 H 492 V 334" fill="none" stroke="#f97316" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#fig-seq-a-orange)"></path>
+  <!-- phase separators -->
+  <line x1="60" y1="330" x2="1340" y2="330" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4 4"></line>
+  <text x="64" y="326" class="f-section">① 握手 / 受理</text>
+  <line x1="60" y1="480" x2="1340" y2="480" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4 4"></line>
+  <text x="64" y="476" class="f-section">② 组装 / 预算</text>
+  <line x1="60" y1="720" x2="1340" y2="720" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4 4"></line>
+  <text x="64" y="716" class="f-section">③ 模型 / 工具</text>
+  <line x1="60" y1="880" x2="1340" y2="880" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4 4"></line>
+  <text x="64" y="876" class="f-section">④ 门 / 收尾</text>
 
-  <!-- cards -->
-  <g filter="url(#fig-seq-shadow)">
-    <rect x="62" y="190" width="156" height="140" rx="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.8"></rect>
-    <circle cx="90" cy="216" r="16" fill="#2563eb"></circle>
-    <text x="90" y="222" text-anchor="middle" class="f-num">1</text>
-    <text x="114" y="216" class="f-nt">提交 run</text>
-    <text x="78" y="252" class="f-ns">input / profile</text>
-    <text x="78" y="274" class="f-ns">session / roles</text>
-    <text x="78" y="296" class="f-ns">agent.run 帧</text>
-  </g>
-  <g filter="url(#fig-seq-shadow)">
-    <rect x="238" y="190" width="156" height="140" rx="10" fill="#eef0ff" stroke="#4f46e5" stroke-width="1.8"></rect>
-    <circle cx="266" cy="216" r="16" fill="#4f46e5"></circle>
-    <text x="266" y="222" text-anchor="middle" class="f-num">2</text>
-    <text x="290" y="216" class="f-nt">受理与装配</text>
-    <text x="254" y="252" class="f-ns">等插件到齐</text>
-    <text x="254" y="274" class="f-ns">Runtime 构建</text>
-    <text x="254" y="296" class="f-ns">draining 拒绝</text>
-  </g>
-  <g filter="url(#fig-seq-shadow)">
-    <rect x="414" y="190" width="156" height="140" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.8"></rect>
-    <circle cx="442" cy="216" r="16" fill="#7c3aed"></circle>
-    <text x="442" y="222" text-anchor="middle" class="f-num">3</text>
-    <text x="466" y="216" class="f-nt">组装上下文</text>
-    <text x="430" y="252" class="f-ns">notes → 压缩</text>
-    <text x="430" y="274" class="f-ns">归档 · 检查点</text>
-    <text x="430" y="296" class="f-ns">状态栏注入</text>
-  </g>
-  <g filter="url(#fig-seq-shadow)">
-    <rect x="590" y="190" width="156" height="140" rx="10" fill="#e6f6f3" stroke="#0d9488" stroke-width="1.8"></rect>
-    <circle cx="618" cy="216" r="16" fill="#0d9488"></circle>
-    <text x="618" y="222" text-anchor="middle" class="f-num">4</text>
-    <text x="642" y="216" class="f-nt">模型决策</text>
-    <text x="606" y="252" class="f-ns">complete(_stream)</text>
-    <text x="606" y="274" class="f-ns">文本 / tool_calls</text>
-    <text x="606" y="296" class="f-ns">llm_delta 推送</text>
-  </g>
-  <g filter="url(#fig-seq-shadow)">
-    <rect x="766" y="190" width="156" height="140" rx="10" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.8"></rect>
-    <circle cx="794" cy="216" r="16" fill="#4f46e5"></circle>
-    <text x="794" y="222" text-anchor="middle" class="f-num">5</text>
-    <text x="818" y="216" class="f-nt">工具 / 委派</text>
-    <text x="782" y="252" class="f-ns">权限 / 预算</text>
-    <text x="782" y="274" class="f-ns">沙箱 · delegate</text>
-    <text x="782" y="296" class="f-ns">审批 → 挂起</text>
-  </g>
-  <g filter="url(#fig-seq-shadow)">
-    <rect x="942" y="190" width="156" height="140" rx="10" fill="#f1f5f9" stroke="#475569" stroke-width="1.8"></rect>
-    <circle cx="970" cy="216" r="16" fill="#475569"></circle>
-    <text x="970" y="222" text-anchor="middle" class="f-num">6</text>
-    <text x="994" y="216" class="f-nt">门与输出</text>
-    <text x="958" y="252" class="f-ns">eval / review</text>
-    <text x="958" y="274" class="f-ns">answer / events</text>
-    <text x="958" y="296" class="f-ns">检查点 / audit</text>
-  </g>
+  <!-- lifelines -->
+  <line x1="180" y1="214" x2="180" y2="1030" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="5 6"></line>
+  <line x1="400" y1="214" x2="400" y2="1030" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="5 6"></line>
+  <line x1="620" y1="214" x2="620" y2="1030" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="5 6"></line>
+  <line x1="840" y1="214" x2="840" y2="1030" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="5 6"></line>
+  <line x1="1060" y1="214" x2="1060" y2="1030" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="5 6"></line>
+  <line x1="1280" y1="214" x2="1280" y2="1030" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="5 6"></line>
 
-  <!-- actor labels -->
-  <text x="70" y="172" class="f-section">SDK</text>
-  <text x="246" y="172" class="f-section">控制通道</text>
-  <text x="422" y="172" class="f-section">引擎</text>
-  <text x="598" y="172" class="f-section">插件 · LLM</text>
-  <text x="774" y="172" class="f-section">引擎 · 插件</text>
-  <text x="950" y="172" class="f-section">引擎 · 存储</text>
+  <!-- activation bars -->
+  <rect x="396" y="260" width="8" height="720" rx="4" fill="#4f46e5" opacity="0.10"></rect>
+  <rect x="836" y="412" width="8" height="568" rx="4" fill="#7c3aed" opacity="0.12"></rect>
+  <rect x="1056" y="520" width="8" height="32" rx="4" fill="#0d9488" opacity="0.18"></rect>
+  <rect x="1276" y="600" width="8" height="32" rx="4" fill="#334155" opacity="0.14"></rect>
 
-  <!-- loop label -->
-  <rect x="560" y="378" width="216" height="18" rx="5" fill="#ffffff" opacity="0.94"></rect>
-  <text x="668" y="392" text-anchor="middle" class="f-al">下一轮 ReAct：工具结果回到模型</text>
+  <!-- messages -->
+  <path d="M 180,260 H 396" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-blue)"></path>
+  <text x="288" y="252" text-anchor="middle" class="f-al">hello(token, role=control)</text>
+  <path d="M 400,292 H 616" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-blue)"></path>
+  <text x="508" y="284" text-anchor="middle" class="f-al">Runtime::build(manifest, 插件)</text>
+  <path d="M 400,316 H 184" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-blue)"></path>
+  <text x="292" y="308" text-anchor="middle" class="f-al">hello_ack(accepted)</text>
+
+  <path d="M 180,380 H 396" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-blue)"></path>
+  <text x="288" y="372" text-anchor="middle" class="f-al">agent.run(input, profile, session)</text>
+  <path d="M 400,412 H 836" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-blue)"></path>
+  <text x="618" y="404" text-anchor="middle" class="f-al">start(RunRequest) · 等插件到齐</text>
+  <path d="M 840,448 H 624" fill="none" stroke="#7c3aed" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-violet)"></path>
+  <text x="732" y="440" text-anchor="middle" class="f-al">check_step · assemble context</text>
+
+  <path d="M 840,520 H 1056" fill="none" stroke="#f97316" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-orange)"></path>
+  <text x="948" y="512" text-anchor="middle" class="f-al">llm.complete(messages, tools)</text>
+  <path d="M 1060,552 H 844" fill="none" stroke="#f97316" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-orange)"></path>
+  <text x="950" y="544" text-anchor="middle" class="f-al">assistant · llm_delta 事件</text>
+  <path d="M 840,600 H 1276" fill="none" stroke="#f97316" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-orange)"></path>
+  <text x="1058" y="592" text-anchor="middle" class="f-al">invoke · 权限/RBAC · 沙箱</text>
+  <path d="M 1280,632 H 844" fill="none" stroke="#f97316" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-orange)"></path>
+  <text x="1062" y="624" text-anchor="middle" class="f-al">ToolResult · 溢出转引用</text>
+  <path d="M 840,676 H 624" fill="none" stroke="#7c3aed" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-violet)"></path>
+  <text x="732" y="668" text-anchor="middle" class="f-al">save(state) · publish 事件</text>
+
+  <!-- alt box -->
+  <rect x="60" y="730" width="1300" height="130" rx="10" fill="none" stroke="#f97316" stroke-width="1.4" stroke-dasharray="6 5"></rect>
+  <text x="76" y="748" class="f-alt">alt · 审批挂起 / 恢复</text>
+  <path d="M 840,764 H 404" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-blue)"></path>
+  <text x="620" y="756" text-anchor="middle" class="f-al">RunSuspended(reason, resume_token)</text>
+  <path d="M 180,796 H 396" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-blue)"></path>
+  <text x="288" y="788" text-anchor="middle" class="f-al">resume(token, approve)</text>
+  <path d="M 400,828 H 836" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-blue)"></path>
+  <text x="618" y="820" text-anchor="middle" class="f-al">resume → drive(approved_call)</text>
+
+  <!-- gates / finish -->
+  <path d="M 840,900 H 624" fill="none" stroke="#7c3aed" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-violet)"></path>
+  <text x="732" y="892" text-anchor="middle" class="f-al">eval 门 → review 门</text>
+  <text x="732" y="908" text-anchor="middle" class="f-al">（critic 子运行复核）</text>
+  <path d="M 840,948 H 404" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-blue)"></path>
+  <text x="620" y="940" text-anchor="middle" class="f-al">run_finished(answer, events)</text>
+  <path d="M 400,980 H 184" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linecap="round" marker-end="url(#fig-seq-a-blue)"></path>
+  <text x="292" y="972" text-anchor="middle" class="f-al">response(status, answer, events)</text>
+
+  <!-- actors -->
+  <g filter="url(#fig-seq-shadow)">
+    <rect x="90" y="150" width="180" height="64" rx="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.8"></rect>
+    <text x="110" y="178" class="f-nt">SDK / CLI</text>
+    <text x="110" y="198" class="f-ns">入口进程 · 应用</text>
+  </g>
+  <g filter="url(#fig-seq-shadow)">
+    <rect x="310" y="150" width="180" height="64" rx="10" fill="#eef0ff" stroke="#4f46e5" stroke-width="1.8"></rect>
+    <text x="330" y="178" class="f-nt">控制通道</text>
+    <text x="330" y="198" class="f-ns">supervisor · 串行</text>
+  </g>
+  <g filter="url(#fig-seq-shadow)">
+    <rect x="530" y="150" width="180" height="64" rx="10" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.8"></rect>
+    <text x="550" y="178" class="f-nt">引擎装配</text>
+    <text x="550" y="198" class="f-ns">manifest · slots · state</text>
+  </g>
+  <g filter="url(#fig-seq-shadow)">
+    <rect x="750" y="150" width="180" height="64" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.8"></rect>
+    <text x="770" y="178" class="f-nt">run_loop</text>
+    <text x="770" y="198" class="f-ns">ReAct · 预算 · 门</text>
+  </g>
+  <g filter="url(#fig-seq-shadow)">
+    <rect x="970" y="150" width="180" height="64" rx="10" fill="#e6f6f3" stroke="#0d9488" stroke-width="1.8"></rect>
+    <text x="990" y="178" class="f-nt">插件 / LLM</text>
+    <text x="990" y="198" class="f-ns">11 槽位 SPI</text>
+  </g>
+  <g filter="url(#fig-seq-shadow)">
+    <rect x="1190" y="150" width="180" height="64" rx="10" fill="#f8fafc" stroke="#334155" stroke-width="1.8"></rect>
+    <text x="1210" y="178" class="f-nt">工具 / 状态</text>
+    <text x="1210" y="198" class="f-ns">工具 · 检查点 · 事件</text>
+  </g>
 
   <!-- legend -->
-  <line x1="62" y1="438" x2="92" y2="438" stroke="#7c3aed" stroke-width="2.4" stroke-linecap="round"></line>
-  <text x="100" y="442" class="f-lg">步骤推进</text>
-  <line x1="196" y1="438" x2="226" y2="438" stroke="#f97316" stroke-width="2.4" stroke-linecap="round"></line>
-  <text x="234" y="442" class="f-lg">ReAct 回环</text>
-  <text x="62" y="478" class="f-fn">图 2 · 功能时序 · 控制通道串行受理；工具结果驱动下一轮模型调用；评测/评审门通过后发事件并落检查点</text>
+  <line x1="60" y1="1052" x2="90" y2="1052" stroke="#2563eb" stroke-width="2.4" stroke-linecap="round"></line>
+  <text x="98" y="1056" class="f-lg">控制 / 入口</text>
+  <line x1="220" y1="1052" x2="250" y2="1052" stroke="#f97316" stroke-width="2.4" stroke-linecap="round"></line>
+  <text x="258" y="1056" class="f-lg">插件 / 工具</text>
+  <line x1="380" y1="1052" x2="410" y2="1052" stroke="#7c3aed" stroke-width="2.4" stroke-linecap="round"></line>
+  <text x="418" y="1056" class="f-lg">引擎 / 状态</text>
+  <text x="60" y="1090" class="f-fn">图 2 · 功能时序 · 每步迁移 save(state)；事件以 event 帧实时推送；审批 Ask 挂起并由 resume 继续；大结果溢盘后历史留引用</text>
 </svg>
