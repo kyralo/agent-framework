@@ -1,7 +1,8 @@
 //! 状态归引擎：运行状态、检查点、会话草稿区都由引擎持有，持久化后端（`StateStore`）可替换。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -23,6 +24,10 @@ pub fn new_id(prefix: &str) -> String {
 }
 
 /// RunStatus → run_index 状态串（与事件订阅侧写入的取值一致）。
+fn poisoned_idx() -> AgentError {
+    AgentError::Storage("state manager index map poisoned".to_string())
+}
+
 fn status_str(s: &crate::contracts::RunStatus) -> &'static str {
     use crate::contracts::RunStatus::*;
     match s {
@@ -37,12 +42,15 @@ pub struct StateManager {
     store: Arc<dyn StateStore>,
     /// sqlite 后端时的直引(GC 等需要后端特定能力;其他后端 None)。
     sqlite: Option<Arc<crate::defaults::SqliteStateStore>>,
+    /// run_index 去重：上次写入的 (steps, status)——同一步内多次游标迁移
+    /// 产生的检查点共享同一 (steps,status)，跳过重复写。
+    last_index: Mutex<HashMap<String, (u32, &'static str)>>,
 }
 
 impl StateManager {
     /// sqlite 直引版构造(装配侧已知后端时用,避免 downcast)。
     pub fn with_sqlite(store: Arc<dyn StateStore>, sqlite: Option<Arc<crate::defaults::SqliteStateStore>>) -> Self {
-        StateManager { store, sqlite }
+        StateManager { store, sqlite, last_index: Mutex::new(HashMap::new()) }
     }
 
     pub fn new(store: Arc<dyn StateStore>) -> Self {
@@ -52,7 +60,7 @@ impl StateManager {
             .as_any()
             .and_then(|a| a.downcast_ref::<Arc<crate::defaults::SqliteStateStore>>())
             .cloned();
-        StateManager { store, sqlite }
+        StateManager { store, sqlite, last_index: Mutex::new(HashMap::new()) }
     }
 
     /// sqlite 后端直引(GC 扫引用);其他后端 None。
@@ -77,14 +85,22 @@ impl StateManager {
                     crate::elog!("[state] WARNING: blob journal write failed: {e} — GC 将保守跳过删除");
                 }
             }
-            // run_index 镜像：状态/步数随检查点同步（inspect --session 全后端可用）。
-            let _ = sql.upsert_run_index(
-                &state.run_id,
-                &state.session_id,
-                &state.profile,
-                status_str(&state.status),
-                Some(state.steps),
-            );
+            // run_index 镜像：状态/步数随检查点同步（inspect --session 全后端可用）；
+            // 同一步内的多次迁移 (steps,status) 不变——去重跳过重复写。
+            let index_key = (state.steps, status_str(&state.status));
+            let changed = {
+                let mut last = self.last_index.lock().map_err(|_| poisoned_idx())?;
+                last.insert(state.run_id.clone(), index_key) != Some(index_key)
+            };
+            if changed {
+                let _ = sql.upsert_run_index(
+                    &state.run_id,
+                    &state.session_id,
+                    &state.profile,
+                    status_str(&state.status),
+                    Some(state.steps),
+                );
+            }
         }
         res
     }

@@ -40,8 +40,19 @@ fn connect(addr: SocketAddr, hello: Value) -> (TcpStream, Value) {
     (s, ack.payload)
 }
 
-fn serve(mut s: TcpStream) {
+fn serve(s: TcpStream) {
+    serve_flagged(s, None)
+}
+
+/// `cancelled`：收到 Cancel 帧时置位（超时/取消语义的确定性断言依据）。
+fn serve_flagged(mut s: TcpStream, cancelled: Option<Arc<AtomicBool>>) {
     while let Ok(Some(req)) = read_frame(&mut s) {
+        if req.kind == Kind::Cancel {
+            if let Some(f) = &cancelled {
+                f.store(true, Ordering::SeqCst);
+            }
+            continue;
+        }
         let payload = match req.slot.as_str() {
             "llm" => {
                 let msgs = req.payload["messages"].as_array().unwrap();
@@ -74,9 +85,9 @@ fn serve(mut s: TcpStream) {
             }
             "tools" => match req.payload["name"].as_str().unwrap_or("") {
                 "slow" => {
-                    // 1200ms：与 800ms 测试预算之间留足判别间隔——并行负载下
-                    // 调度抖动（数百 ms）不会把正确行为误判成"等插件睡醒"
-                    thread::sleep(StdDuration::from_millis(1200));
+                    // 3000ms：与 sanity 上限 2500ms 拉开判别间隔——等待插件睡醒
+                    // 必然失败；正确路径在 100ms 超时，时序只兜"没挂死"
+                    thread::sleep(StdDuration::from_millis(3000));
                     json!({ "content": "too late", "is_error": false })
                 }
                 "keyed" => json!({ "content": req.payload["idempotency_key"].as_str().unwrap_or("MISSING"), "is_error": false }),
@@ -93,6 +104,7 @@ fn serve(mut s: TcpStream) {
 
 fn hello_all() -> Value {
     json!({ "protocol": 1, "plugin": "fake", "version": "0",
+            "capabilities": { "cancel": true },
             "implements": [
               { "slot": "llm", "mode": "replace" },
               { "slot": "tools", "mode": "add",
@@ -161,9 +173,25 @@ fn missing_required_plugin_fails_startup() {
 
 #[test]
 fn a_remote_tool_that_exceeds_its_timeout_becomes_an_error_result() {
+    // 确定性断言（不依赖墙钟预算）：内核 100ms 超时后 (a) 结果含 "timed out"，
+    // (b) cancel 帧送达插件（handler 锁存等 cancel，收到才返回——单线程 serve
+    // 会在处理器里睡眠导致 cancel 帧迟到，故用多路复用的 serve_threaded），
+    // (c) 运行继续到下一轮模型。墙钟只留 sanity 上限（并行抖动不影响判定）。
     let (manifest, server) = start();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let flag_in_plugin = cancelled.clone();
+    let watch = cancelled.clone();
     let (stream, _) = connect(server.local_addr(), hello_all());
-    thread::spawn(move || serve(stream));
+    thread::spawn(move || {
+        serve_threaded(stream, flag_in_plugin, Arc::new(move |_req: &Envelope| {
+            // 长任务：等 cancel 帧把取消标志置位再返回（最多 5s，避免测试卡死）
+            let deadline = Instant::now() + StdDuration::from_secs(5);
+            while !watch.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(StdDuration::from_millis(5));
+            }
+            (vec![], json!({ "content": "woke up after cancel", "is_error": false }))
+        }))
+    });
     server.wait_for(&["fake".to_string()], Duration::from_secs(2));
     let mut rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
     rt.llm = Script::new(vec![
@@ -173,12 +201,15 @@ fn a_remote_tool_that_exceeds_its_timeout_becomes_an_error_result() {
 
     let started = std::time::Instant::now();
     let st = rt.run("go").unwrap();
-    // 预算 800ms << 插件睡眠 1200ms：等插件睡醒必然失败；正确路径 ~110-200ms
-    //（并行负载抖动数百 ms 仍留一倍余量）
-    assert!(started.elapsed() < StdDuration::from_millis(800), "应在 100ms 超时后放弃等待，而不是等插件睡醒");
+    assert!(started.elapsed() < StdDuration::from_millis(2500), "sanity：运行不应挂死");
     assert_eq!(st.answer.as_deref(), Some("moved on"));
     let tool_msg = st.messages.iter().find(|m| m.tool_call_id.as_deref() == Some("t1")).unwrap();
     assert!(tool_msg.content.contains("timed out"), "{}", tool_msg.content);
+    for _ in 0..100 {
+        if cancelled.load(Ordering::SeqCst) { break; }
+        thread::sleep(StdDuration::from_millis(10));
+    }
+    assert!(cancelled.load(Ordering::SeqCst), "内核超时后应向声明 cancel 能力的插件发取消帧");
 }
 
 #[test]

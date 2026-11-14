@@ -48,7 +48,7 @@ Python wheel:`pip install agent-kit`(内嵌基座二进制,无需 Rust 工具链
 
 统一事件实时推送(`event` 帧)到控制连接,同时随 run 响应返回完整集合(15 种):`run_started/llm_delta/llm_responded/llm_usage/context_compressed/todo_updated/review_looped/eval_completed/delegate_started/tool_started/tool_finished/run_suspended/run_resumed/run_finished/run_failed`。
 
-事件流/run_index 持久化在本地 sqlite(`AGENT_KIT_STATE_DIR/agent-kit.db`,任何检查点后端都可用),保留期 `AGENT_KIT_EVENT_RETENTION_DAYS`(缺省 30 天);run_index 由每次检查点同步(状态/步数准确),`inspect --session` 在检查点不在本地时回退 run_index。审计日志 `AGENT_KIT_AUDIT_LOG`(治理事件 JSONL 落盘 + 大小滚动,`AGENT_KIT_AUDIT_MAX_BYTES` 缺省 16MiB)。
+事件流/run_index 持久化在本地 sqlite(`AGENT_KIT_STATE_DIR/agent-kit.db`,任何检查点后端都可用;经有界异步队列落盘,进程被强杀时最多丢尾部事件),保留期 `AGENT_KIT_EVENT_RETENTION_DAYS`(缺省 30 天);run_index 由每次检查点同步(状态/步数准确),`inspect --session` 在检查点不在本地时回退 run_index。审计日志 `AGENT_KIT_AUDIT_LOG`(治理事件 JSONL 落盘 + 大小滚动,`AGENT_KIT_AUDIT_MAX_BYTES` 缺省 16MiB)。
 
 ### 日志
 

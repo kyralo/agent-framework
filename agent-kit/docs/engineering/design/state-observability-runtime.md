@@ -16,6 +16,7 @@
 
 - 工具结果超 `limits.result_ref_bytes`（缺省 64 KiB）→ 写入 `AGENT_KIT_STATE_DIR/blobs/`（缺省 `./.agent-kit-state`），历史留 `ResultRef` 摘要。
 - `read_reference` 内置工具按 id 读全文。
+- **事件持久化**：发布线程零磁盘 IO——事件经**有界异步队列**（4096）交给写线程落盘；进程被强杀时最多丢失队列尾部事件（回放/归因尽力而为）。run_index 由每次检查点同步（(steps,status) 去重）与生命周期事件共同维护。
 - **GC**：后台线程周期执行（`AGENT_KIT_BLOB_GC_INTERVAL_SECS`，缺省 1h），纯 journal + TTL 判定——`StateManager::save` 每次把当前引用刷进本地 blob_refs 表（全后端接线），GC 保留未过 TTL 的引用、删除其余；**空日志保护**：journal 为空时跳过删除（日志库被误删时绝不误清溢盘）。事件日志保留期 `AGENT_KIT_EVENT_RETENTION_DAYS`（缺省 30 天）。
 
 ## EventBus（events.rs）

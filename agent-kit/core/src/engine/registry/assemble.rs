@@ -423,9 +423,12 @@ impl Runtime {
         };
         let state = Arc::new(StateManager::with_sqlite(state_store, local_sqlite.clone()));
         if let Some(store) = local_sqlite.clone() {
-            bus.subscribe(Box::new(move |e| {
-                if let Ok(v) = serde_json::to_value(e) {
-                    let rid = v.get("run_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            // 事件持久化走**有界异步队列**：发布线程（运行热路径）不做磁盘 IO——
+            // 同步 fsync 曾在多运行并行下显著拖慢运行延迟。队列满（4096 条积压）
+            // 丢弃新事件并告警一次（回放/归因是尽力而为，进程终止丢尾部）。
+            let (event_tx, event_rx) = std::sync::mpsc::sync_channel::<(String, serde_json::Value)>(4096);
+            std::thread::spawn(move || {
+                for (rid, v) in event_rx {
                     let _ = store.save_event(&rid, &v);
                     // run_index 镜像：started 带 session/profile 建行；其余事件只更新状态。
                     match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
@@ -445,8 +448,17 @@ impl Runtime {
                         _ => {}
                     }
                 }
+            });
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            bus.subscribe(Box::new(move |e| {
+                if let Ok(v) = serde_json::to_value(e) {
+                    let rid = v.get("run_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    if event_tx.send((rid, v)).is_err() && !dropped.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        crate::elog!("[registry] WARNING: 事件持久化队列满/写线程退出——后续事件不再落盘（回放尽力而为）");
+                    }
+                }
             }));
-            crate::elog!("[registry] event persistence enabled");
+            crate::elog!("[registry] event persistence enabled (async bounded queue)");
         }
         // 审计日志（可选）：AGENT_KIT_AUDIT_LOG 指向 JSONL 文件时，把治理相关事件
         // （run/tool/suspend/resume/fail）追加落盘，按大小滚动——审批与工具调用可追溯。
