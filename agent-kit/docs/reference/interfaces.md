@@ -181,6 +181,7 @@ pub trait StateStore: Send + Sync {
 - **内置 `in_memory`**：进程内，只保留每个运行的最新检查点；重启即丢失（默认）。
 - **内置 `file`**：**消息级增量追加**——消息按 (run, 下标) 在 `messages.jsonl` 只写一次，每次迁移在 `runs.jsonl` 追加一条轻量状态行（引用消息而非内联），每步写入量 O(新增消息) 而非 O(全部历史)；加载时重放日志重建。草稿区每会话一个 JSON 文件；基座重启后仍能 load/resume。
 - **内置 `sqlite`**：SQLite（WAL + 事务）持久化；事件总线逐事件落盘（`attribute`/`inspect` 的数据源）、blob GC 扫活跃引用；装配时保留直引供后端特定能力使用。
+- **扩展示例 `PostgreSQL`**：JSONB 整值覆盖写（检查点/草稿区），见 [pg-state-store 指南](../guides/pg-state-store.md)——内核零改动零依赖，事件日志/run_index 仍在内核侧本地 sqlite。
 
 ## foundation.sandbox — `Sandbox`
 

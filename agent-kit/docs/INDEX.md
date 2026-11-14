@@ -93,6 +93,7 @@ docs/
 |---|---|
 | `README.md` | 项目门面(概览+快速链接) |
 | `TODO_PLAN.md` | 工业落地路线图(Phase 0-3 + 已完成基线) |
+| [pg-state-store](guides/pg-state-store.md) | PostgreSQL StateStore 扩展示例（外挂数据库） |
 | `QUICKSTART.md` / `INTEGRATION.md` | 根目录便捷副本(内容同 docs/,以 docs/ 为准) |
 | `agent-kit-design.html` | 设计要点可视化(决策/架构/四范式/性能/路线) |
 | `agent-kit-flows.html` | 10 个用户流程图 |

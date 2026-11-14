@@ -206,7 +206,7 @@
 |---|---|
 | SQLite checkpointer | ✅ |
 | blob GC 周期回收（journal + TTL 全后端接线 + 空日志保护） | ✅ |
-| PostgreSQL checkpointer | ⬜ |
+| PostgreSQL checkpointer | ✅ | 经 state_store **扩展示例**落地（`sdk-python/examples/pg_state_store.py`，JSONB 整值覆盖写；非内核内置，内核零 PG 依赖） |
 | 检查点版本化 | ✅ | `state_version` 字段；高于引擎版本的检查点明确拒绝加载 |
 
 ### P2-3 可靠性

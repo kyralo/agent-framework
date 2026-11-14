@@ -1,0 +1,16 @@
+{
+  "manifest_version": 1,
+  "protocol_version": 1,
+  "limits": { "total_steps": 8, "max_depth": 1 },
+  "profiles": {
+    "default": { "system_prompt": "be brief", "max_steps": 4 }
+  },
+  "layers": {
+    "capability": {
+      "llm": { "extensions": [ { "plugin": "pg-store", "mode": "replace", "required": true } ] }
+    },
+    "foundation": {
+      "state_store": { "extensions": [ { "plugin": "pg-store", "mode": "replace", "required": true } ] }
+    }
+  }
+}
