@@ -257,19 +257,6 @@ impl SqliteStateStore {
         })
     }
 
-    /// 只更新 run_index 状态（挂起/恢复/结束事件不带 session/profile 字段）。
-    pub fn update_run_index_status(&self, run_id: &str, status: &str) -> Result<()> {
-        on_locked(|| {
-            let conn = self.conn.lock().map_err(|_| poisoned())?;
-            conn.execute(
-                "UPDATE run_index SET status = ?, updated_at = datetime('now') WHERE run_id = ?",
-                params![status, run_id],
-            )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
-            Ok(())
-        })
-    }
-
     /// 按会话列 run_index（steps 未知时为 None——事件流不携带步数）。
     pub fn list_indexed_runs(&self, session_id: &str) -> Result<Vec<(String, String, Option<u32>)>> {
         let conn = self.conn.lock().map_err(|_| poisoned())?;
@@ -516,7 +503,8 @@ mod run_index_tests {
         let store = SqliteStateStore::new(dir.join("log.db")).unwrap();
 
         store.upsert_run_index("r-1", "s-1", "default", "running", None).unwrap();
-        store.update_run_index_status("r-1", "finished").unwrap();
+        // 检查点保存是 run_index 的权威更新方式（R17.1 起事件线程不再写状态）
+        store.upsert_run_index("r-1", "s-1", "default", "finished", None).unwrap();
         let rows = store.list_indexed_runs("s-1").unwrap();
         assert_eq!(rows, vec![("r-1".into(), "finished".into(), None)]);
 
