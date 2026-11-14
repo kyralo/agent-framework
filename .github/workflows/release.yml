@@ -65,7 +65,11 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          files: dist/*
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sig.bundle
+            dist/*-sbom.cdx.json
 
   image:
     runs-on: ubuntu-latest
