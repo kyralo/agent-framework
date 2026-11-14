@@ -50,7 +50,7 @@
 | 功能 | 状态 | 入口 | 深入文档 |
 |---|---|---|---|
 | 用户记忆（混合存储 + 记忆工具挂钩） | ✅ | `AGENT_KIT_MEMORY=on` | [memory-and-rag](../guides/memory-and-rag.md) |
-| 会话内检索知识库（中文分块） | ✅ | `AGENT_KIT_RAG=on` → `retrieval_add` / `retrieval_search` | [memory-and-rag](../guides/memory-and-rag.md) |
+| 会话内检索知识库（中文分块；BM25 + TF-IDF RRF 混合排序） | ✅ | `AGENT_KIT_RAG=on` → `retrieval_add` / `retrieval_search` | [memory-and-rag](../guides/memory-and-rag.md) |
 | 经验沉淀（非平凡成功 run 自动存 experience 标签） | ✅ | memory 槽位或 `AGENT_KIT_MEMORY=on`（否则落会话草稿区） | [memory-and-rag](../guides/memory-and-rag.md) |
 
 ## 5. 上下文工程

@@ -95,11 +95,11 @@ retrieval_add(content, source)                    写(需审批)
             → 逐词 INSERT terms(doc_id, term, tf)
 
 retrieval_search(query, top_k)                    读
-  ├─ query TF 向量化 → query_tfidf = tf × ln(1 + N/(1+df[term]))    ← IDF 用全局文档频率
-  ├─ SQL 取包含任一 query 词的候选文档(IN 子句 + GROUP BY doc_id)
-  ├─ 逐候选:读全向量 terms → doc_tfidf(同公式) → cosine(query_tfidf, doc_tfidf)
-  │            = Σ(q·d) / (|q|·|d|),任一为零直接 0
-  └─ score>0.01 过滤 → 按分数降序 → top_k → "[i] (score=0.87, source=rust-intro)\n正文"
+  ├─ query 原始词频 + SQL 取包含任一 query 词的候选文档(IN 子句 + GROUP BY doc_id)
+  ├─ 路 1:TF-IDF 余弦(query_tfidf × doc_tfidf;score>0.01)
+  ├─ 路 2:Okapi BM25(k1=1.2, b=0.75;idf≤0 的停用词级常见词跳过)
+  ├─ RRF 融合(k=60):fused = Σ 1/(k+rank_路)——缺席路只计单路贡献
+  └─ 按融合分降序 → top_k → "[i] (score=…, source=rust-intro)\n正文"
 ```
 
 **智能体化 RAG**(§3.3.4):检索是工具而非前置管道——模型"思考→行动(搜)→观察(不够?)→换词再搜→交叉验证→作答",这个循环由 ReAct 状态机天然承载,零额外机制。

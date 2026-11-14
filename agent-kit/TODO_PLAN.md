@@ -9,7 +9,7 @@
 
 | 目标 | 数量 | 命令 |
 |---|---|---|
-| Rust | 280 个 `#[test]`（src 126 + tests 149 + bench 5；其中 5 个 bench 默认 ignored，实跑 275 with test-tls；默认 features 少 tls_it 3 个 + 钩子 1 个用例） | `cd core && cargo test --all-features --features test-tls` |
+| Rust | 285 个 `#[test]`（src 127 + tests 153 + bench 5；其中 5 个 bench 默认 ignored，实跑 280 with test-tls；默认 features 少 tls_it 3 个 + 钩子 1 个用例） | `cd core && cargo test --all-features --features test-tls` |
 | Python SDK | 26 | `cd sdk-python && python -m unittest discover -s tests` |
 | TypeScript SDK | 25 | `cd sdk-typescript && npm test` |
 | Java SDK | 35 | `cd sdk-java && mvn test` |
@@ -142,9 +142,9 @@
 ### P2-J 混合检索（§3.2.4）
 | 任务 | 状态 | 说明 |
 |---|---|---|
-| BM25 稀疏检索（替代 TF-IDF） | ⬜ | 更好的关键词匹配 |
-| 接 embeddings API（OpenAI/本地模型） | ⬜ | 稠密侧 |
-| RRF（Reciprocal Rank Fusion）融合排序 | ⬜ | 两全其美 |
+| BM25 稀疏检索（替代 TF-IDF 打分） | ✅ | Okapi BM25（k1=1.2, b=0.75）与 TF-IDF 余弦并行打分 |
+| RRF（Reciprocal Rank Fusion）融合排序 | ✅ | k=60 名次融合（缺席路文档只计单路贡献） |
+| 接 embeddings API（OpenAI/本地模型） | ⬜ | 稠密侧——留扩展接口 |
 
 ---
 

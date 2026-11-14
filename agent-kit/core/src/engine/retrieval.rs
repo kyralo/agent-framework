@@ -69,17 +69,15 @@ fn tokenize(text: &str) -> Vec<String> {
     out
 }
 
+/// 词项 → 原始词频（**不归一化**）：TF-IDF 余弦对向量尺度不敏感（排序不变），
+/// 而 BM25 需要原始 tf 与文档长度（Σtf）——两者共用同一向量。
 fn tf_vector(text: &str) -> Vector {
     let tokens = tokenize(text);
-    if tokens.is_empty() {
-        return Vector::new();
-    }
     let mut counts: HashMap<String, f64> = HashMap::new();
     for t in &tokens {
         *counts.entry(t.clone()).or_insert(0.0) += 1.0;
     }
-    let total = tokens.len() as f64;
-    counts.into_iter().map(|(k, v)| (k, v / total)).collect()
+    counts
 }
 
 fn cosine(a: &Vector, b: &Vector) -> f64 {
@@ -176,6 +174,8 @@ pub struct RetrievalStore {
     /// 文档频率（缓存，用于 IDF 计算）。
     df: Mutex<HashMap<String, f64>>,
     doc_count: Mutex<f64>,
+    /// 平均文档长度（Σtf / doc_count，BM25 的 b 归一化项）。
+    avgdl: Mutex<f64>,
 }
 
 impl RetrievalStore {
@@ -209,6 +209,7 @@ impl RetrievalStore {
             conn: Mutex::new(conn),
             df: Mutex::new(HashMap::new()),
             doc_count: Mutex::new(0.0),
+            avgdl: Mutex::new(0.0),
         };
         store.rebuild_stats()?;
         Ok(store)
@@ -238,6 +239,16 @@ impl RetrievalStore {
             df.insert(term, count);
         }
         *self.df.lock().map_err(|e| AgentError::Storage(e.to_string()))? = df;
+
+        // 平均文档长度（原始词频求和 / 文档数）——BM25 的长度归一化基准
+        let avgdl: f64 = conn
+            .query_row(
+                "SELECT COALESCE(AVG(s), 0) FROM (SELECT doc_id, SUM(tf) AS s FROM terms GROUP BY doc_id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0.0);
+        *self.avgdl.lock().map_err(|e| AgentError::Storage(e.to_string()))? = avgdl;
         Ok(())
     }
 
@@ -322,32 +333,90 @@ impl RetrievalStore {
             candidates.push((id, content, source));
         }
 
-        let mut scored: Vec<(String, String, f64)> = vec![];
-        for (doc_id, content, source) in candidates {
-            // 读取该文档的完整向量
-            let mut doc_vec = Vector::new();
+        // 混合检索：TF-IDF 余弦（语义权重）+ Okapi BM25（稀有词与长度归一化）
+        // 两路各自排名，经 RRF（Reciprocal Rank Fusion, k=60）融合——
+        // 单一信号的盲区互补：余弦对长文档偏置敏感，BM25 对稀有词更锐。
+        const BM25_K1: f64 = 1.2;
+        const BM25_B: f64 = 0.75;
+        const RRF_K: f64 = 60.0;
+        const COSINE_MIN: f64 = 0.01;
+        let avgdl = *self.avgdl.lock().map_err(|e| AgentError::Storage(e.to_string()))?;
+
+        // 每个候选文档：原始词频（tf）→ 文档长度 dl / TF-IDF 向量 / BM25 分
+        struct Candidate {
+            doc_id: i64,
+            source: String,
+            content: String,
+            cosine: f64,
+            bm25: f64,
+        }
+        let mut scored_docs: Vec<Candidate> = Vec::new();
+        for (doc_id, content, source) in candidates.into_iter() {
             let mut stmt2 = conn
                 .prepare("SELECT term, tf FROM terms WHERE doc_id = ?")
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
-            let term_rows = stmt2
+            let raw_rows = stmt2
                 .query_map(params![doc_id], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
                 })
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
-            for tr in term_rows {
-                let (term, tf) = tr.map_err(|e| AgentError::Storage(e.to_string()))?;
-                let idf = (1.0 + n_docs / (1.0 + df.get(&term).copied().unwrap_or(0.0))).ln();
-                doc_vec.insert(term, tf * idf);
+            let raw: Vec<(String, f64)> = raw_rows.filter_map(|r| r.ok()).collect();
+            let dl: f64 = raw.iter().map(|(_, tf)| tf).sum();
+
+            // TF-IDF 向量（tf·idf）与余弦
+            let mut doc_tfidf = Vector::new();
+            for (term, tf) in &raw {
+                let idf = (1.0 + n_docs / (1.0 + df.get(term).copied().unwrap_or(0.0))).ln();
+                doc_tfidf.insert(term.clone(), tf * idf);
             }
-            let score = cosine(&query_tfidf, &doc_vec);
-            if score > 0.01 {
-                scored.push((source, content, score));
+            let cosine = cosine(&query_tfidf, &doc_tfidf);
+
+            // Okapi BM25：Σ idf(q)·tf·(k1+1) / (tf + k1·(1-b+b·dl/avgdl))
+            let norm = if avgdl > 0.0 { dl / avgdl } else { 1.0 };
+            let mut bm25 = 0.0;
+            for (term, tf) in &raw {
+                let Some(qtf) = query_vec.get(term) else { continue };
+                let df_q = df.get(term).copied().unwrap_or(0.0);
+                let idf = (1.0 + (n_docs - df_q + 0.5) / (df_q + 0.5)).ln();
+                if idf <= 0.0 {
+                    continue; // 停用词级常见词对 BM25 无贡献
+                }
+                bm25 += idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * norm)) * qtf;
+            }
+
+            if cosine > COSINE_MIN || bm25 > 0.0 {
+                scored_docs.push(Candidate { doc_id, source, content, cosine, bm25 });
             }
         }
 
-        scored.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(top_k);
-        Ok(scored)
+        // 两路各自排名（1 起），RRF 融合：fused(d) = Σ 1/(k + rank_signal(d))
+        let mut by_cosine: Vec<&Candidate> = scored_docs.iter().filter(|c| c.cosine > COSINE_MIN).collect();
+        by_cosine.sort_by(|a, b| b.cosine.partial_cmp(&a.cosine).unwrap_or(std::cmp::Ordering::Equal));
+        let mut by_bm25: Vec<&Candidate> = scored_docs.iter().filter(|c| c.bm25 > 0.0).collect();
+        by_bm25.sort_by(|a, b| b.bm25.partial_cmp(&a.bm25).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut rank_cosine: HashMap<i64, usize> = HashMap::new();
+        for (i, c) in by_cosine.iter().enumerate() {
+            rank_cosine.insert(c.doc_id, i + 1);
+        }
+        let mut rank_bm25: HashMap<i64, usize> = HashMap::new();
+        for (i, c) in by_bm25.iter().enumerate() {
+            rank_bm25.insert(c.doc_id, i + 1);
+        }
+
+        let mut fused: Vec<(String, String, f64)> = scored_docs
+            .into_iter()
+            .map(|c| {
+                let s = 1.0 / (RRF_K + rank_cosine.get(&c.doc_id).copied().unwrap_or(usize::MAX) as f64)
+                    + 1.0 / (RRF_K + rank_bm25.get(&c.doc_id).copied().unwrap_or(usize::MAX) as f64);
+                // 只出现在单路的文档：单路贡献（缺席路按 rank=MAX 即 ~1/60 上限之下，
+                // 实际为 0——用 unwrap_or(MAX) 会给 1/(60+MAX)≈0，正确表示缺席）
+                (c.source, c.content, s)
+            })
+            .collect();
+        fused.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        fused.truncate(top_k);
+        Ok(fused)
     }
 }
 
@@ -486,6 +555,31 @@ mod tests {
             "top result should be about Rust: {:?}",
             results.iter().map(|r| r.1.chars().take(20).collect::<String>()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn hybrid_bm25_rescues_rare_term_in_long_document() {
+        // 混合检索的动机：TF-IDF 余弦带长度归一化偏置——长文档里出现一次稀有词
+        // 会被稀释；BM25 的 idf + 长度归一化把它拉回首位。
+        let dir = std::env::temp_dir().join(format!(
+            "bm25-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() % 1_000_000
+        ));
+        let s = RetrievalStore::new(dir.join("r.db")).unwrap();
+        // 稀有词"熔断器"只出现在长文档 A；短文档 B 与查询共享大量常见词但无稀有词
+        let long_a = format!("{} 熔断器 阈值 配置", "常见系统设计内容 ".repeat(60));
+        let short_b = "常见系统设计内容 常见系统设计内容".repeat(3);
+        s.add(&long_a, "doc-A-long-rare").unwrap();
+        s.add(&short_b, "doc-B-short-common").unwrap();
+        let results = s.search("熔断器", 2).unwrap();
+        assert!(!results.is_empty());
+        assert!(
+            results[0].1.contains("熔断器"),
+            "含稀有词的长文档应排第一（BM25 idf 拉回）: {:?}",
+            results.iter().map(|r| r.0.as_str()).collect::<Vec<_>>()
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
