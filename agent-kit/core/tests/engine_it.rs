@@ -2608,3 +2608,172 @@ fn restart_with_file_backend_keeps_spilled_references_readable_after_gc() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn budget_reclaim_takes_unused_steps_back_to_parent() {
+    // 预算回收（budget_grant 的逆操作）：父从异步子的**未使用**预算取回步数。
+    // 授权与授予一致（仅父）；实际取回 = min(请求额, 子剩余)；已消耗不可追回；
+    // 子已结束仍可回收（闲置剩余是可取回资源——与授予要求 running 相反）。
+    let _serial = ASYNC_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut rt = builtin("");
+
+    let parent_budget = Arc::new(agent_kit::engine::guard::Budget::new(5, 0));
+    let child_budget = Arc::new(parent_budget.fork_detached(3));
+    rt.async_delegates.start_handle("sub", "s-1", child_budget.clone(), "r-parent");
+    rt.run_registry.register(agent_kit::engine::run_loop::RunInfo {
+        run_id: "r-parent".into(),
+        profile: "default".into(),
+        depth: 0,
+        parent_run_id: None,
+        session_id: "s-1".into(),
+        status: "running".into(),
+        steps: 0,
+        started_at_ms: 0,
+        budget: Some(parent_budget.clone()),
+    });
+
+    // 子消耗 1 步（剩余 3→2）——已消耗部分不可回收
+    child_budget.spend_step();
+
+    let ctx = CallCtx { session_id: "s-1".into(), run_id: "r-parent".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let tool = rt.tools.get("budget_reclaim").expect("budget_reclaim 已注册");
+    let r = tool.invoke(&ctx, &json!({"handle": "d-1", "steps": 5})).unwrap();
+    assert!(!r.is_error, "{}", r.content);
+    assert!(r.content.contains("reclaimed 2 step(s)"), "取回额 = min(5, 子剩余 2): {}", r.content);
+    assert!(r.content.contains("delegate remaining 0"), "{}", r.content);
+    assert!(r.content.contains("your remaining 7"), "父 5+2=7: {}", r.content);
+    assert_eq!(parent_budget.remaining_steps(), 7);
+    assert_eq!(child_budget.remaining_steps(), 0);
+
+    // 子剩余为 0：再回收报错（无可回收）
+    let r2 = tool.invoke(&ctx, &json!({"handle": "d-1", "steps": 1})).unwrap();
+    assert!(r2.is_error && r2.content.contains("no unused budget"), "{}", r2.content);
+
+    // 授权：非父运行被拒（陌生人也持预算——先过 caller 预算检查，再被 parent 校验拒绝）
+    let stranger_budget = Arc::new(agent_kit::engine::guard::Budget::new(4, 0));
+    rt.run_registry.register(agent_kit::engine::run_loop::RunInfo {
+        run_id: "r-stranger".into(),
+        profile: "default".into(),
+        depth: 0,
+        parent_run_id: None,
+        session_id: "s".into(),
+        status: "running".into(),
+        steps: 0,
+        started_at_ms: 0,
+        budget: Some(stranger_budget),
+    });
+    let stranger = CallCtx { session_id: "s".into(), run_id: "r-stranger".into(), call_id: "c2".into(), trace_id: "t".into(), roles: vec![] };
+    rt.async_delegates.start_handle("sub", "s-1", Arc::new(parent_budget.fork_detached(2)), "r-parent");
+    let r3 = tool.invoke(&stranger, &json!({"handle": "d-2", "steps": 1})).unwrap();
+    assert!(r3.is_error && r3.content.contains("only the parent run 'r-parent'"), "{}", r3.content);
+
+    // 已结束的委派仍可回收闲置剩余（与授予要求 running 相反）
+    rt.async_delegates.finish("d-2", Some("child done".into()), None, None);
+    let r4 = tool.invoke(&ctx, &json!({"handle": "d-2", "steps": 2})).unwrap();
+    assert!(!r4.is_error, "已结束的委派闲置剩余可回收: {}", r4.content);
+    assert!(r4.content.contains("reclaimed 2 step(s)"), "{}", r4.content);
+}
+
+/// 固定回答的模型层（verify 测试用）：不同命名模型回不同固定文本。
+struct Fixed(&'static str);
+impl LlmProvider for Fixed {
+    fn name(&self) -> &str { "fixed" }
+    fn complete(&self, _c: &CallCtx, _r: &LlmRequest) -> agent_kit::error::Result<LlmResponse> {
+        Ok(LlmResponse { message: Message::assistant(self.0), total_tokens: 0 })
+    }
+}
+
+#[test]
+fn delegate_verify_annotates_result_with_pass_protocol() {
+    // delegate {verify:{profile,expect}}：子运行完成后由验证子运行按 PASS 协议
+    // 复核——通过/失败都标注进结果，是否重做由父模型决定。
+    let _serial = ASYNC_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    // PASS 场景：worker 答 42，verifier 判 PASS
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "limits":{"total_steps":10},
+            "profiles":{"worker":{"llm":"w","max_steps":2},"verifier":{"llm":"v","max_steps":2}},
+            "layers":{"capability":{"llm":{"extensions":[
+                {"plugin":"main","mode":"replace"},
+                {"plugin":"w","mode":"replace","model":"w"},
+                {"plugin":"v","mode":"replace","model":"v"}]}}}}"#).unwrap();
+    let mut rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    rt.llm_models.insert("w".into(), Arc::new(Fixed("答案是 42")));
+    rt.llm_models.insert("v".into(), Arc::new(Fixed("PASS 结果包含 42")));
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("d1", "delegate",
+            json!({"profile":"worker","input":"计算","verify":{"profile":"verifier","expect":"答案必须包含数字 42"}}))]),
+        Message::assistant("done"),
+    ]);
+    let st = rt.run("verify pass").unwrap();
+    let tool = st.messages.iter().find(|m| m.tool_call_id.as_deref() == Some("d1")).unwrap();
+    assert!(tool.content.contains("答案是 42"), "子答案保留: {}", tool.content);
+    assert!(tool.content.contains("[verification: PASS (verifier)]"), "{}", tool.content);
+
+    // FAIL 场景：verifier 判 FAIL——答案仍返回，附注标明失败与理由
+    let mut rt2 = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    rt2.llm_models.insert("w".into(), Arc::new(Fixed("不知道")));
+    rt2.llm_models.insert("v".into(), Arc::new(Fixed("FAIL 结果没有 42")));
+    rt2.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("d1", "delegate",
+            json!({"profile":"worker","input":"计算","verify":{"profile":"verifier","expect":"答案必须包含数字 42"}}))]),
+        Message::assistant("accepted anyway"),
+    ]);
+    let st2 = rt2.run("verify fail").unwrap();
+    let tool2 = st2.messages.iter().find(|m| m.tool_call_id.as_deref() == Some("d1")).unwrap();
+    assert!(tool2.content.contains("[verification FAILED by verifier;"), "{}", tool2.content);
+    assert!(tool2.content.contains("FAIL 结果没有 42"), "verdict 附注: {}", tool2.content);
+    // 验证失败不改变结果语义（不是 error——是否重做由父模型决定）
+
+    // verify.profile 不存在于清单 → fail-fast（不启动子运行）
+    let mut rt3 = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    rt3.llm_models.insert("w".into(), Arc::new(Fixed("x")));
+    rt3.llm = Script::new(vec![Message::assistant_tool_calls(vec![call("d1", "delegate",
+        json!({"profile":"worker","input":"q","verify":{"profile":"nope","expect":"e"}}))])]);
+    let st3 = rt3.run("verify unknown profile").unwrap();
+    let tool3 = st3.messages.iter().find(|m| m.tool_call_id.as_deref() == Some("d1")).unwrap();
+    assert!(tool3.content.contains("verify profile unknown"), "fail-fast 错误可见: {}", tool3.content);
+}
+
+#[test]
+fn async_delegate_verify_uses_child_budget_for_verifier() {
+    // 异步委派的 verify：验证子运行是子运行的子运行（消耗子预算）——
+    // delegate_result 轮询到的答案带 [verification: PASS] 标注。
+    let _serial = ASYNC_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let m = agent_kit::manifest::Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,
+            "limits":{"total_steps":8},
+            "profiles":{"default":{"max_steps":8},"sub":{"llm":"sub","max_steps":4},"verifier":{"llm":"verifier","max_steps":2}},
+            "layers":{"capability":{"llm":{"extensions":[
+                {"plugin":"main","mode":"replace"},
+                {"plugin":"s","mode":"replace","model":"sub"},
+                {"plugin":"v","mode":"replace","model":"verifier"}]}}}}"#).unwrap();
+    let mut rt = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    rt.llm_models.insert("sub".into(), Arc::new(Fixed("子运行结论")));
+    rt.llm_models.insert("verifier".into(), Arc::new(Fixed("PASS 结论成立")));
+    // Fixed 模型无工具调用——子一步完成，验证子运行随后在子线程内跑完；
+    // 父侧用轮询等 delegate_result 出现 finished + 验证标注（异步时序无锁依赖）。
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("a1", "delegate",
+            json!({"profile":"sub","input":"任务","async":true,
+                   "verify":{"profile":"verifier","expect":"结论必须成立"}}))]),
+        Message::assistant("opened"),
+    ]);
+    let st = rt.run("async verify").unwrap();
+    // 父运行结束后子线程可能仍在跑验证——轮询等待 delegate_result 出现 finished 标注
+    let mut poll_content = String::new();
+    for _ in 0..100 {
+        let ctx = CallCtx { session_id: "s".into(), run_id: "poll".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+        let poll = rt.tools.get("delegate_result").unwrap()
+            .invoke(&ctx, &json!({"handle": "d-1"})).unwrap();
+        poll_content = poll.content;
+        if poll_content.contains("status=finished") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(poll_content.contains("status=finished"), "轮询应等到子完成: {poll_content}");
+    assert!(poll_content.contains("子运行结论"), "{}", poll_content);
+    assert!(poll_content.contains("[verification: PASS (verifier)]"), "异步验证标注: {poll_content}");
+}

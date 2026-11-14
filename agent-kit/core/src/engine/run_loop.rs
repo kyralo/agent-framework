@@ -151,6 +151,38 @@ impl AsyncDelegateRegistry {
         Ok(e.budget.remaining_steps())
     }
 
+    /// 预算回收：父从异步子运行的**未使用**预算中取回 steps（授予的逆操作）。
+    /// 与 grant 的差异：允许子运行已结束（finished/cancelled 的剩余是闲置资源）；
+    /// 实际取回额 = min(请求额, 子剩余)——只回收未使用部分，防通胀语义与授予一致。
+    pub fn reclaim_from_child(
+        &self,
+        handle: &str,
+        caller_run_id: &str,
+        steps: u32,
+        caller_budget: &Budget,
+    ) -> crate::error::Result<(u32, u32, u32)> {
+        let entries = self.entries.lock().expect("async delegates poisoned");
+        let e = entries
+            .get(handle)
+            .ok_or_else(|| crate::error::AgentError::Tool(format!("unknown delegate handle '{handle}'")))?;
+        if e.parent_run_id != caller_run_id {
+            return Err(crate::error::AgentError::Tool(format!(
+                "only the parent run '{}' may reclaim budget from '{handle}'",
+                e.parent_run_id
+            )));
+        }
+        let take = steps.min(e.budget.remaining_steps());
+        if take == 0 {
+            return Err(crate::error::AgentError::Tool(format!(
+                "delegate '{handle}' has no unused budget to reclaim (status {}, remaining 0)",
+                e.status
+            )));
+        }
+        e.budget.spend_step_n(take);
+        caller_budget.grant(take);
+        Ok((take, e.budget.remaining_steps(), caller_budget.remaining_steps()))
+    }
+
     /// 注入持久化句柄（装配层调用）。
     pub fn set_persistence(&self, state: std::sync::Arc<crate::engine::state::StateManager>) {
         *self.persistence.lock().expect("registry poisoned") = Some(state);
@@ -234,7 +266,9 @@ impl AsyncDelegateRegistry {
 
     /// 新建 handle 并返回与之配对的取消标记——调用方（delegate）必须把同一个
     /// Arc 挂到子运行 Budget 上，否则 cancel 永远不会被观察到（历史缺陷）。
-    fn start_handle(
+    /// 注册一个异步委派条目并返回 (handle, 取消标记)。生命周期 API：
+    /// run_loop 的委派路径与测试/恢复工具使用。
+    pub fn start_handle(
         &self,
         profile: &str,
         session: &str,
@@ -281,7 +315,8 @@ impl AsyncDelegateRegistry {
         (handle, cancel)
     }
 
-    fn finish(&self, handle: &str, child_run_id: Option<String>, answer: Option<String>, error: Option<String>) {
+    /// 完结一个异步委派条目（answer/error 二选一）。生命周期 API：run_loop 与测试使用。
+    pub fn finish(&self, handle: &str, child_run_id: Option<String>, answer: Option<String>, error: Option<String>) {
         let snapshot = {
             let mut entries = self.entries.lock().expect("async delegates poisoned");
             if let Some(e) = entries.get_mut(handle) {
@@ -516,6 +551,65 @@ impl Tool for BudgetGrantTool {
     }
 }
 
+/// 预算回收工具：父从异步子运行的未使用预算取回步数（`budget_grant` 的逆操作）。
+/// 只回收未使用部分——子已消耗的步数不可追回；总上限语义与授予一致。
+pub struct BudgetReclaimTool {
+    delegates: Arc<AsyncDelegateRegistry>,
+    runs: Arc<RunRegistry>,
+}
+
+impl BudgetReclaimTool {
+    pub fn new(delegates: Arc<AsyncDelegateRegistry>, runs: Arc<RunRegistry>) -> Self {
+        BudgetReclaimTool { delegates, runs }
+    }
+}
+
+impl Tool for BudgetReclaimTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "budget_reclaim".into(),
+            description: "Reclaim unused steps from an async delegate's budget back to your own (budget renegotiation; only unused steps can be reclaimed — consumed steps cannot be recovered). Only the parent run of the delegate may call this.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "handle": { "type": "string", "description": "Delegate handle (from delegate async=true)" },
+                    "steps": { "type": "integer", "description": "Steps to reclaim (capped at the delegate's unused remaining)" }
+                },
+                "required": ["handle", "steps"]
+            }),
+            side_effect: SideEffect::Read,
+            timeout_ms: 2000,
+        }
+    }
+
+    fn invoke(&self, ctx: &CallCtx, args: &Value) -> crate::error::Result<ToolResult> {
+        let Some(handle) = args.get("handle").and_then(Value::as_str) else {
+            return Ok(ToolResult::error("missing required argument: handle"));
+        };
+        let Some(steps) = args.get("steps").and_then(Value::as_u64) else {
+            return Ok(ToolResult::error("missing required argument: steps"));
+        };
+        if steps == 0 {
+            return Ok(ToolResult::error("steps must be >= 1"));
+        }
+        let caller_budget = self
+            .runs
+            .get(ctx.run_id.as_str())
+            .and_then(|r| r.budget.clone())
+            .ok_or_else(|| ToolResult::error(format!("caller run '{}' has no registered budget", ctx.run_id)));
+        let caller_budget = match caller_budget {
+            Ok(b) => b,
+            Err(e) => return Ok(e),
+        };
+        match self.delegates.reclaim_from_child(handle, ctx.run_id.as_str(), steps as u32, &caller_budget) {
+            Ok((taken, child_remaining, parent_remaining)) => Ok(ToolResult::ok(format!(
+                "reclaimed {taken} step(s) from '{handle}' (requested {steps}); delegate remaining {child_remaining}, your remaining {parent_remaining}"
+            ))),
+            Err(e) => Ok(ToolResult::error(e.to_string())),
+        }
+    }
+}
+
 /// 基座重启恢复：把持久化快照里 running/cancelling 的异步子运行转为**挂起**状态
 /// （合成暂停原因），使其可经标准 `agent.resume` 续跑——异步委派从"尽力而为"
 /// 升级为"重启可恢复"。幂等：已挂起的跳过；恢复后登记进 RunRegistry 可寻址。
@@ -653,13 +747,80 @@ impl Tool for DelegateResultTool {
     }
 }
 
+/// 验证子运行的输入（PASS 协议与评审门一致：验收通过以 PASS 开头）。
+fn verifier_input(expect: &str, child_answer: &str) -> String {
+    format!(
+        "验证以下\"结果\"是否满足\"验收标准\"。\n验收标准: {expect}\n---\n结果:\n{child_answer}\n---\n只回答一行：满足以 PASS 开头；不满足以 FAIL 开头并给一句理由。"
+    )
+}
+
+/// 运行验证子运行，返回 (passed, verdict)。启动/运行失败 → Err（委派答案不丢，
+/// 结果标注 verification unavailable——验证失败≠结果无效，是否重做由父模型决定）。
+#[allow(clippy::too_many_arguments)]
+fn run_verifier(
+    rt: &Runtime,
+    parent_run_id: &str,
+    depth: u32,
+    budget: &Budget,
+    session: &str,
+    roles: &[String],
+    verifier_profile: &str,
+    expect: &str,
+    child_answer: &str,
+) -> std::result::Result<(bool, String), String> {
+    let child = start(
+        rt,
+        RunRequest {
+            input: verifier_input(expect, child_answer),
+            profile: Some(verifier_profile.to_string()),
+            session_id: Some(session.to_string()),
+            roles: vec![],
+            parent: Some(Parent {
+                run_id: parent_run_id.to_string(),
+                depth: depth + 1,
+                budget: budget.clone(),
+                roles: roles.to_vec(),
+            }),
+        },
+    );
+    match child {
+        Ok(c) if c.status == RunStatus::Finished => {
+            let verdict = c.answer.unwrap_or_else(|| "(empty verdict)".into());
+            let passed = verdict.trim_start().starts_with("PASS");
+            Ok((passed, verdict))
+        }
+        Ok(c) => Err(format!("verifier ended in status {:?}", c.status)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn verification_note(passed: bool, verifier_profile: &str, verdict: &str) -> String {
+    if passed {
+        format!("[verification: PASS ({verifier_profile})]")
+    } else {
+        format!("[verification FAILED by {verifier_profile}; verdict: {}]", crate::engine::preview(verdict, 300))
+    }
+}
+
 fn delegate_spec() -> ToolSpec {
     ToolSpec {
         name: DELEGATE.to_string(),
-        description: "Run a sub-agent with its own context and return only its final answer.".to_string(),
+        description: "Run a sub-agent with its own context and return only its final answer. Optionally verify the result with a verifier sub-run (PASS protocol).".to_string(),
         parameters: json!({
             "type": "object",
-            "properties": { "profile": { "type": "string" }, "input": { "type": "string" } },
+            "properties": {
+                "profile": { "type": "string" },
+                "input": { "type": "string" },
+                "verify": {
+                    "type": "object",
+                    "description": "Optional verification: a verifier sub-run reviews the answer against 'expect' (reply starting with PASS = satisfied). The result is annotated [verification: PASS|FAILED]; cost is charged to the delegating budget (async: the delegate's own budget).",
+                    "properties": {
+                        "profile": { "type": "string", "description": "Verifier profile (use a different profile than the worker to avoid self-review bias)" },
+                        "expect": { "type": "string", "description": "Acceptance criteria" }
+                    },
+                    "required": ["profile", "expect"]
+                }
+            },
             "required": ["profile", "input"]
         }),
         side_effect: SideEffect::Read,
@@ -1433,6 +1594,24 @@ fn delegate(rt: &Runtime, state: &RunState, budget: &Budget, call: &ToolCall) ->
     if let Err(e) = rt.profile(&profile) {
         return ToolResult::error(e.to_string());
     }
+    // 可选验证：verify {profile, expect} —— 子运行完成后由验证子运行按 PASS 协议复核。
+    // fail-fast：参数形状/profile 存在性在启动子运行前校验。
+    let (v_profile, v_expect) = match call.arguments.get("verify") {
+        Some(Value::Object(o)) => (
+            o.get("profile").and_then(Value::as_str).map(String::from),
+            o.get("expect").and_then(Value::as_str).map(String::from),
+        ),
+        Some(_) => return ToolResult::error("verify must be an object with string 'profile' and 'expect'"),
+        None => (None, None),
+    };
+    if call.arguments.get("verify").is_some() && (v_profile.is_none() || v_expect.is_none()) {
+        return ToolResult::error("verify requires string arguments 'profile' and 'expect'");
+    }
+    if let Some(vp) = &v_profile {
+        if let Err(e) = rt.profile(vp) {
+            return ToolResult::error(format!("verify profile unknown: {e}"));
+        }
+    }
     // 异步委派：子运行在独立线程驱动（同一棵预算树），立即返回 handle；
     // 结果经 delegate_result 工具轮询。尽力而为——进程退出时未完成的子运行被放弃。
         // 注意:arg() 只取字符串参数;async 是布尔值,单独读取。
@@ -1456,6 +1635,8 @@ fn delegate(rt: &Runtime, state: &RunState, budget: &Budget, call: &ToolCall) ->
         let profile2 = profile.clone();
         let input2 = input.clone();
         let handle2 = handle.clone();
+        let v_profile2 = v_profile.clone();
+        let v_expect2 = v_expect.clone();
         let parent_id = state.run_id.clone();
         let state_session = state.session_id.clone();
         let parent_depth = state.depth;
@@ -1479,7 +1660,21 @@ fn delegate(rt: &Runtime, state: &RunState, budget: &Budget, call: &ToolCall) ->
             };
             match start_with_run_id(&rt2, req, child_run_id2.clone()) {
                 Ok(c) if c.status == RunStatus::Finished => {
-                    rt2.async_delegates.finish(&handle2, Some(c.run_id), c.answer, None);
+                    // 可选验证：验证子运行是子运行的子运行（消耗子自己的预算——
+                    // 验证成本计入委派授予额，父预算不受影响）。
+                    let answer = c.answer.clone().unwrap_or_default();
+                    let answer = match (&v_profile2, &v_expect2) {
+                        (Some(vp), Some(ve)) => {
+                            match run_verifier(&rt2, &c.run_id, c.depth, &(*budget2), &c.session_id, &c.roles, vp, ve, &answer) {
+                                Ok((passed, verdict)) => {
+                                    format!("{answer}\n\n{}", verification_note(passed, vp, &verdict))
+                                }
+                                Err(e) => format!("{answer}\n\n[verification unavailable: {e}]"),
+                            }
+                        }
+                        _ => answer,
+                    };
+                    rt2.async_delegates.finish(&handle2, Some(c.run_id), Some(answer), None);
                 }
                 Ok(c) => {
                     rt2.async_delegates.finish(&handle2, Some(c.run_id), None, Some(format!("child ended in status {:?}", c.status)));
@@ -1528,7 +1723,21 @@ fn delegate(rt: &Runtime, state: &RunState, budget: &Budget, call: &ToolCall) ->
         },
     );
     match child {
-        Ok(c) if c.status == RunStatus::Finished => ToolResult::ok(c.answer.unwrap_or_default()),
+        Ok(c) if c.status == RunStatus::Finished => {
+            let answer = c.answer.unwrap_or_default();
+            match (&v_profile, &v_expect) {
+                (Some(vp), Some(ve)) => {
+                    match run_verifier(rt, &state.run_id, state.depth, budget, &state.session_id, &state.roles, vp, ve, &answer) {
+                        Ok((passed, verdict)) => {
+                            let note = verification_note(passed, vp, &verdict);
+                            ToolResult::ok(format!("{answer}\n\n{note}"))
+                        }
+                        Err(e) => ToolResult::ok(format!("{answer}\n\n[verification unavailable: {e}]")),
+                    }
+                }
+                _ => ToolResult::ok(answer),
+            }
+        }
         Ok(c) => ToolResult::error(format!("child run ended in status {:?}", c.status)),
         Err(e) => ToolResult::error(format!("child run failed: {e}")),
     }

@@ -307,6 +307,10 @@ impl Runtime {
         let async_delegates = crate::engine::run_loop::AsyncDelegateRegistry::new();
         let run_registry = std::sync::Arc::new(crate::engine::run_loop::RunRegistry::new());
         tools.register(Arc::new(crate::engine::run_loop::DelegateResultTool::new(async_delegates.clone())))?;
+        tools.register(Arc::new(crate::engine::run_loop::BudgetReclaimTool::new(
+            async_delegates.clone(),
+            run_registry.clone(),
+        )))?;
         tools.register(Arc::new(crate::engine::run_loop::BudgetGrantTool::new(
             async_delegates.clone(),
             run_registry.clone(),
