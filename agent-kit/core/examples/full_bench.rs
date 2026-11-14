@@ -500,7 +500,8 @@ fn bench_checkpoint() -> Value {
             messages: (0..msgs).map(|i| Message::user(format!("message {i} with some content {}", "x".repeat(50)))).collect(),
             notes: vec![], steps: step, cursor: Cursor::AwaitModel, status: RunStatus::Running,
             pending_calls: vec![], answer: None, suspended: None, approved_call: None,
-            roles: vec![], todos: vec![], revisions: 0, started_at_ms: 0, failure: None,
+            roles: vec![], todos: vec![], revisions: 0, started_at_ms: 0,
+            state_version: agent_kit::contracts::RUN_STATE_VERSION, failure: None,
         }
     }
 

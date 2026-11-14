@@ -62,14 +62,17 @@ impl Metrics {
     }
 }
 
-/// Prometheus 抓取端点的最小 HTTP 语义：仅 `GET /metrics` 返回指标；
-/// 其他路径 404、非 GET 405——任意路径都返 200 会让探针/抓取器误判健康。
+/// Prometheus 抓取端点的最小 HTTP 语义：`GET /metrics` 返回指标、`GET /healthz`
+/// 返回 200（容器探活——比"进程在"更强的服务可用信号）；其他路径 404、非 GET 405。
 pub fn http_response(request: &str, body: &str) -> String {
     let mut parts = request.lines().next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
     if method != "GET" {
         return "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\n\r\n".to_string();
+    }
+    if path == "/healthz" {
+        return "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok".to_string();
     }
     if path != "/metrics" {
         return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string();
@@ -112,5 +115,9 @@ mod http_tests {
         assert!(http_response("POST /metrics HTTP/1.1\r\n\r\n", "m").starts_with("HTTP/1.1 405"));
         // 查询串不影响路径判定
         assert!(http_response("GET /metrics?x=1 HTTP/1.1\r\n\r\n", "m").starts_with("HTTP/1.1 200"));
+        // /healthz 探活端点
+        assert!(http_response("GET /healthz HTTP/1.1\r\n\r\n", "m").starts_with("HTTP/1.1 200"));
+        assert!(http_response("GET /healthz HTTP/1.1\r\n\r\n", "m").ends_with("ok"));
+        assert!(http_response("POST /healthz HTTP/1.1\r\n\r\n", "m").starts_with("HTTP/1.1 405"));
     }
 }

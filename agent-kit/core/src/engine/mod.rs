@@ -11,6 +11,7 @@
 //!
 //! 规则：引擎不含任何针对具体模型、工具、业务的分支；规则的内容来自清单或扩展，引擎只负责强制执行。
 
+pub mod audit;
 pub mod blobs;
 pub mod circuit;
 pub mod channels;
@@ -60,6 +61,31 @@ pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..cut].to_string()
 }
 
+/// 有界读取：最多保留 `cap` 字节，其余照常读出并**丢弃**（必须继续排水到 EOF，
+/// 否则写端会阻塞在管道上——只停读不停排才是既封内存又不死锁的正确姿势）。
+/// 返回 (保留内容（按字符边界截断）, 是否发生了丢弃)。
+pub(crate) fn read_bounded<R: std::io::Read>(stream: &mut R, cap: usize) -> std::io::Result<(String, bool)> {
+    let mut buf: Vec<u8> = Vec::with_capacity(cap.min(1 << 20));
+    let mut chunk = [0u8; 8192];
+    let mut discarded = false;
+    loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() < cap {
+            let take = (cap - buf.len()).min(n);
+            buf.extend_from_slice(&chunk[..take]);
+            if take < n {
+                discarded = true;
+            }
+        } else {
+            discarded = true;
+        }
+    }
+    Ok((truncate_utf8(&String::from_utf8_lossy(&buf), cap), discarded))
+}
+
 /// 结构化日志行（合法 JSON：字段间逗号、key/value 冒号——旧实现手工拼接曾产出坏 JSON）。
 pub fn structured_log_line(ts: u128, level: &str, msg: &str) -> String {
     serde_json::json!({ "ts": ts, "level": level, "msg": msg }).to_string()
@@ -82,7 +108,7 @@ macro_rules! elog {
 
 #[cfg(test)]
 mod tests {
-    use super::{preview, truncate_utf8};
+    use super::{preview, read_bounded, truncate_utf8};
 
     #[test]
     fn preview_ascii() {
@@ -128,5 +154,23 @@ mod tests {
         let out2 = truncate_utf8(&three, 64 * 1024);
         assert!(out2.len() <= 64 * 1024 && out2.is_char_boundary(out2.len()));
         assert!(three.starts_with(&out2));
+    }
+
+    #[test]
+    fn read_bounded_caps_and_keeps_draining_to_eof() {
+        // 超上限：保留前 cap 字节、丢弃其余（丢弃标志置位）
+        let big = vec![b'x'; 100_000];
+        let (out, discarded) = read_bounded(&mut std::io::Cursor::new(big), 4096).unwrap();
+        assert_eq!(out.len(), 4096);
+        assert!(discarded);
+
+        // 小于上限：完整保留、无丢弃
+        let (out, discarded) = read_bounded(&mut std::io::Cursor::new("hello".as_bytes().to_vec()), 4096).unwrap();
+        assert_eq!(out, "hello");
+        assert!(!discarded);
+
+        // 空流
+        let (out, discarded) = read_bounded(&mut std::io::Cursor::new(Vec::new()), 4096).unwrap();
+        assert!(out.is_empty() && !discarded);
     }
 }

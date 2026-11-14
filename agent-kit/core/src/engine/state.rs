@@ -67,7 +67,15 @@ impl StateManager {
     }
 
     pub fn load(&self, run_id: &str) -> Result<Option<RunState>> {
-        self.store.load_run(run_id)
+        match self.store.load_run(run_id)? {
+            None => Ok(None),
+            Some(st) if st.state_version > crate::contracts::RUN_STATE_VERSION => Err(AgentError::Storage(format!(
+                "checkpoint '{run_id}' was written with state_version {} (this engine supports <= {}); refusing to load",
+                st.state_version,
+                crate::contracts::RUN_STATE_VERSION
+            ))),
+            Some(st) => Ok(Some(st)),
+        }
     }
 
     /// 会话草稿区：扩展实现的外循环把自己的状态存在这里，引擎不解释内容，只限制大小。
@@ -91,5 +99,89 @@ impl StateManager {
 
     pub fn scratch_get(&self, session_id: &str, namespace: &str) -> Result<Option<Value>> {
         Ok(self.store.load_scratch(session_id)?.get(namespace).cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contracts::{Cursor, RunStatus};
+
+    fn state(run_id: &str, steps: u32) -> RunState {
+        RunState {
+            run_id: run_id.to_string(),
+            parent_run_id: None,
+            session_id: "s-1".to_string(),
+            profile: "default".to_string(),
+            depth: 0,
+            input: "go".to_string(),
+            messages: vec![crate::contracts::Message::user("hello")],
+            notes: vec![],
+            steps,
+            cursor: Cursor::AwaitModel,
+            status: RunStatus::Running,
+            pending_calls: vec![],
+            answer: None,
+            suspended: None,
+            approved_call: None,
+            roles: vec![],
+            todos: vec![],
+            revisions: 0,
+            started_at_ms: 0,
+            state_version: crate::contracts::RUN_STATE_VERSION,
+            failure: None,
+        }
+    }
+
+    /// 回归：blob 引用日志（journal）曾只在内置 sqlite 后端接线——file/in_memory/
+    /// remote 后端下 GC 启动时引用集合为空，会把全部溢盘文件当孤儿删除。
+    /// 修复后 StateManager 始终持有本地日志库直引，任何后端的 save 都刷新 journal。
+    #[test]
+    fn save_touches_blob_journal_even_for_non_sqlite_backends() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-journal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() % 1_000_000
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sqlite = Arc::new(crate::defaults::SqliteStateStore::new(dir.join("log.db")).unwrap());
+        let sm = StateManager::with_sqlite(
+            Arc::new(crate::defaults::InMemoryStateStore::new()),
+            Some(sqlite.clone()),
+        );
+
+        let mut st = state("r-1", 1);
+        st.messages[0].content = "tool result too large; stored as reference b-0123456789abcdef; read it".into();
+        sm.save(&st).unwrap();
+
+        let journal = sqlite.blob_journal().unwrap();
+        assert!(
+            journal.iter().any(|(id, _)| id == "b-0123456789abcdef"),
+            "save 必须刷新 blob 引用日志（任何检查点后端）: {journal:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_rejects_checkpoints_from_newer_state_versions() {
+        let mut st = state("r-2", 1);
+        st.state_version = crate::contracts::RUN_STATE_VERSION + 1;
+        let sm = StateManager::new(Arc::new(crate::defaults::InMemoryStateStore::new()));
+        sm.save(&st).unwrap();
+        let err = sm.load("r-2").unwrap_err().to_string();
+        assert!(err.contains("state_version"), "{err}");
+    }
+
+    #[test]
+    fn legacy_checkpoint_without_version_field_loads_as_current() {
+        let st = state("r-3", 2);
+        let mut v = serde_json::to_value(&st).unwrap();
+        v.as_object_mut().unwrap().remove("state_version");
+        let parsed: RunState = serde_json::from_value(v).unwrap();
+        assert_eq!(parsed.state_version, crate::contracts::RUN_STATE_VERSION);
+
+        // 序列化往返：新检查点带版本号
+        let round: serde_json::Value = serde_json::to_value(state("r-4", 0)).unwrap();
+        assert_eq!(round["state_version"], crate::contracts::RUN_STATE_VERSION);
     }
 }

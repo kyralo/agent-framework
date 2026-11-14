@@ -759,6 +759,7 @@ pub(crate) fn start_with_run_id(rt: &Runtime, req: RunRequest, run_id: String) -
         todos: vec![],
         revisions: 0,
         started_at_ms: now_ms(),
+        state_version: crate::contracts::RUN_STATE_VERSION,
         failure: None,
     };
     rt.run_registry.register(RunInfo {

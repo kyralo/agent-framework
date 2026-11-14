@@ -42,7 +42,7 @@
 3. **逐槽位** `connected()` / `missing()`：required 或 `fallback=fail` → 装配错误；否则降级内置。失败语义由槽位固定（见下）。
 4. **tools 注册**：内置工具（含 `AGENT_KIT_CODING` 门控的 coding 包、`AGENT_KIT_MEMORY` 门控的记忆工具）+ `delegate`/`delegate_result`（保留名，`tool_registry` 拒绝外部注册同名）+ `tool_detail`（索引模式配套）。
 5. **沙箱路由**：`sandbox.builtin="local"` 或沙箱扩展已连接 → 注册 `run_command`，coding git 命令经 `Sandbox::exec`；装配日志如实声明"file 工具（工作区约束）与 code_search 不经沙箱"。
-6. **状态与事件**：`StateManager::with_sqlite`；远端 state_store 时开本地 sqlite 事件日志（inspect/attribute 可用；blob GC 经本地引用日志 + TTL 执行）；Bus 订阅事件持久化；BlobStore 后台 GC 线程。
+6. **状态与事件**：`StateManager::with_sqlite`；本地 sqlite 日志库始终创建（事件流 + run_index + blob 引用日志——内置 sqlite 复用检查点库），Bus 订阅持久化 + 审计（可选，`AGENT_KIT_AUDIT_LOG`）；BlobStore GC 周期线程（journal + TTL + 空日志保护）。
 
 ## 失败语义（missing()）
 

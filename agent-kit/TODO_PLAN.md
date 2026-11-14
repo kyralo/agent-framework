@@ -9,12 +9,20 @@
 
 | 目标 | 数量 | 命令 |
 |---|---|---|
-| Rust | 262 个 `#[test]`（src 113 + tests 144 + bench 5；其中 5 个 bench 默认 ignored，实跑 257 with test-tls；debug 构建 + `test-hooks`/`test-tls`，默认 features 少 1 个钩子用例） | `cd core && cargo test --all-features --features test-tls` |
+| Rust | 274 个 `#[test]`（src 122 + tests 147 + bench 5；其中 5 个 bench 默认 ignored，实跑 269 with test-tls；默认 features 少 tls_it 2 个 + 钩子 1 个用例） | `cd core && cargo test --all-features --features test-tls` |
 | Python SDK | 26 | `cd sdk-python && python -m unittest discover -s tests` |
 | TypeScript SDK | 25 | `cd sdk-typescript && npm test` |
 | Java SDK | 35 | `cd sdk-java && mvn test` |
 
 > 此前口头/文档自述的“177”是旧快照；以本表与 CI 实际输出为准（CI：`.github/workflows/ci.yml`）。
+
+## 剩余项分类（R16 盘点）
+
+| 类别 | 项 |
+|---|---|
+| 目标（需求触发即做） | 分层压缩第 4 层归档摘要 · delegate 结果验证 · BM25/RRF/embeddings · MCP SSE · OTLP tracer 示例 · 成本聚合报表 · PostgreSQL state_store 示例 · Maven/npm/多平台 CI · Anthropic 适配器（按产品边界做 SDK 示例） · 控制面取消（先协议设计 spike） · 心跳重连 · 插件进程沙箱 · Cursor token 基准验证 |
+| 延期（P3，见 roadmap） | 跨进程 agent · 管线二进制编码 · 预算回收方向 · 前端多实现（Web UI 契约） |
+| 非目标（product-overview 边界） | 多实例水平扩展 · 多租户隔离与计费 · K8s Operator/Helm · Web 监控面板实现 · 异步运行时迁移 |
 
 ## 已完成的能力基线
 
@@ -188,6 +196,8 @@
 |---|---|
 | Prometheus metrics | ✅ |
 | 健康检查 | ✅ |
+| /healthz 探活端点 + 指标绑定告警 / REQUIRED fail-closed | ✅ |
+| 事件日志与检查点后端解耦（全后端可回放 + run_index 镜像 + 保留期） | ✅ |
 | OpenTelemetry OTLP 导出 | ⬜ |
 | 成本聚合报表 | ⬜ |
 
@@ -195,8 +205,9 @@
 | 任务 | 状态 |
 |---|---|
 | SQLite checkpointer | ✅ |
+| blob GC 周期回收（journal + TTL 全后端接线 + 空日志保护） | ✅ |
 | PostgreSQL checkpointer | ⬜ |
-| 检查点版本化 | ⬜ |
+| 检查点版本化 | ✅ | `state_version` 字段；高于引擎版本的检查点明确拒绝加载 |
 
 ### P2-3 可靠性
 | 任务 | 状态 |
@@ -212,7 +223,7 @@
 | RBAC | ✅ |
 | TLS 传输 | ✅ | `AGENT_KIT_TLS_CERT/KEY`（rustls，控制连接）+ `AGENT_KIT_TOKENS` 多令牌；插件连接须明文 |
 | 插件沙箱 | 🔨 | `run_command` 与 git 命令已接 Sandbox::exec(local=超时/输出上限,deny=无 exec 工具);文件三件套/code_search 是 fs 操作(工作区路径约束),插件进程沙箱化在路线图 |
-| 审计日志持久化 | ⬜ |
+| 审计日志持久化 | ✅ | `AGENT_KIT_AUDIT_LOG` JSONL + 大小滚动；治理事件白名单 |
 
 ---
 

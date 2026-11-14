@@ -157,7 +157,7 @@ fn inspect(manifest_path: &str, session_id: Option<&str>, run_id: Option<&str>) 
     let dir = std::env::var("AGENT_KIT_STATE_DIR").unwrap_or_else(|_| ".agent-kit-state".to_string());
     let db_path = std::path::Path::new(&dir).join("agent-kit.db");
     if !db_path.exists() {
-        println!("no event database at {db_path:?}\n提示: state_store 选 sqlite 后才有运行数据可查(manifest layers.foundation.state_store)。");
+        println!("no event database at {db_path:?}\n提示: 事件日志库在 AGENT_KIT_STATE_DIR/agent-kit.db——用同一状态目录运行过基座后才有数据。");
         return Ok(());
     }
     let store = agent_kit::defaults::SqliteStateStore::new(&db_path)?;
@@ -165,8 +165,17 @@ fn inspect(manifest_path: &str, session_id: Option<&str>, run_id: Option<&str>) 
     if let Some(sid) = session_id {
         println!("会话 {sid} 的运行:");
         println!("{}", "-".repeat(60));
-        for (rid, status, steps) in store.list_runs(sid)? {
-            println!("  {rid}  {status:<10} steps={steps}");
+        // 检查点在本地 sqlite 时列 runs；否则回退 run_index（事件日志镜像，全后端可用）。
+        let rows = store.list_runs(sid)?;
+        if rows.is_empty() {
+            for (rid, status, steps) in store.list_indexed_runs(sid)? {
+                let steps = steps.map(|s| s.to_string()).unwrap_or_else(|| "-".into());
+                println!("  {rid}  {status:<10} steps={steps}");
+            }
+        } else {
+            for (rid, status, steps) in rows {
+                println!("  {rid}  {status:<10} steps={steps}");
+            }
         }
     } else if let Some(rid) = run_id {
         // 运行详情 + 事件回放。检查点在远端 state_store 时本地无 runs 数据——只有事件。

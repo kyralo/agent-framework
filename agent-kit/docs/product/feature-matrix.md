@@ -13,6 +13,7 @@
 | 同步委派（父→子运行，共享预算树/会话/角色） | ✅ | 内置工具 `delegate` | [协作设计](../engineering/design/collaboration.md) |
 | 异步委派（后台线程 + handle 轮询 + handle 级取消） | ✅ | `delegate {async:true}` + `delegate_result` | [协作设计](../engineering/design/collaboration.md) |
 | 挂起/恢复（人工审批，resume_token） | ✅ | SDK `resume(token, approve)` / 控制协议 `agent.resume` | [run-loop 设计](../engineering/design/run-loop.md) |
+| 检查点版本化（高于引擎版本的检查点明确拒绝） | ✅ | 自动（`state_version`） | [run-loop 设计](../engineering/design/run-loop.md) |
 | 反思评审门（critic profile 审查 + 修订循环） | ✅ | `profile.review` | [run-loop 设计](../engineering/design/run-loop.md) |
 | 流式输出（llm_delta 事件，前端订阅） | ✅ | Frontend 契约 | [协议参考](../reference/protocol.md) |
 
@@ -70,6 +71,8 @@
 | handle 级取消（组合标记沿树传播，嵌套异步全停） | ✅ | `delegate_result {cancel:true}` | [协作设计](../engineering/design/collaboration.md) |
 | 优雅关停（SIGTERM draining，等异步子运行） | ✅ | `agent-kit serve` | [runbook](../operations/runbook.md) |
 | Prometheus 指标（/metrics，仅本机 GET） | ✅ | `AGENT_KIT_METRICS_PORT=9090 agent-kit serve ...` | [runbook](../operations/runbook.md) |
+| /healthz 探活端点（metrics 端口） | ✅ | `GET http://127.0.0.1:9090/healthz` | [runbook](../operations/runbook.md) |
+| 审计日志（治理事件 JSONL + 大小滚动） | ✅ | `AGENT_KIT_AUDIT_LOG=path agent-kit serve ...` | [runbook](../operations/runbook.md) |
 
 ## 7. 评测与可观测
 
@@ -79,7 +82,7 @@
 | eval CLI（Pass@k / Pass^k / 步数 / tokens） | ✅ | `agent-kit eval --task-set ...` | [评测设计](../engineering/design/eval-system.md) |
 | SDK evaluate（三语言，judge 回调） | ✅ | `AgentKit.evaluate(...)` | [评测设计](../engineering/design/eval-system.md) |
 | LLM-as-judge（`judge:<标准>` 前缀） | ✅ | expect 前缀 | [评测设计](../engineering/design/eval-system.md) |
-| 会话回放 / 运行归因 | ✅ | `agent-kit inspect` / `attribute` | [runbook](../operations/runbook.md) |
+| 会话回放 / 运行归因（事件日志全后端可用） | ✅ | `agent-kit inspect` / `attribute` | [runbook](../operations/runbook.md) |
 
 ## 8. 扩展与集成
 

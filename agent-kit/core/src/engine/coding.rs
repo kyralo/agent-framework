@@ -23,6 +23,8 @@ pub fn sh_quote(s: &str) -> String {
 const MAX_SEARCH_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// code_search 遍历条目上限:防御异常庞大的目录树(正常代码库远小于此)。
 const MAX_SCAN_ENTRIES: usize = 100_000;
+/// git 直连输出的内存上限（与 coding_output 的 32KB 封顶一致）。
+const OUTPUT_CAP: usize = 32 * 1024;
 
 /// coding 工具的命令执行入口:`sandbox` 为 Some（清单 `sandbox.builtin = "local"` 或
 /// 已连接沙箱扩展）时命令经 `Sandbox::exec`（工作区 cd + 沙箱超时/输出上限）；
@@ -46,26 +48,32 @@ impl CodingExec {
         match &self.sandbox {
             Some(sb) => {
                 let out = sb.exec(&cmd).map_err(|e| AgentError::Tool(e.to_string()))?;
-                coding_output(&out.stdout, &out.stderr, out.exit_code, args)
+                coding_output(&out.stdout, &out.stderr, out.exit_code, args, false)
             }
             None => {
-                let out = std::process::Command::new("git")
+                // 直连路径：两条输出管并发有界排水（防 >管道容量死锁 + 内存封顶），
+                // 再 wait 收割退出码。
+                let mut child = std::process::Command::new("git")
                     .args(args)
                     .current_dir(&self.ws.root)
-                    .output()
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
                     .map_err(|e| AgentError::Tool(format!("cannot run git: {e}")))?;
-                coding_output(
-                    &String::from_utf8_lossy(&out.stdout),
-                    &String::from_utf8_lossy(&out.stderr),
-                    out.status.code().unwrap_or(-1),
-                    args,
-                )
+                let out_t = child.stdout.take().map(spawn_drain);
+                let err_t = child.stderr.take().map(spawn_drain);
+                let status = child
+                    .wait()
+                    .map_err(|e| AgentError::Tool(format!("git wait failed: {e}")))?;
+                let (stdout, out_full) = join_drain(out_t);
+                let (stderr, _) = join_drain(err_t);
+                coding_output(&stdout, &stderr, status.code().unwrap_or(-1), args, out_full)
             }
         }
     }
 }
 
-fn coding_output(stdout: &str, stderr: &str, exit_code: i32, args: &[&str]) -> Result<String> {
+fn coding_output(stdout: &str, stderr: &str, exit_code: i32, args: &[&str], already_truncated: bool) -> Result<String> {
     if exit_code != 0 {
         return Err(AgentError::Tool(format!("git {:?} failed: {}", args, stderr.trim())));
     }
@@ -73,11 +81,25 @@ fn coding_output(stdout: &str, stderr: &str, exit_code: i32, args: &[&str]) -> R
     if !stderr.trim().is_empty() {
         text.push_str(&format!("\n[stderr] {stderr}"));
     }
-    if text.len() > 32 * 1024 {
+    // already_truncated：直连路径有界排水已丢弃超出部分；沙箱路径输出 ≤64KB，
+    // 仍按 32KB 再封顶。truncate_utf8 保证字符边界（中文 diff 不 panic）。
+    if text.len() > 32 * 1024 || already_truncated {
         text = crate::engine::truncate_utf8(&text, 32 * 1024);
         text.push_str("\n[output truncated at 32KB]");
     }
     Ok(text)
+}
+
+/// git 直连路径的有界排水线程：保留前 OUTPUT_CAP 字节，其余读出丢弃。
+/// 必须先起排水线程再 wait——否则输出超管道容量会互等死锁（与沙箱同一教训）。
+fn spawn_drain<R: std::io::Read + Send + 'static>(mut stream: R) -> std::thread::JoinHandle<(String, bool)> {
+    std::thread::spawn(move || {
+        crate::engine::read_bounded(&mut stream, OUTPUT_CAP).unwrap_or((String::new(), false))
+    })
+}
+
+fn join_drain(handle: Option<std::thread::JoinHandle<(String, bool)>>) -> (String, bool) {
+    handle.and_then(|h| h.join().ok()).unwrap_or((String::new(), false))
 }
 
 pub struct GitStatus {
@@ -338,7 +360,7 @@ mod tests {
     fn coding_output_truncates_cjk_at_char_boundary() {
         // 中文 diff 输出超 32KB：旧实现 String::truncate 在字符内部 panic
         let big = "中文diff输出内容".repeat(3000); // 3000 * 8 chars * 3 bytes ≈ 72KB
-        let out = coding_output(&big, "", 0, &["diff"]).unwrap();
+        let out = coding_output(&big, "", 0, &["diff"], false).unwrap();
         assert!(out.len() < 33 * 1024, "截断后应封顶: {}", out.len());
         assert!(out.contains("[output truncated at 32KB]"));
     }

@@ -17,7 +17,7 @@
 | policy | `hooks` | `Hook` | 多实现 | intercept | `logging` | ✅ 已接通（fail-open，六类挂点全转发） |
 | policy | `tracer` | `Tracer` | 单实现 | replace | `stderr` | ✅ 已接通（fail-open） |
 | policy | `evals` | `Evaluator` | 单实现 | replace | `contains` | ✅ 已接通（fail-closed） |
-| foundation | `state_store` | `StateStore` | 单实现 | replace | `in_memory`、`file`、`sqlite` | ✅ 已接通（错误透传；事件持久化仅 sqlite 内置后端；blob GC：内置 sqlite 扫活跃引用，远端后端经本地引用日志 + TTL） |
+| foundation | `state_store` | `StateStore` | 单实现 | replace | `in_memory`、`file`、`sqlite` | ✅ 已接通（错误透传；事件日志/run_index/blob 引用日志在本地 sqlite 日志库，全后端可用；blob GC 周期执行：journal + TTL + 空日志保护） |
 | foundation | `sandbox` | `Sandbox` | 单实现 | replace | `deny`、`local` | ✅ 已接通（`local`/扩展注册内置 `run_command` 工具） |
 
 引擎自身（transport、supervisor、registry、guard、loop、state）不是槽位；接入层 `Frontend` 由运行环境选择（CLI / 控制连接），也不是槽位。

@@ -110,8 +110,21 @@ pub fn serve_base(manifest_path: &str, listen: Option<&str>, exit_on_stdin_eof: 
     let server = PipelineServer::start_with_tls(manifest, &listen, tokens, tls)?;
     // 入口靠这一行拿到实际端口；日志都走 stderr，stdout 只留给协议。
     if let Some(port) = metrics_port {
-        let _ = crate::engine::metrics::start_metrics_server(
-            crate::engine::metrics::shared_metrics(), port);
+        match crate::engine::metrics::start_metrics_server(
+            crate::engine::metrics::shared_metrics(), port)
+        {
+            Ok(()) => {}
+            Err(e) => {
+                // 绑定失败不再静默：默认 WARNING（指标缺失），AGENT_KIT_METRICS_REQUIRED=1
+                // 时 fail-closed（依赖指标告警的部署不应带病启动）。
+                if std::env::var("AGENT_KIT_METRICS_REQUIRED").map(|v| v == "1").unwrap_or(false) {
+                    return Err(AgentError::Pipeline(format!(
+                        "metrics bind failed on 127.0.0.1:{port}: {e} (AGENT_KIT_METRICS_REQUIRED=1)"
+                    )));
+                }
+                crate::elog!("[metrics] WARNING: bind failed on 127.0.0.1:{port}: {e} — /metrics 不可用（设 AGENT_KIT_METRICS_REQUIRED=1 可改为启动失败）");
+            }
+        }
     }
 
     println!("AGENT_KIT_READY {}", server.local_addr());

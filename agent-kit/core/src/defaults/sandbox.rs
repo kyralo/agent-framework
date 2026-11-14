@@ -60,18 +60,26 @@ impl Sandbox for LocalSandbox {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| AgentError::Sandbox(format!("cannot spawn: {e}")))?;
-        // 两条输出管**并发排水**：单流输出超过管道容量（Linux 默认 64KB）时，
-        // 子进程会阻塞在 write 上等父进程读——父进程却在等子进程退出后才读，
-        // 互等死锁，表现为"永远超时强杀"。读线程持续消费直到 EOF 即解除。
-        let stdout_reader = child.stdout.take().map(drain_to_string);
-        let stderr_reader = child.stderr.take().map(drain_to_string);
+        // 两条输出管**并发有界排水**：读满上限后继续读但丢弃——既封内存上限，又保持
+        // 排水到 EOF（写端不会阻塞在管道上）。历史缺陷两连：先是不读导致 >64KB 输出
+        // 死锁到超时强杀，后是无界 read_to_end（GB 级输出可 OOM）。
+        let stdout_reader = child.stdout.take().map(drain_bounded);
+        let stderr_reader = child.stderr.take().map(drain_bounded);
         let deadline = Instant::now() + self.timeout;
         loop {
             match child.try_wait().map_err(|e| AgentError::Sandbox(format!("wait failed: {e}")))? {
                 Some(status) => {
+                    let (mut stdout, out_full) = join_reader(stdout_reader);
+                    let (mut stderr, err_full) = join_reader(stderr_reader);
+                    if out_full {
+                        stdout.push_str(&format!("\n[output truncated at {MAX_OUTPUT} bytes]"));
+                    }
+                    if err_full {
+                        stderr.push_str(&format!("\n[output truncated at {MAX_OUTPUT} bytes]"));
+                    }
                     return Ok(ExecOutput {
-                        stdout: cap_output(join_reader(stdout_reader)),
-                        stderr: cap_output(join_reader(stderr_reader)),
+                        stdout: cap_output(stdout),
+                        stderr: cap_output(stderr),
                         exit_code: status.code().unwrap_or(-1),
                     });
                 }
@@ -93,17 +101,17 @@ impl Sandbox for LocalSandbox {
     }
 }
 
-/// 后台线程把管道读到 EOF（buf 以 0 增长段拼接，避免反复整体拷贝）。
-fn drain_to_string<R: std::io::Read + Send + 'static>(mut stream: R) -> std::thread::JoinHandle<String> {
+/// 后台线程有界排水：保留前 MAX_OUTPUT 字节，其余读出后丢弃（保持排水到 EOF）。
+fn drain_bounded<R: std::io::Read + Send + 'static>(
+    mut stream: R,
+) -> std::thread::JoinHandle<(String, bool)> {
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stream.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
+        crate::engine::read_bounded(&mut stream, MAX_OUTPUT).unwrap_or((String::new(), false))
     })
 }
 
-fn join_reader(handle: Option<std::thread::JoinHandle<String>>) -> String {
-    handle.and_then(|h| h.join().ok()).unwrap_or_default()
+fn join_reader(handle: Option<std::thread::JoinHandle<(String, bool)>>) -> (String, bool) {
+    handle.and_then(|h| h.join().ok()).unwrap_or((String::new(), false))
 }
 
 #[cfg(test)]

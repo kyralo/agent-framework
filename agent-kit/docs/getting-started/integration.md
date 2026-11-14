@@ -171,7 +171,7 @@ agent-kit run "your prompt" --manifest manifest.toml --expect "关键词"
 | 用户记忆 | `memory_write/read` | `AGENT_KIT_MEMORY=on`；四格式（simple/enhanced/json_card/advanced 含实体消歧） |
 | Skills | `skill_load` + 目录常驻 | `AGENT_KIT_SKILLS_DIR=skills`；SKILL.md frontmatter 常驻，正文按需加载 |
 | 大结果 | 溢盘 + `read_reference` | 超过 `result_ref_bytes` 自动落盘转引用 |
-| 上下文压缩 | 分层管线（`layered`）| 超 `context_budget` 依次：噪声直接删除 → 截断旧工具结果 → 上下文感知 LLM 摘要（带查询意图 + `[COMPRESSED]` 防重复 + 连续失败熔断）→ 滚动窗口；丢弃段溢盘进 notes（`ContextAssembler` 槽位经清单选内置实现；管线扩展在路线图） |
+| 上下文压缩 | 分层管线（`layered`）| 超 `context_budget` 依次：噪声直接删除 → 截断旧工具结果 → 上下文感知 LLM 摘要（带查询意图 + `[COMPRESSED]` 防重复 + 连续失败熔断）→ 滚动窗口；丢弃段溢盘进 notes（`ContextAssembler` 槽位经清单选内置实现或管线扩展） |
 | 状态栏 | `LlmRequest.status_bar` | 每步自动注入（步数/预算/工具计数/时间），独立字段不破坏增量与缓存 |
 
 ## 4. 可选 SPI（契约已定义，按需实现）

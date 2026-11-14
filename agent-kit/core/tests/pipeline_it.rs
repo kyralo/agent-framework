@@ -1228,7 +1228,7 @@ fn remote_state_store_rejects_oversized_checkpoints() {
         messages: vec![agent_kit::contracts::Message::user(big)], notes: vec![], steps: 1,
         cursor: agent_kit::contracts::Cursor::AwaitModel, status: agent_kit::contracts::RunStatus::Running,
         pending_calls: vec![], answer: None, suspended: None, approved_call: None,
-        roles: vec![], todos: vec![], revisions: 0, started_at_ms: 0, failure: None,
+        roles: vec![], todos: vec![], revisions: 0, started_at_ms: 0, state_version: agent_kit::contracts::RUN_STATE_VERSION, failure: None,
     };
     let err = rt.state.save(&state).unwrap_err();
     assert!(err.to_string().contains("cap"), "{err}");

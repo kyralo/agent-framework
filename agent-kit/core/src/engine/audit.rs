@@ -1,0 +1,155 @@
+//! 审计日志：治理相关事件的 JSONL 落盘（可选，`AGENT_KIT_AUDIT_LOG` 指向文件时启用）。
+//!
+//! 与事件流持久化（events 表，服务于回放/归因）不同：审计日志面向**合规留痕**——
+//! 只记录运行生命周期与工具调用类事件，每行带写入时刻的 Unix 毫秒时间戳；
+//! 文件按大小滚动（`AGENT_KIT_AUDIT_MAX_BYTES`，超限改名 `<path>.1` 后重建）。
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use serde_json::{json, Value};
+
+/// 进入审计日志的事件类型（运行生命周期 + 工具调用）。
+const AUDITED: &[&str] = &[
+    "run_started",
+    "delegate_started",
+    "tool_started",
+    "tool_finished",
+    "run_suspended",
+    "run_resumed",
+    "run_finished",
+    "run_failed",
+];
+
+pub struct AuditLog {
+    path: PathBuf,
+    max_bytes: u64,
+    file: Mutex<Option<std::fs::File>>,
+}
+
+impl AuditLog {
+    /// `AGENT_KIT_AUDIT_LOG` 未设置或为空 → None（审计关闭）。
+    /// `AGENT_KIT_AUDIT_MAX_BYTES` 单文件上限（缺省 16 MiB，超限滚动到 `.1`）。
+    pub fn from_env() -> Option<AuditLog> {
+        let path = std::env::var("AGENT_KIT_AUDIT_LOG").ok()?;
+        if path.trim().is_empty() {
+            return None;
+        }
+        let max_bytes = std::env::var("AGENT_KIT_AUDIT_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16 * 1024 * 1024);
+        Some(AuditLog { path: PathBuf::from(path), max_bytes, file: Mutex::new(None) })
+    }
+
+    /// 追加一行审计记录；非治理事件静默跳过。写失败不阻断运行（尽力而为）。
+    pub fn record(&self, event: &Value) {
+        let et = event.get("type").and_then(Value::as_str).unwrap_or("");
+        if !AUDITED.contains(&et) {
+            return;
+        }
+        let line = json!({ "ts": now_ms(), "event": event });
+        let Ok(mut line) = serde_json::to_string(&line) else { return };
+        line.push('\n');
+
+        let mut guard = match self.file.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        // 滚动：当前文件超限 → 改名 .1（覆盖旧归档），下次写入重建。
+        if let Ok(meta) = std::fs::metadata(&self.path) {
+            if meta.len() + line.len() as u64 > self.max_bytes {
+                *guard = None;
+                let rotated = self.path.with_extension("1");
+                let _ = std::fs::rename(&self.path, &rotated);
+            }
+        }
+        if guard.is_none() {
+            match std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
+                Ok(f) => *guard = Some(f),
+                Err(_) => return,
+            }
+        }
+        if let Some(f) = guard.as_mut() {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// env 变量是进程级的：审计相关断言全部持锁串行，结束时清理。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "audit-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() % 1_000_000
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn records_lifecycle_events_as_jsonl_and_skips_others() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let dir = temp_dir("jsonl");
+        let path = dir.join("audit.jsonl");
+        std::env::set_var("AGENT_KIT_AUDIT_LOG", &path);
+        std::env::remove_var("AGENT_KIT_AUDIT_MAX_BYTES");
+        let audit = AuditLog::from_env().expect("env 已设置");
+        audit.record(&json!({ "type": "tool_started", "run_id": "r-1", "name": "file_read" }));
+        audit.record(&json!({ "type": "llm_delta", "run_id": "r-1", "text": "noise" }));
+        audit.record(&json!({ "type": "run_finished", "run_id": "r-1" }));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "llm_delta 不进审计: {text}");
+        let first: Value = serde_json::from_str(lines[0]).unwrap();
+        assert!(first["ts"].is_u64(), "每行带时间戳");
+        assert_eq!(first["event"]["type"], "tool_started");
+        std::env::remove_var("AGENT_KIT_AUDIT_LOG");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rotates_when_file_exceeds_max_bytes() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let dir = temp_dir("rotate");
+        let path = dir.join("audit.jsonl");
+        std::env::set_var("AGENT_KIT_AUDIT_LOG", &path);
+        std::env::set_var("AGENT_KIT_AUDIT_MAX_BYTES", "1");
+        let audit = AuditLog::from_env().unwrap();
+        audit.record(&json!({ "type": "run_started", "run_id": "r-1" }));
+        audit.record(&json!({ "type": "run_started", "run_id": "r-2" }));
+
+        assert!(path.exists(), "滚动后新文件在原路径");
+        assert!(dir.join("audit.1").exists(), "旧内容滚动到 .1");
+        std::env::remove_var("AGENT_KIT_AUDIT_LOG");
+        std::env::remove_var("AGENT_KIT_AUDIT_MAX_BYTES");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn disabled_when_env_unset_or_blank() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("AGENT_KIT_AUDIT_LOG");
+        assert!(AuditLog::from_env().is_none());
+        std::env::set_var("AGENT_KIT_AUDIT_LOG", "  ");
+        assert!(AuditLog::from_env().is_none());
+        std::env::remove_var("AGENT_KIT_AUDIT_LOG");
+    }
+}

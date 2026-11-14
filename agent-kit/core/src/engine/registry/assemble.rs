@@ -85,6 +85,30 @@ fn missing(plugin: &str, slot: &str, required: bool, fallback: Fallback) -> Resu
     Ok(())
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 一轮 blob GC：journal + TTL 判定保留集合，删除其余文件。
+/// **空日志保护**：journal 读不到或为空 → 返回 0（不删任何文件）——
+/// 引用日志缺失时无法区分"确实无溢盘"与"日志库被误删"，宁可保守。
+pub(crate) fn blob_gc_pass(blobs: &BlobStore, sql: &SqliteStateStore, ttl_ms: i64) -> usize {
+    let Ok(journal) = sql.blob_journal() else { return 0 };
+    if journal.is_empty() {
+        return 0;
+    }
+    let now = now_ms();
+    let kept: std::collections::BTreeSet<String> = journal
+        .into_iter()
+        .filter(|(_, last_seen)| now.saturating_sub(*last_seen) <= ttl_ms)
+        .map(|(id, _)| id)
+        .collect();
+    blobs.cleanup_orphans(&kept).unwrap_or(0)
+}
+
 impl Runtime {
     pub fn build(manifest: &Manifest, pipeline: Option<&PipelineServer>, frontend: Arc<dyn Frontend>) -> Result<Runtime> {
         manifest.validate()?;
@@ -336,10 +360,9 @@ impl Runtime {
             None => builtin_context,
         };
         let mut sqlite_handle: Option<Arc<SqliteStateStore>> = None;
-        // state_store 扩展:检查点/草稿区转发(错误透传;事件持久化与 blob GC 仅 sqlite 内置后端)。
+        // state_store 扩展:检查点/草稿区转发(错误透传;事件持久化/run_index/引用日志在本地日志库)。
         let ext_state_store = manifest.resolve("state_store").extensions.first().cloned();
         let remote_state_store = ext_state_store.as_ref().and_then(|e| connected(pipeline, &e.plugin, "state_store"));
-        let state_store_is_remote = remote_state_store.is_some();
         let state_store: Arc<dyn StateStore> =
             match remote_state_store {
                 Some(conn) => Arc::new(RemoteStateStore::new(conn)),
@@ -358,37 +381,62 @@ impl Runtime {
                     }
                 }
             };
-        // 事件流持久化：检查点后端不决定可观测性。sqlite 内置后端复用同一库；
-        // 远端 state_store 额外开一个**本地 sqlite 事件日志**，让 attribute/inspect
-        // 的回放能力仍然可用（blob GC 仍依赖本地活跃 RunState，远端模式下跳过）。
-        let state = Arc::new(StateManager::with_sqlite(state_store, sqlite_handle.clone()));
-        let event_store: Option<Arc<SqliteStateStore>> = if builtin("state_store") == "sqlite" {
+        // 本地 sqlite 日志库：检查点后端不决定可观测性与 GC。
+        // - 内置 sqlite：复用检查点库（runs/events/blob_refs 同库）；
+        // - 其他后端（in_memory/file/远端）：额外开 `<state_dir>/agent-kit.db` 存
+        //   事件流 + run_index + blob 引用日志——attribute/inspect 全后端可用，
+        //   **blob GC 的 journal 也由此真正接线**（历史缺陷：remote/file/in_memory
+        //   下 journal 从不写入，启动 GC 的引用集合为空，曾把全部溢盘文件当孤儿删除）。
+        let local_sqlite: Option<Arc<SqliteStateStore>> = if sqlite_handle.is_some() {
             sqlite_handle.clone()
-        } else if state_store_is_remote {
+        } else {
             match SqliteStateStore::from_env() {
                 Ok(s) => {
-                    crate::elog!("[registry] remote state_store: local sqlite event log enabled for inspect/attribute");
+                    crate::elog!("[registry] local sqlite event log enabled (events/run_index/blob journal for GC)");
                     Some(Arc::new(s))
                 }
                 Err(e) => {
-                    crate::elog!("[registry] remote state_store: local event log unavailable ({e}); inspect/attribute will have no data");
+                    crate::elog!("[registry] local event log unavailable ({e}); inspect/attribute 无数据, blob GC 跳过删除");
                     None
                 }
             }
-        } else {
-            None
         };
-        if let Some(store) = event_store {
-            {
-                let store = store;
-                bus.subscribe(Box::new(move |e| {
-                    if let Ok(v) = serde_json::to_value(e) {
-                        let rid = v.get("run_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                        let _ = store.save_event(&rid, &v);
+        let state = Arc::new(StateManager::with_sqlite(state_store, local_sqlite.clone()));
+        if let Some(store) = local_sqlite.clone() {
+            bus.subscribe(Box::new(move |e| {
+                if let Ok(v) = serde_json::to_value(e) {
+                    let rid = v.get("run_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let _ = store.save_event(&rid, &v);
+                    // run_index 镜像：started 带 session/profile 建行；其余事件只更新状态。
+                    match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                        "run_started" => {
+                            let _ = store.upsert_run_index(
+                                &rid,
+                                v.get("session_id").and_then(|x| x.as_str()).unwrap_or(""),
+                                v.get("profile").and_then(|x| x.as_str()).unwrap_or(""),
+                                "running",
+                                None,
+                            );
+                        }
+                        "run_suspended" => { let _ = store.update_run_index_status(&rid, "suspended"); }
+                        "run_resumed" => { let _ = store.update_run_index_status(&rid, "running"); }
+                        "run_finished" => { let _ = store.update_run_index_status(&rid, "finished"); }
+                        "run_failed" => { let _ = store.update_run_index_status(&rid, "failed"); }
+                        _ => {}
                     }
-                }));
-                crate::elog!("[registry] event persistence enabled");
-            }
+                }
+            }));
+            crate::elog!("[registry] event persistence enabled");
+        }
+        // 审计日志（可选）：AGENT_KIT_AUDIT_LOG 指向 JSONL 文件时，把治理相关事件
+        // （run/tool/suspend/resume/fail）追加落盘，按大小滚动——审批与工具调用可追溯。
+        if let Some(audit) = crate::engine::audit::AuditLog::from_env() {
+            bus.subscribe(Box::new(move |e| {
+                if let Ok(v) = serde_json::to_value(e) {
+                    audit.record(&v);
+                }
+            }));
+            crate::elog!("[audit] enabled");
         }
         let team_notes = Arc::new(crate::engine::team_notes::TeamNotes::new(state.clone()));
         tools.register(Arc::new(TeamNoteWrite::new(team_notes.clone())))?;
@@ -403,50 +451,44 @@ impl Runtime {
             specs: tools.specs(),
         }))?;
 
-        // BlobStore 启动回收(后台,不阻塞装配):
-        // - 本地 state_store:扫全部 RunState 的引用 id,删无主溢盘文件;
-        // - 远端 state_store:检查点在插件侧,改为引用日志(journal)+TTL——StateManager::save
-        //   每次把当前引用刷进本地 sqlite(blob_refs 表);GC 保留日志中出现且未过 TTL 的文件,
-        //   其余视为无主删除。TTL 由 AGENT_KIT_BLOB_TTL_MS 控制,缺省 7 天。
+        // BlobStore 回收（后台，周期执行）：
+        // 纯 journal + TTL 判定——StateManager::save 每次把当前引用刷进本地 sqlite
+        // （blob_refs 表，全后端接线），GC 保留日志中出现且未过 TTL 的文件，其余删除。
+        // **空日志保护**：journal 读不到或为空时跳过删除——引用日志被误删/数据库
+        // 尚未写入时，绝不把全部溢盘文件当孤儿（历史缺陷：journal 未接线时启动 GC
+        // 曾清空整个 blobs 目录）。TTL 由 AGENT_KIT_BLOB_TTL_MS 控制（缺省 7 天），
+        // 周期由 AGENT_KIT_BLOB_GC_INTERVAL_SECS 控制（缺省 3600，0 = 仅启动一次）。
+        // 事件保留期：AGENT_KIT_EVENT_RETENTION_DAYS（缺省 30，0 = 永久）。
         {
             let blobs_for_gc = blobs.clone();
-            let state_for_gc = state.clone();
-            let remote_mode = state_store_is_remote;
+            let sql_for_gc = local_sqlite.clone();
             let ttl_ms: i64 = std::env::var("AGENT_KIT_BLOB_TTL_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(7 * 24 * 60 * 60 * 1000);
-            std::thread::spawn(move || {
-                let mut refs = std::collections::BTreeSet::new();
-                if remote_mode {
-                    if let Some(sqlite) = state_for_gc.sqlite() {
-                        if let Ok(journal) = sqlite.blob_journal() {
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis() as i64)
-                                .unwrap_or(0);
-                            for (id, last_seen) in journal {
-                                if now.saturating_sub(last_seen) <= ttl_ms {
-                                    refs.insert(id);
-                                }
-                            }
-                        }
+            let retention_days: i64 = std::env::var("AGENT_KIT_EVENT_RETENTION_DAYS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30);
+            let interval_secs: u64 = std::env::var("AGENT_KIT_BLOB_GC_INTERVAL_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(3600);
+            std::thread::spawn(move || loop {
+                if let Some(sql) = sql_for_gc.as_ref() {
+                    if retention_days > 0 {
+                        let now = now_ms();
+                        let _ = sql.delete_events_before(now - retention_days * 24 * 60 * 60 * 1000);
                     }
-                } else if let Some(sqlite) = state_for_gc.sqlite() {
-                    if let Ok(runs) = sqlite.all_run_ids() {
-                        for rid in runs {
-                            if let Ok(Some(st)) = sqlite.load_run(&rid) {
-                                for id in crate::engine::blobs::BlobStore::refs_in_state(&st) {
-                                    refs.insert(id);
-                                }
-                            }
-                        }
+                    let removed = blob_gc_pass(&blobs_for_gc, sql, ttl_ms);
+                    if removed > 0 {
+                        crate::elog!("[blobs] GC removed {removed} orphaned file(s)");
                     }
                 }
-                let removed = blobs_for_gc.cleanup_orphans(&refs).unwrap_or(0);
-                if removed > 0 {
-                    crate::elog!("[blobs] GC removed {removed} orphaned file(s)");
+                if interval_secs == 0 {
+                    break;
                 }
+                std::thread::sleep(std::time::Duration::from_secs(interval_secs));
             });
         }
 
@@ -574,5 +616,42 @@ impl Runtime {
     /// 便捷入口：指定 profile 跑一个新会话。
     pub fn run_with_profile(&self, input: &str, profile: &str) -> Result<RunState> {
         run_loop::start(self, RunRequest { input: input.to_string(), profile: Some(profile.to_string()), session_id: None, roles: vec![], parent: None })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::defaults::SqliteStateStore;
+
+    #[test]
+    fn blob_gc_pass_keeps_fresh_refs_and_never_deletes_on_empty_journal() {
+        let base = std::env::temp_dir().join(format!(
+            "gc-pass-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() % 1_000_000
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let blobs = BlobStore::new(base.join("blobs"));
+        let sql = SqliteStateStore::new(base.join("log.db")).unwrap();
+
+        // 空日志保护：journal 为空时绝不删除任何文件（日志库被误删场景）
+        let r = blobs.spill("fresh content").unwrap();
+        assert_eq!(blob_gc_pass(&blobs, &sql, 1000), 0, "空 journal → 跳过删除");
+        assert!(blobs.read(&r.id).is_ok(), "空日志不得删除溢盘文件");
+
+        // 正常 pass：journal 里的新鲜引用保留，孤儿删除
+        sql.blob_touch(std::slice::from_ref(&r.id), now_ms()).unwrap();
+        std::fs::write(base.join("blobs").join("b-orphan1234567890.txt"), "orphan").unwrap();
+        let removed = blob_gc_pass(&blobs, &sql, 60_000);
+        assert_eq!(removed, 1, "只删孤儿");
+        assert!(blobs.read(&r.id).is_ok());
+        assert!(!base.join("blobs").join("b-orphan1234567890.txt").exists());
+
+        // 过期：last_seen 落到 TTL 窗口之外 → journal 中的引用也删除
+        let _ = sql.blob_touch(std::slice::from_ref(&r.id), now_ms() - 60_000);
+        let removed2 = blob_gc_pass(&blobs, &sql, 1_000);
+        assert_eq!(removed2, 1);
+        std::fs::remove_dir_all(&base).ok();
     }
 }

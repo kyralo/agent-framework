@@ -122,7 +122,12 @@ MCP server 经 stdio 启动并完成 initialize/tools/list；发现工具按 `si
 | `AGENT_KIT_METRICS_PORT` | 不启用 | Prometheus /metrics 端口 |
 | `AGENT_KIT_TOKENS` | 不启用 | 多令牌认证（逗号分隔；任一命中即可连接） |
 | `AGENT_KIT_TLS_CERT` / `AGENT_KIT_TLS_KEY` | 不启用 | TLS 证书/私钥 PEM 路径——设置后监听升级为 TLS（SDK 用 tls 选项连接）；配置无效时基座启动失败（fail-closed） |
-| `AGENT_KIT_BLOB_TTL_MS` | 604800000（7 天） | 远端模式 blob GC 的引用存活窗口 |
+| `AGENT_KIT_BLOB_TTL_MS` | 604800000（7 天） | blob GC 的引用存活窗口（全后端） |
+| `AGENT_KIT_BLOB_GC_INTERVAL_SECS` | 3600 | blob GC 周期（0 = 仅启动一次） |
+| `AGENT_KIT_EVENT_RETENTION_DAYS` | 30 | 本地事件日志保留天数（0 = 永久） |
+| `AGENT_KIT_AUDIT_LOG` | 不启用 | 审计日志 JSONL 路径（治理事件落盘） |
+| `AGENT_KIT_AUDIT_MAX_BYTES` | 16777216 | 审计日志单文件上限（超限滚动到 .1） |
+| `AGENT_KIT_METRICS_REQUIRED` | off | `1` 时 /metrics 绑定失败 → 基座启动失败（fail-closed） |
 | `AGENT_KIT_LOG_FORMAT` | 文本 | `json` 结构化日志 |
 | `AGENT_KIT_SANDBOX_TIMEOUT_MS` | 10000 | local 沙箱执行超时 |
 | `AGENT_KIT_CODING` | off | `on` 注册 git_status/git_diff/git_commit + code_search |

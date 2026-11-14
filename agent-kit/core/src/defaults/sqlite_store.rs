@@ -71,6 +71,18 @@ impl SqliteStateStore {
             )",
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS run_index (
+                run_id      TEXT PRIMARY KEY,
+                session_id  TEXT NOT NULL,
+                profile     TEXT NOT NULL,
+                status      TEXT NOT NULL,
+                steps       INTEGER,
+                updated_at  TEXT DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_run_index_session ON run_index(session_id);",
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(SqliteStateStore { conn: Mutex::new(conn) })
     }
 
@@ -150,6 +162,82 @@ impl SqliteStateStore {
         for row in rows {
             let json = row.map_err(|e| AgentError::Storage(e.to_string()))?;
             out.push(serde_json::from_str(&json)?);
+        }
+        Ok(out)
+    }
+
+    /// 删除某时间点之前的事件（保留期修剪）；返回删除行数。
+    pub fn delete_events_before(&self, cutoff_ms: i64) -> Result<usize> {
+        on_locked(|| {
+            let conn = self.conn.lock().map_err(|_| poisoned())?;
+            // created_at 是 datetime('now') 文本（秒级 UTC）；strftime 返回 TEXT，
+            // 必须显式 CAST 成 INTEGER 再比较——SQLite 里 TEXT 与 INTEGER 比较恒为 TEXT 大。
+            let cutoff_secs = cutoff_ms / 1000;
+            let n = conn
+                .execute(
+                    "DELETE FROM events WHERE CAST(strftime('%s', created_at) AS INTEGER) < ?",
+                    params![cutoff_secs],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            Ok(n)
+        })
+    }
+
+    /// run_index：运行元数据镜像（事件日志侧维护）——检查点不在本地 sqlite 时
+    /// （in_memory/file/远端后端），`inspect --session` 仍可列出会话的运行。
+    pub fn upsert_run_index(
+        &self,
+        run_id: &str,
+        session_id: &str,
+        profile: &str,
+        status: &str,
+        steps: Option<u32>,
+    ) -> Result<()> {
+        on_locked(|| {
+            let conn = self.conn.lock().map_err(|_| poisoned())?;
+            conn.execute(
+                "INSERT INTO run_index (run_id, session_id, profile, status, steps)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT(run_id) DO UPDATE SET
+                   session_id = excluded.session_id,
+                   profile = excluded.profile,
+                   status = excluded.status,
+                   steps = COALESCE(excluded.steps, run_index.steps),
+                   updated_at = datetime('now')",
+                params![run_id, session_id, profile, status, steps],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    /// 只更新 run_index 状态（挂起/恢复/结束事件不带 session/profile 字段）。
+    pub fn update_run_index_status(&self, run_id: &str, status: &str) -> Result<()> {
+        on_locked(|| {
+            let conn = self.conn.lock().map_err(|_| poisoned())?;
+            conn.execute(
+                "UPDATE run_index SET status = ?, updated_at = datetime('now') WHERE run_id = ?",
+                params![status, run_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    /// 按会话列 run_index（steps 未知时为 None——事件流不携带步数）。
+    pub fn list_indexed_runs(&self, session_id: &str) -> Result<Vec<(String, String, Option<u32>)>> {
+        let conn = self.conn.lock().map_err(|_| poisoned())?;
+        let mut stmt = conn
+            .prepare("SELECT run_id, status, steps FROM run_index WHERE session_id = ? ORDER BY updated_at")
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut out = vec![];
+        for row in rows {
+            out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
         }
         Ok(out)
     }
@@ -304,6 +392,7 @@ mod tests {
             todos: vec![],
             revisions: 0,
             started_at_ms: 0,
+            state_version: crate::contracts::RUN_STATE_VERSION,
             failure: None,
         }
     }
@@ -363,4 +452,39 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+}
+
+#[cfg(test)]
+mod run_index_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn run_index_upsert_status_and_event_retention() {
+        let dir = std::env::temp_dir().join(format!(
+            "idx-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() % 1_000_000
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStateStore::new(dir.join("log.db")).unwrap();
+
+        store.upsert_run_index("r-1", "s-1", "default", "running", None).unwrap();
+        store.update_run_index_status("r-1", "finished").unwrap();
+        let rows = store.list_indexed_runs("s-1").unwrap();
+        assert_eq!(rows, vec![("r-1".into(), "finished".into(), None)]);
+
+        // 重启/恢复后重写：保留已有 steps，覆盖状态
+        store.upsert_run_index("r-1", "s-1", "default", "failed", Some(7)).unwrap();
+        let rows = store.list_indexed_runs("s-1").unwrap();
+        assert_eq!(rows[0].1, "failed");
+        assert_eq!(rows[0].2, Some(7));
+
+        // 事件保留期修剪
+        store.save_event("r-1", &json!({"type": "run_started"})).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+        assert_eq!(store.delete_events_before(now + 1000).unwrap(), 1);
+        assert!(store.load_events("r-1").unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

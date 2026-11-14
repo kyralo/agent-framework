@@ -329,3 +329,119 @@ fn documented_builtin_values_exist_in_slots() {
         }
     }
 }
+
+/// 文档中的"统一事件 / 类型（N 种）"清单行必须恰好枚举 events.rs 的全部变体名——
+/// 历史缺陷：文档引用过不存在的 `team_note`、漏过 `eval_completed`/`delegate_started`。
+/// 只校验数量（原断言）抓不住名字漂移，这里按名字集合校验。
+#[test]
+fn documented_event_name_lists_match_enum() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/contracts/events.rs"))
+        .expect("read events.rs");
+    let body = src.split("pub enum Event {").nth(1).expect("enum Event missing");
+    let body = body.split("\n}").next().expect("enum body");
+    let mut expected = BTreeSet::new();
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with("///") || t.starts_with("//") || t.is_empty() {
+            continue;
+        }
+        let name: String = t.chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_').collect();
+        if name.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+            // serde rename_all = "snake_case"：小写驼峰转下划线
+            let mut snake = String::new();
+            for (i, c) in name.chars().enumerate() {
+                if c.is_ascii_uppercase() {
+                    if i > 0 {
+                        snake.push('_');
+                    }
+                    snake.push(c.to_ascii_lowercase());
+                } else {
+                    snake.push(c);
+                }
+            }
+            expected.insert(snake);
+        }
+    }
+    assert!(expected.len() >= 10, "events.rs 解析异常: {expected:?}");
+
+    let mut matched_lines = 0usize;
+    for file in doc_files() {
+        let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        for (li, line) in text.lines().enumerate() {
+            if !line.contains("统一事件") && !line.contains("类型（15 种）") {
+                continue;
+            }
+            matched_lines += 1;
+            // 反引号段内按 '/' 再切（runbook 用 `a/b/c` 形式），取纯小写标识符片段
+            let mut tokens = BTreeSet::new();
+            for seg in line.split('`').skip(1).step_by(2) {
+                for part in seg.split('/') {
+                    let p = part.trim();
+                    if !p.is_empty() && p.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+                        tokens.insert(p.to_string());
+                    }
+                }
+            }
+            let missing: Vec<_> = expected.difference(&tokens).collect();
+            assert!(
+                missing.is_empty(),
+                "{}:{} 事件清单缺少 {:?}——事件增减必须同步文档清单",
+                file.display(),
+                li + 1,
+                missing
+            );
+            let extra: Vec<_> = tokens.difference(&expected).collect();
+            // 允许清单行里的非事件名：`event`/`events`（帧类型字样）与事件通用字段
+            // （`run_id`/`parent_run_id`/`session_id`/`profile`）——除此之外的名字
+            // 必须是真实事件（曾抓到不存在的 `team_note`）。
+            const ALLOWED: [&str; 6] = ["event", "events", "run_id", "parent_run_id", "session_id", "profile"];
+            let unexpected: Vec<_> = extra.iter().filter(|t| !ALLOWED.contains(&t.as_str())).collect();
+            assert!(
+                unexpected.is_empty(),
+                "{}:{} 引用了不存在的事件 {:?}——事件名必须与 events.rs 一致",
+                file.display(),
+                li + 1,
+                unexpected
+            );
+        }
+    }
+    assert!(matched_lines >= 3, "事件清单行被删空（integration/runbook/protocol 应各有一行），仅匹配 {matched_lines} 行");
+}
+
+/// protocol.md 的控制连接方法表必须与 supervisor 的 dispatch 完全一致——
+/// 历史缺陷：`status` 实现并暴露后文档方法表漏了它。
+#[test]
+fn control_methods_table_matches_supervisor() {
+    let sup = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine/supervisor.rs"))
+        .expect("read supervisor.rs");
+    let mut methods = BTreeSet::new();
+    let mut rest = sup.as_str();
+    while let Some(i) = rest.find("(\"agent\", \"") {
+        let after = &rest[i + "(\"agent\", \"".len()..];
+        if let Some(end) = after.find('"') {
+            methods.insert(after[..end].to_string());
+        }
+        rest = after;
+    }
+    assert!(methods.contains("run"), "dispatch 解析异常: {methods:?}");
+
+    let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/reference/protocol.md"))
+        .expect("read protocol.md");
+    let section = doc.split("## 控制连接").nth(1).expect("控制连接章节缺失");
+    let section = section.split("\n## ").next().expect("章节边界");
+    let mut doc_methods = BTreeSet::new();
+    for line in section.lines() {
+        if let Some(row) = line.trim_start().strip_prefix("| `") {
+            if let Some(end) = row.find('`') {
+                let m = &row[..end];
+                if m != "method" {
+                    doc_methods.insert(m.to_string());
+                }
+            }
+        }
+    }
+    assert_eq!(
+        doc_methods, methods,
+        "protocol.md 控制方法表与 supervisor dispatch 不一致"
+    );
+}

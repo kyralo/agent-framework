@@ -160,13 +160,13 @@ fallback = "builtin"
 - **多智能体（共享黑板 + 定向消息）**：内置 `team_note_write`/`team_note_read` 会话级团队笔记，同会话所有运行（含子运行）可见，存储复用草稿区受 64 KiB 上限约束；`team_note_write` 支持 `to` 定向收件人（run_id/profile 名），`team_note_read` 用 `for` 只看广播与发给自己的条目。
 - **规划（Planning）**：引擎内置待办板机制——`todo_write` 工具供模型自我规划/重规划（当前计划每步注入 system 提示）；Planner 槽位的分解结果自动种子化为初始待办（plan-then-execute）；待办随检查点保存，挂起/恢复不丢计划，变更发 `todo_updated` 事件。分解与重规划的策略归模型/扩展。
 - **token 成本**：工具结果超过 `limits.result_ref_bytes`（缺省 64 KiB）即溢盘为引用，历史留摘要、模型经内置 `read_reference` 按需读取；上下文组装按 `limits.context_budget`（缺省 24000 字符）两级压缩并发布 `context_compressed` 事件。检查点的 file 后端按消息级增量追加（每步 O(新增) 而非 O(全部历史)）。
-- 没有心跳与断线重连；管线增量历史传输与大负载二进制编码未做。
+- 没有心跳与断线重连；控制面无单运行取消（预算/关停兜底）；管线增量历史传输与大负载二进制编码未做。
 - 入口的任务串行：控制连接上同一时刻只有一个在途任务（事件本身已实时推送）。
 - **沙箱覆盖命令执行**：`sandbox.builtin = "local"` 显式配置后，`run_command` 与 coding 工具（git 三件套）的命令执行都经 `Sandbox::exec`（工作区 cd + 超时强杀 + 输出上限，非隔离；git 参数经 shell 引用转义防注入；工作区根 = manifest `[sandbox.config] workdir` > `AGENT_KIT_WORKDIR` > cwd，远端沙箱的目录语义由插件定义）；`deny`（默认）不注册 `run_command`、coding 工具直接执行（受 RBAC/审批管控）。文件三件套是 fs 操作而非命令执行——`AGENT_KIT_WORKDIR` 路径约束即其边界，不经沙箱；code_search 只读文件内容，同样不经沙箱。本地与 MCP 工具受各自 `ToolSpec.timeout_ms` 硬超时约束：超时返回错误结果、运行继续（同步 trait 无抢占式取消，卡死的调用线程被放弃）。
 - 基座与入口默认本机回环明文 TCP + 随机口令；跨机部署可启用 TLS（`AGENT_KIT_TLS_CERT/KEY`）与多令牌（`AGENT_KIT_TOKENS`）——TLS 下插件连接须走明文（见已知限制）。
 - 基座二进制的分发（按平台打进 jar、版本校验）尚未做，目前由使用者指定路径。
-- 会话状态在内核；检查点默认在内存，清单选 `state_store: file` 后跨重启持久化（file 后端按消息级增量追加，每步写入 O(新增消息)）。
+- 会话状态在内核；检查点默认在内存，清单选 `state_store: file` 后跨重启持久化（file 后端按消息级增量追加，每步写入 O(新增消息)）。检查点带 `state_version`——高于引擎版本的检查点明确拒绝加载。
 - **真实模型接入**：Rust 基座只内置确定性 `echo`（测试/降级）；真实模型经 SDK 的 OpenAI 兼容适配器或自写 llm 插件接入（三语言 SDK 均内置适配器），不在基座内捆绑 HTTP 客户端。
-- **远端 state_store 的事件回放与 GC**：检查点/草稿区走远端；引擎额外在 `AGENT_KIT_STATE_DIR` 维护本地 sqlite 事件日志（`attribute`/`inspect` 仍可回放），blob GC 依据本地引用日志 + TTL（`AGENT_KIT_BLOB_TTL_MS`，缺省 7 天）执行。
+- **事件回放与 blob GC（全后端）**：本地 sqlite 日志库（`AGENT_KIT_STATE_DIR/agent-kit.db`）承载事件流 + run_index + blob 引用日志，任何检查点后端下 `inspect`/`attribute` 都可用；blob GC 周期执行（journal + TTL，缺省 7 天 / 1h；空日志保护——日志缺失时绝不误删溢盘文件）；审计日志 `AGENT_KIT_AUDIT_LOG`（治理事件 JSONL 落盘 + 滚动）；事件保留期 `AGENT_KIT_EVENT_RETENTION_DAYS`（缺省 30 天）。
 - **沙箱覆盖面**：命令执行（`run_command` 与 git 三件套）经沙箱路由（`deny`/未配置时 git 直接执行，受 RBAC/审批管控）；文件三件套有工作区路径约束、code_search 只读——均不经沙箱。`local` 沙箱本身非隔离。
 - 同步 trait + 标准库线程，未引入异步运行时；并发会话数吃紧时再依据基准决定。

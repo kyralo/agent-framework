@@ -234,6 +234,15 @@ pub struct Suspension {
     pub nonce: String,
 }
 
+/// 检查点格式版本（写入 `RunState.state_version`）。
+/// 读取时高于本引擎支持的版本即拒绝加载（见 `StateManager::load`）——
+/// 未来格式破坏性变更时升版本号，旧引擎给出明确错误而不是静默解析错乱。
+pub const RUN_STATE_VERSION: u32 = 1;
+
+fn default_run_state_version() -> u32 {
+    RUN_STATE_VERSION
+}
+
 /// 一次运行的完整状态，同时也是检查点的内容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunState {
@@ -266,6 +275,10 @@ pub struct RunState {
     /// 的剩余时限，而不是把整个时限重新送给一次恢复的运行。旧检查点缺省 0（视为不限时）。
     #[serde(default)]
     pub started_at_ms: u64,
+    /// 检查点格式版本。旧检查点（无此字段）按当前版本对待——迄今为止的格式变更
+    /// 都是"新增带缺省值的字段"，向后兼容；高于引擎支持版本的检查点拒绝加载。
+    #[serde(default = "default_run_state_version")]
+    pub state_version: u32,
     pub failure: Option<String>,
 }
 

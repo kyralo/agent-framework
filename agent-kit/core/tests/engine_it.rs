@@ -1311,6 +1311,7 @@ fn resume_after_run_deadline_is_rejected() {
         todos: vec![],
         revisions: 0,
         started_at_ms: started_at,
+        state_version: agent_kit::contracts::RUN_STATE_VERSION,
         failure: None,
     };
     rt.state.save(&state).unwrap();
@@ -2506,4 +2507,64 @@ fn mcp_manifest_rejects_non_string_args_elements() {
                 "command":"npx","args":["-y",42]}}}}}"#).unwrap();
     let err = m.validate().unwrap_err();
     assert!(err.to_string().contains("config.args elements must all be strings"), "{err}");
+}
+
+#[test]
+fn restart_with_file_backend_keeps_spilled_references_readable_after_gc() {
+    // 回归（数据丢失）：blob 引用日志（journal）曾只在内置 sqlite 后端接线——
+    // file/in_memory/remote 后端下，重启后的装配 GC 引用集合为空，把全部溢盘
+    // 文件当孤儿删除，read_reference 全部失效。修复后本地日志库全后端接线，
+    // GC 依据 journal + TTL 判定，活跃引用不被误删。
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let dir = std::path::PathBuf::from(format!("/tmp/ak-gc-restart-{}-{}", std::process::id(), nanos % 1_000_000));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // TEST_DIR 是 BlobStore 根（from_env 再拼 blobs/ 子目录）
+    agent_kit::engine::blobs::BlobStore::set_test_dir(dir.clone());
+    let prev_state_dir = std::env::var("AGENT_KIT_STATE_DIR").ok();
+    std::env::set_var("AGENT_KIT_STATE_DIR", &dir);
+    let blob_dir = dir.join("blobs");
+
+    let big = "y".repeat(50_000);
+    let m = manifest(r#""limits":{"result_ref_bytes":1000},"layers":{"foundation":{"state_store":{"builtin":"file"}}}"#);
+
+    // 第一段生命周期：溢盘一个大结果
+    let mut rt1 = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    rt1.tools.register(Arc::new(BigTool { name: "big".into(), content: big.clone() })).unwrap();
+    rt1.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("b1", "big", json!({}))]),
+        Message::assistant("done"),
+    ]);
+    let st = rt1.run("go").unwrap();
+    let tool_msg = st.messages.iter().find(|m| m.tool_call_id.as_deref() == Some("b1")).unwrap();
+    let ref_id = tool_msg.content.split("reference ").nth(1).unwrap().split(';').next().unwrap().trim().to_string();
+    let blob_file = blob_dir.join(format!("{ref_id}.txt"));
+    assert!(blob_file.exists(), "溢盘文件存在: {blob_file:?}");
+    // journal 必须接线：任何检查点后端的 save 都要把引用刷进本地日志库——
+    // 否则 GC 只能靠空日志保护"不删"，长期退化成永不回收（存储泄漏）。
+    let log = agent_kit::defaults::SqliteStateStore::new(dir.join("agent-kit.db")).unwrap();
+    assert!(
+        log.blob_journal().unwrap().iter().any(|(id, _)| *id == ref_id),
+        "blob 引用日志必须包含 {ref_id}（file 后端也要写 journal）"
+    );
+    drop(rt1);
+
+    // "重启"：重建 Runtime——装配 GC 会跑一轮。给后台线程留出执行窗口。
+    let rt2 = Runtime::build(&m, None, Arc::new(CliFrontend)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(blob_file.exists(), "重启 GC 后活跃引用的溢盘文件必须保留: {blob_file:?}");
+
+    let read = rt2.tools.get("read_reference").expect("read_reference 已注册");
+    let out = read.invoke(
+        &CallCtx { session_id: "s".into(), run_id: "r-x".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] },
+        &json!({"id": ref_id}),
+    ).unwrap();
+    assert_eq!(out.content, big, "重启后引用内容完整可读");
+
+    agent_kit::engine::blobs::BlobStore::set_test_dir(std::path::PathBuf::from(format!("/tmp/ak-blobs-{}", std::process::id())));
+    match prev_state_dir {
+        Some(v) => std::env::set_var("AGENT_KIT_STATE_DIR", v),
+        None => std::env::remove_var("AGENT_KIT_STATE_DIR"),
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }

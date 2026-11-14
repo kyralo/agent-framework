@@ -14,7 +14,7 @@ RUN cargo build --release
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
+    ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 # 非 root 用户
@@ -28,9 +28,9 @@ COPY --from=builder /build/target/release/agent-kit /app/agent-kit
 # 默认清单（可被 volume 覆盖）
 COPY manifest.minimal.json /app/manifest.json
 
-# 健康检查
+# 健康检查：探 /healthz（基座真实在服务），而不是只校验清单文件
 HEALTHCHECK --interval=30s --timeout=3s --retries=3 \
-    CMD /usr/local/bin/agent-kit validate --manifest /app/manifest.json || exit 1
+    CMD curl -sf http://127.0.0.1:${AGENT_KIT_METRICS_PORT:-9090}/healthz || exit 1
 
 # 指标端口（可选）
 ENV AGENT_KIT_METRICS_PORT=9090

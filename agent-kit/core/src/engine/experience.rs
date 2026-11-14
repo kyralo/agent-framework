@@ -95,6 +95,7 @@ mod tests {
             todos: vec![],
             revisions: 0,
             started_at_ms: 0,
+            state_version: crate::contracts::RUN_STATE_VERSION,
             failure: None,
         }
     }
