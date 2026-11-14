@@ -61,8 +61,8 @@ fn ctx_of(state: &RunState) -> CallCtx {
     }
 }
 
-/// 异步 delegate 注册表：handle -> 状态与结果。内存态（进程重启即失），
-/// 异步委派定位为"尽力而为的后台子任务"；需要持久结果的用同步 delegate。
+/// 异步 delegate 注册表：handle -> 状态与结果。条目持久化落 scratch（重启后中断
+/// 子运行可经 agent.resume 续跑）；进程退出时未完成的子运行被放弃（尽力而为）。
 pub struct AsyncDelegateRegistry {
     entries: std::sync::Mutex<std::collections::BTreeMap<String, AsyncDelegateEntry>>,
     next: AtomicU64,

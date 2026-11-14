@@ -27,7 +27,7 @@
 | 预算再协商（父向异步子转入步数，总上限不破） | ✅ | 内置工具 `budget_grant {handle, steps}` | [协作设计](../engineering/design/collaboration.md) |
 | typed channels（schema 校验 + replace/append/merge） | ✅ | 内置工具 `channel_write/read` | [typed channels](../engineering/design/typed-channels.md) |
 | 异步委派重启恢复（中断子运行转挂起可续跑） | ✅ | `agent.resume` / `delegate_result`（interrupted 视图） | [协作设计](../engineering/design/collaboration.md) |
-| TLS（rustls，控制+插件共用监听） | ✅ | `AGENT_KIT_TLS_CERT/KEY`；SDK `tls/tlsInsecure` 选项 | [安全指南](../guides/security-rbac.md) |
+| TLS（rustls，控制连接；插件连接须明文） | ✅ | `AGENT_KIT_TLS_CERT/KEY`；SDK `tls/tlsInsecure` 选项 | [安全指南](../guides/security-rbac.md) |
 | 多令牌认证（AGENT_KIT_TOKENS 集合） | ✅ | env | [安全指南](../guides/security-rbac.md) |
 | 待办板（planner 结果种子化 + 模型重规划） | ✅ | 内置工具 `todo_write` | [engine-internals](../architecture/engine-internals.md) |
 | 会话草稿区（外循环编排状态，随检查点落盘） | ✅ | SDK `scratchPut/scratchGet` | [协议参考](../reference/protocol.md) |
@@ -38,7 +38,7 @@
 |---|---|---|---|
 | 文件三件套（读/精确替换/整写，工作区约束） | ✅ | `file_read` / `file_edit` / `file_write` | [工具设计](../engineering/design/tools-and-sandbox.md) |
 | git 三件套 + 代码搜索 | ✅ | `AGENT_KIT_CODING=on` | [工具设计](../engineering/design/tools-and-sandbox.md) |
-| 沙箱（本地命令隔离执行；deny 默认） | ✅ | manifest `sandbox.builtin = "local"` | [工具设计](../engineering/design/tools-and-sandbox.md) |
+| 沙箱（本地命令执行，非隔离；deny 默认） | ✅ | manifest `sandbox.builtin = "local"` | [工具设计](../engineering/design/tools-and-sandbox.md) |
 | MCP stdio 客户端（多路复用/超时/side_effect） | ✅ | tools 槽位 `builtin = "mcp"` | [工具设计](../engineering/design/tools-and-sandbox.md) |
 | 大结果溢盘 + 按需读取 | ✅ | 自动（`result_ref_bytes`）+ `read_reference` | [上下文指南](../guides/context-engineering.md) |
 | 工具索引模式（>20 个工具自动降 token） | ✅ | 自动 | [tool_detail](../guides/tool-development.md) |
@@ -57,7 +57,7 @@
 | 功能 | 状态 | 入口 | 深入文档 |
 |---|---|---|---|
 | 预算两级压缩（工具结果截断→消息丢弃） | ✅ | `limits.context_budget` | [context-engineering](../guides/context-engineering.md) |
-| 分层组装 + LLM 摘要器 | ✅ | `context.builtin = "layered"` | [context-engineering](../guides/context-engineering.md) |
+| 分层组装 + LLM 摘要器 | ✅ | `context.builtin = "layered"` + `summarizer = "llm"` | [context-engineering](../guides/context-engineering.md) |
 | 增量历史（只传后缀，provider 缓存友好） | ✅ | 管线自动 | [管线设计](../engineering/design/pipeline-protocol.md) |
 
 ## 6. 安全与治理

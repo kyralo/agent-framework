@@ -95,9 +95,11 @@ pub fn serve_base(manifest_path: &str, listen: Option<&str>, exit_on_stdin_eof: 
     let listen = listen.unwrap_or(&manifest.pipeline.listen).to_string();
     // 认证：AGENT_KIT_TOKENS（逗号分隔集合）优先，兼容 AGENT_KIT_TOKEN（单令牌）；
     // TLS：AGENT_KIT_TLS_CERT/KEY 设置后监听升级为 TLS（连接方需用原生 TLS 客户端）。
+    // fail-closed：配置存在但无效（路径不可读/PEM 解析失败）直接启动失败——
+    // 静默回落明文会让"以为加密了"的部署裸奔。
     let tokens = crate::engine::transport::tls::accepted_tokens();
-    let tls = crate::engine::transport::tls::TlsConfig::from_env()
-        .and_then(|c| c.server_acceptor().ok());
+    let tls = crate::engine::transport::tls::acceptor_from_env()
+        .map_err(AgentError::Pipeline)?;
 
     // Prometheus 端点：环境变量优先，其次 manifest `pipeline.metrics_port`。
     // （在 manifest 被 start_with 移动前读取；端点渲染全局共享 Metrics 的真实数据。）

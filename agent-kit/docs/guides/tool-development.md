@@ -98,7 +98,7 @@ class MyTool(Tool):
 | `file_edit(path, old_string, new_string)` | write(需审批) | **旧串必须恰好出现 1 次**:0 次报错+最接近候选;多次报错并要求加上下文消歧 |
 | `file_write(path, content)` | write | 自动建父目录;整文件重写 |
 
-三者共享 `resolve_path` 安全层:限定 `AGENT_KIT_WORKDIR` 内,拒绝绝对路径与 `..` 逃逸。
+三者共享 `Workspace` 安全层:限定工作区根(manifest workdir > `AGENT_KIT_WORKDIR` > cwd)内,拒绝绝对路径与 `..`;canonicalize 前缀断言防符号链接逃逸。
 
 **环境变量开关**:`AGENT_KIT_RAG=on` → `retrieval_add/search`;`AGENT_KIT_MEMORY=on` → `memory_write/read`(见[记忆指南](memory-and-rag.md));`AGENT_KIT_SKILLS_DIR=skills` → `skill_load`(见下)。
 

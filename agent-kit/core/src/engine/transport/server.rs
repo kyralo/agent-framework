@@ -332,6 +332,12 @@ fn read_loop(mut reader: TcpStream, inner: &ConnInner) {
 
 type Registry = Arc<Mutex<BTreeMap<String, Arc<PluginConn>>>>;
 
+/// 握手阶段（等 hello 帧）的 socket 读超时：挡住"连上不发话"的死连接。
+/// **握手完成后必须清除**——插件响应（llm_timeout_ms 缺省 120s）与控制请求的等待
+/// 都由协议层 deadline 承载；SO_RCVTIMEO 若一直保留，任何超过它的慢响应/空闲连接
+/// 都会被内核误判为断开（慢 LLM 调用失败、空闲插件被关、空闲控制连接会关停基座）。
+pub const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Clone)]
 pub struct PipelineServer {
     plugins: Registry,
@@ -360,6 +366,17 @@ impl PipelineServer {
         tokens: Option<Vec<String>>,
         tls: Option<Arc<rustls::ServerConfig>>,
     ) -> Result<PipelineServer> {
+        Self::start_with_tls_handshake_timeout(manifest, addr, tokens, tls, HANDSHAKE_READ_TIMEOUT)
+    }
+
+    /// 握手读超时可注入的变体（测试用小超时验证"握手后清除"语义，生产走默认）。
+    pub fn start_with_tls_handshake_timeout(
+        manifest: Arc<Manifest>,
+        addr: &str,
+        tokens: Option<Vec<String>>,
+        tls: Option<Arc<rustls::ServerConfig>>,
+        handshake_timeout: Duration,
+    ) -> Result<PipelineServer> {
         let tls_config = tls.clone();
         let listener = TcpListener::bind(addr)
             .map_err(|e| AgentError::Pipeline(format!("cannot listen on {addr}: {e}")))?;
@@ -374,9 +391,10 @@ impl PipelineServer {
         thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(stream) = conn else { continue };
-                // socket 层选项（TCP_NODELAY / SO_RCVTIMEO=10s）在 TLS 包裹前设置——
-                // 两种流都作用于底层 socket；控制长连接的空闲由协议层承载（见 runbook）。
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                // socket 层选项（TCP_NODELAY / 握手读超时）在 TLS 包裹前设置——两种流
+                // 都作用于底层 socket。超时只保护握手（等 hello 帧）；握手完成后由
+                // handle_connection 清除，慢响应/空闲由协议层 deadline 承载。
+                let _ = stream.set_read_timeout(Some(handshake_timeout));
                 let _ = stream.set_nodelay(true);
                 let manifest = manifest.clone();
                 let handle = handle.clone();
@@ -489,11 +507,14 @@ fn handle_connection(
     if !super::tls::token_ok(token, hello.token.as_deref()) {
         return refuse(&mut stream, "bad token");
     }
+    // 握手已完成（hello 帧读到、令牌已校验）——清除 accept 层的握手读超时。
+    // 之后是长连接语义：插件响应/控制请求的等待由协议层 deadline 承载，socket 层
+    // 超时若保留会把慢 LLM 响应、空闲插件、空闲控制连接误判为断开（控制连接断开
+    // 还会连带关停整个基座）。
+    stream.set_socket_options(None);
     match hello.role.as_str() {
         "" | "plugin" => {}
         "control" => {
-            // 入口连接是长连接，可能长时间空闲——读超时在 accept 层已按 10s 设置，
-            // TLS/普通流对控制连接的空闲容忍由读循环按帧等待（无整读超时）实现。
             return crate::engine::supervisor::serve_control(stream, &first, manifest, server, &server.supervisor_state);
         }
         other => return refuse(&mut stream, &format!("unknown role '{other}'")),

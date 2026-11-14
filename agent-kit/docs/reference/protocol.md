@@ -72,6 +72,7 @@ Rust 基座与对外扩展层（各语言 SDK）之间的通信约定。协议�
 | --- | --- | --- |
 | `run` | `{ input, profile?, session_id?, roles? }` | 运行结果（见下） |
 | `resume` | `{ resume_token, approve }` | 运行结果 |
+| `status` | 无 | `{ status: "ready"/"draining", in_flight, events_total, uptime_secs, version }`（健康检查 / readiness 探针） |
 | `list_runs` | 无 | `{ runs: [{ run_id, profile, depth, parent_run_id, session_id, status: "running"/"suspended", steps, started_at_ms }] }`——本基座进程内全部活跃运行（多 Agent 寻址入口） |
 | `scratch_put` | `{ session_id, namespace, value }` | `{}` |
 | `scratch_get` | `{ session_id, namespace }` | `{ value }`，不存在为 `null` |
@@ -80,7 +81,7 @@ Rust 基座与对外扩展层（各语言 SDK）之间的通信约定。协议�
 **运行结果**：`{ run_id, session_id, status, answer, steps, events, resume_token, suspended_reason }`
 
 - `status`：`finished`、`suspended`、`failed`；挂起时 `answer` 为 `null`，`resume_token` 有值，令牌只能用一次。
-- `events`：这一次调用期间发布的事件，含子运行。每个事件带 `run_id`；`run_started` 另带 `parent_run_id`、`session_id`、`profile`。类型：`run_started`、`llm_delta`、`context_compressed`、`todo_updated`、`review_looped`、`eval_completed`、`llm_responded`、`tool_started`、`tool_finished`、`run_suspended`、`run_resumed`、`run_finished`、`run_failed`。
+- `events`：这一次调用期间发布的事件，含子运行。每个事件带 `run_id`；`run_started` 另带 `parent_run_id`、`session_id`、`profile`。类型（15 种）：`run_started`、`llm_delta`、`context_compressed`、`todo_updated`、`review_looped`、`eval_completed`、`delegate_started`、`llm_usage`、`llm_responded`、`tool_started`、`tool_finished`、`run_suspended`、`run_resumed`、`run_finished`、`run_failed`。
 - **实时事件推送**：run/resume 期间产生的每个事件会作为 `event` 帧（`id` 为空，`payload` 即事件本身）立即写到控制连接——入口在等待响应期间就能看到 `llm_delta` 等增量。旧入口按 id 匹配响应、跳过事件帧即可，完全向后兼容；响应的 `events` 字段仍带完整集合。
 - `llm_delta`：模型输出的流式增量（带 `step` 与 `text`）。非流式的模型层也会发一条完整文本，前端订阅同一种事件即可。
 - `run` 的 `profile` 缺省为 `default`；`session_id` 缺省为新会话，给定则接入已有会话（共享草稿区）。
@@ -111,10 +112,10 @@ Rust 基座与对外扩展层（各语言 SDK）之间的通信约定。协议�
 | `evals` | replace | `evaluate` | `{ expected, actual }` | `{ passed: bool, detail }`（fail-closed） |
 | `memory` | replace | `remember` / `recall` | `{ key, value }` / `{ query }` | `{}` / `{ notes: [string] }`（错误透传） |
 | `sandbox` | replace | `exec` | `{ command }` | `{ stdout, stderr, exit_code }`（超时/输出上限由插件侧负责） |
-| `state_store` | replace | `save_run` / `load_run` | `{ state: RunState }` / `{ run_id }` | `{}` / `{ state: RunState\|null }`（错误透传；单检查点上限 8MiB，超限 fail-closed 提示切换内置后端；远端后端启用本地 sqlite 事件日志供 inspect/attribute 回放，blob GC 仍跳过） |
+| `state_store` | replace | `save_run` / `load_run` | `{ state: RunState }` / `{ run_id }` | `{}` / `{ state: RunState\|null }`（错误透传；单检查点上限 8MiB，超限 fail-closed 提示切换内置后端；远端后端启用本地 sqlite 事件日志供 inspect/attribute 回放，blob GC 经本地引用日志 + TTL 执行） |
+| `state_store` | replace | `save_scratch` / `load_scratch` | `{ session_id, scratch }` / `{ session_id }` | `{}` / `{ scratch: object\|null }` |
 
 > delegate 工具的 `async = true` 变体在内核线程池外驱动子运行并返回 handle——它是引擎机制（同一棵预算树、同一事件流），不是协议层寻址；`delegate_result` 是内置查询工具。
-| `state_store` | replace | `save_scratch` / `load_scratch` | `{ session_id, scratch }` / `{ session_id }` | `{}` / `{ scratch: object\|null }` |
 
 hook 六类挂点整体 fail-open（传输故障不阻断主流程），仅 `intercept`/改写响应按上表生效；三语言 SDK 六类全部分发，本地 Rust hook 与管线扩展行为对等。
 

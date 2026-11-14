@@ -61,6 +61,7 @@
 | R10 后 | 238 声明 / 233 实跑（+5i bench；workdir/metrics_port/child_run_id 落地） | 25 | 24 | 34 |
 | R11 后 | 239 声明 / 234 实跑（+5i bench；run_command 工作区 cd 落地） | 25 | 24 | 34 |
 | R12 后 | 242 声明 / 237 实跑（+5i bench；RunRegistry + agent.list_runs + 收件箱自动投递 + 三语言 listRuns） | 26 | 25 | 35 |
-| R13 后（当前） | 遗留项功能全部落地：workdir per-Runtime、symlink 防护、全槽位熔断、blob GC、委派持久化恢复、budget_grant、typed channels、--judge-profile、TLS+多令牌（Rust 246 声明/241 实跑 with test-tls） | 26 | 25 | 35 |
+| R13 后 | 遗留项功能全部落地：workdir per-Runtime、symlink 防护、全槽位熔断、blob GC、委派持久化恢复、budget_grant、typed channels、--judge-profile、TLS+多令牌（Rust 246 声明/241 实跑 with test-tls） | 26 | 25 | 35 |
+| R15 后（当前） | 正确性修复：握手后清除 10s 读超时（慢响应/空闲连接不再误断，含变异验证）、git_diff ref 选项注入防御、悬空 symlink 逃逸拒绝、code_search 符号链接/超大文件防护、5 处 UTF-8 边界 panic（truncate_utf8）、TLS 配置 fail-closed、沙箱 >64KB 输出死锁（并发排水）、TS 握手超时对齐基座；文档全面回写（Rust 262 声明/257 实跑 with test-tls） | 26 | 25 | 35 |
 
 （i = ignored bench；数字为各轮全量回归实测，命令见 [ci-cd](../engineering/ci-cd.md)。）

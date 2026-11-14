@@ -14,9 +14,9 @@
 | 全链路可观测 | 事件总线 | 所有事件带 run_id/parent_run_id；控制连接实时推送；attribute/inspect 回放 |
 | 进程级排空 | ASYNC_RUNNING 计数 | serve_base draining 同时等待控制在途任务与后台异步子运行 |
 
-**缺失清单（按依赖顺序）**：① Agent 运行实例的身份/寻址（profile 是静态配置名，不是 live 句柄）；
-② 对等通信（非父子的 agent 间通道）；③ 每 profile 模型路由 ✅ 已落地（`profile.llm`）；
-④ typed 状态通道（黑板是无 schema 的字符串板）；⑤ 跨 agent 取消与预算再协商。
+**缺失清单（按依赖顺序，全部已落地）**：① 运行实例身份/寻址 ✅（`RunRegistry` + `agent.list_runs`）；
+② 对等通信 ✅（收件箱定向消息 + 自动投递）；③ 每 profile 模型路由 ✅（`profile.llm`）；
+④ typed 状态通道 ✅（`channel_write/read`）；⑤ 跨 agent 取消与预算再协商 ✅（handle 级联取消 + `budget_grant` 授予方向）。
 
 ## 方案评估：三条路径
 
@@ -43,17 +43,17 @@
    目标运行的 inbox（而非共享板），`team_note_read` 从自己的 inbox 消费——定向消息从
    "过滤过的共享板"升级为"真正的信箱"，语义清晰且实现只是换存储位置。
 3. **delegate 增强**：`delegate` 已支持按 profile 寻址（静态 agent 定义）与
-   `async`（✅ 已落地，经 `delegate_result` 轮询/取消）；`await`/超时参数与按
-   run_id 寻址已运行实例（`delegate_to`，agent 间对话往返）在路线图。
+   `async`（✅ 已落地，经 `delegate_result` 轮询/取消）；agent 间对话往返已由收件箱
+   自动投递实现（发消息 → 目标下一组装周期看到 → 定向回复）；`await`/超时参数仍路线图。
 4. **每 profile 模型**（✅ 已落地）：`profile.llm` 按命名模型路由。
 5. **跨 agent 取消/预算**：树预算已覆盖同步树；异步子运行挂到父的 Budget 上（✅）；
-   取消经 handle 级联 ✅ 已落地（组合标记沿树传播，嵌套异步同样到点即停）；跨 agent 预算再协商在路线图。
+   取消经 handle 级联 ✅ 已落地（组合标记沿树传播，嵌套异步同样到点即停）；跨 agent 预算再协商（授予方向）✅ `budget_grant` 已落地。
 
 - ✅ 协议零改动、SDK 零改动（工具与事件即接口）。
 - ✅ 与"防污染隔离"正交：寻址/收件是机制，谁该收到什么消息是策略。
 - ⚠️ 局限：单基座进程内——跨进程/跨机 agent 需要方案 A 或把 inbox 落到共享存储。
 
-**结论：推荐。第一阶段与 inbox 投递均已落地；剩余第二阶段为 agent 间对话往返（delegate_to，路线图）。**
+**结论：推荐。运行注册表、inbox 投递与 agent 间对话往返均已落地。**
 
 ### 方案 C：黑板升级为 typed channels
 

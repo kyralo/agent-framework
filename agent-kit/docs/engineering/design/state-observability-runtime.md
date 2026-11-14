@@ -10,13 +10,13 @@
 - **检查点**：`save/load(RunState)`——run_loop 每次状态迁移调用。
 - **会话草稿区**：`scratch_put/get(session, namespace, value)`——团队黑板、外循环编排状态的存储。上限：单 namespace **64 KiB**（`MAX_NAMESPACE_BYTES`）、单会话 **32 个** namespace（`MAX_NAMESPACES`），超限报 `Storage` 错误（模型可见，可自行清理）。
 - **事件持久化**：sqlite 后端额外承担 `save_event`（run_id → 事件流），供 `inspect` 回放与 `attribute` 归因。
-- **远端 state_store**：检查点与草稿区走扩展；装配时**额外开一个本地 sqlite 事件日志**保证回放能力（blob GC 仍依赖本地活跃 RunState，远端模式跳过并告警）。
+- **远端 state_store**：检查点与草稿区走扩展；装配时**额外开一个本地 sqlite 事件日志**保证回放能力；blob GC 依据本地引用日志 + TTL（`AGENT_KIT_BLOB_TTL_MS`）执行。
 
 ## BlobStore（blobs.rs）
 
 - 工具结果超 `limits.result_ref_bytes`（缺省 64 KiB）→ 写入 `AGENT_KIT_STATE_DIR/blobs/`（缺省 `./.agent-kit-state`），历史留 `ResultRef` 摘要。
 - `read_reference` 内置工具按 id 读全文。
-- **GC**：后台线程扫活跃 RunState 的引用集合（`refs_in_state`），`cleanup_orphans` 删无主文件；远端 state_store 模式跳过（[已知限制](../../process/known-limitations.md)）。
+- **GC**：后台线程按引用集合删无主文件——内置 sqlite 扫活跃 RunState（`refs_in_state`）；远端 state_store 依据本地 blob_refs 引用日志 + TTL（保留日志中出现且未过 TTL 的文件）。
 
 ## EventBus（events.rs）
 

@@ -20,7 +20,7 @@
 | 层 | 入口 | 判分 | 输出 |
 |---|---|---|---|
 | **运行门** | manifest `profile.eval {expect, require_pass}` | 运行内自动（judge 用该 profile 的模型） | `EvalCompleted` 事件；`require_pass=true` 未过 → run 失败 |
-| **eval CLI** | `agent-kit eval --task-set tasks.json [--k 5]` | 装配语义与 run 一致；judge 用全局主模型（已知差异，文档注明） | Pass@k / Pass^k / 平均步数 / 总 tokens，`--json` |
+| **eval CLI** | `agent-kit eval --task-set tasks.json [--k 5]` | 装配语义与 run 一致；judge 经 `--judge-profile` 路由到指定 profile 的模型（缺省全局主模型） | Pass@k / Pass^k / 平均步数 / 总 tokens，`--json` |
 | **SDK evaluate** | `AgentKit.evaluate(tasks, k, judge?, profile?)` | 入口进程内，judge 回调注入 | `{"summary": {...}, "tasks": [...]}` JsonNode/Dict |
 
 三层不互相依赖：运行门是流水线回归门；CLI 评的是装配后的基座；SDK 评的是任意 `run` 实现（插件型 Agent 无需外部评测进程）。
@@ -33,6 +33,6 @@
 
 ## 已知差异与限制
 
-- CLI judge 与运行门 judge 的模型路由不同（全局主模型 vs profile 模型）——`eval_cli.rs` 文档注明。
+- CLI judge 缺省用全局主模型；`--judge-profile <名>` 可路由到指定 profile 的模型（与运行门对齐）。
 - echo 内置模型下开放式任务（judge）无法通过，属预期。
 - 自评偏差：judge 复用被评模型。

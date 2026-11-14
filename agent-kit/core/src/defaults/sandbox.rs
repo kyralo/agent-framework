@@ -1,4 +1,3 @@
-use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -41,10 +40,13 @@ impl LocalSandbox {
     }
 }
 
-fn cap_output(mut text: String) -> String {
+fn cap_output(text: String) -> String {
     if text.len() > MAX_OUTPUT {
-        text.truncate(MAX_OUTPUT);
-        text.push_str(&format!("\n[output truncated at {MAX_OUTPUT} chars]"));
+        // 字节上限截断回落到 UTF-8 字符边界——`String::truncate` 在多字节字符
+        // 内部会 panic（中文输出 + 64KB 上限即触发）。
+        let mut out = crate::engine::truncate_utf8(&text, MAX_OUTPUT);
+        out.push_str(&format!("\n[output truncated at {MAX_OUTPUT} bytes]"));
+        return out;
     }
     text
 }
@@ -58,21 +60,18 @@ impl Sandbox for LocalSandbox {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| AgentError::Sandbox(format!("cannot spawn: {e}")))?;
+        // 两条输出管**并发排水**：单流输出超过管道容量（Linux 默认 64KB）时，
+        // 子进程会阻塞在 write 上等父进程读——父进程却在等子进程退出后才读，
+        // 互等死锁，表现为"永远超时强杀"。读线程持续消费直到 EOF 即解除。
+        let stdout_reader = child.stdout.take().map(drain_to_string);
+        let stderr_reader = child.stderr.take().map(drain_to_string);
         let deadline = Instant::now() + self.timeout;
         loop {
             match child.try_wait().map_err(|e| AgentError::Sandbox(format!("wait failed: {e}")))? {
                 Some(status) => {
-                    let mut stdout = String::new();
-                    let mut stderr = String::new();
-                    if let Some(mut s) = child.stdout.take() {
-                        let _ = s.read_to_string(&mut stdout);
-                    }
-                    if let Some(mut s) = child.stderr.take() {
-                        let _ = s.read_to_string(&mut stderr);
-                    }
                     return Ok(ExecOutput {
-                        stdout: cap_output(stdout),
-                        stderr: cap_output(stderr),
+                        stdout: cap_output(join_reader(stdout_reader)),
+                        stderr: cap_output(join_reader(stderr_reader)),
                         exit_code: status.code().unwrap_or(-1),
                     });
                 }
@@ -80,6 +79,8 @@ impl Sandbox for LocalSandbox {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
+                        // 不 join 排水管（写端可能被残留孙进程持有）——detached 即可，
+                        // 进程退出时统一回收；错误信息保持可诊断的原语义。
                         return Err(AgentError::Sandbox(format!(
                             "command timed out after {} ms: {command}",
                             self.timeout.as_millis()
@@ -90,6 +91,19 @@ impl Sandbox for LocalSandbox {
             }
         }
     }
+}
+
+/// 后台线程把管道读到 EOF（buf 以 0 增长段拼接，避免反复整体拷贝）。
+fn drain_to_string<R: std::io::Read + Send + 'static>(mut stream: R) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    })
+}
+
+fn join_reader(handle: Option<std::thread::JoinHandle<String>>) -> String {
+    handle.and_then(|h| h.join().ok()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -115,5 +129,16 @@ mod tests {
         let sb = LocalSandbox::new(Duration::from_millis(100));
         let err = sb.exec("sleep 5").unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn local_truncates_cjk_output_at_char_boundary() {
+        // 中文输出超 64KB：旧实现 String::truncate 在多字节字符内部 panic
+        let sb = LocalSandbox::new(Duration::from_secs(10));
+        let out = sb.exec("yes 中文 | head -c 70000").unwrap();
+        assert!(out.stdout.len() < MAX_OUTPUT + 100, "{}", out.stdout.len());
+        assert!(out.stdout.contains("truncated"), "{}", &out.stdout[out.stdout.len().saturating_sub(100)..]);
+        // 截断点落在字符边界（非法 UTF-8 前缀不存在——String 本身保证，这里验证未 panic）
+        assert!(out.stdout.is_char_boundary(out.stdout.len()));
     }
 }

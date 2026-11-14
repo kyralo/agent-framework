@@ -1,7 +1,8 @@
 //! Coding 工具包：git 三件套 + 代码搜索（《应用场景评估》建议 2）。
 //!
 //! - `git_status` / `git_diff` / `git_commit`:只读两件 + 提交(写,需审批)
-//! - `code_search`: 递归正则搜索(限工作区,零依赖——逐文件逐行子串/简易通配)
+//! - `code_search`: 递归**子串**搜索(限工作区,零依赖——逐文件逐行;跳过符号链接
+//!   与超大文件,防外读与链接环)
 //!
 //! 与文件三件套同享工作区白名单（manifest `[sandbox.config] workdir` / `AGENT_KIT_WORKDIR`）与 RBAC 治理。
 
@@ -17,6 +18,11 @@ use crate::error::{AgentError, Result};
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
+
+/// code_search 单文件大小上限:生成物/混合文本逐行扫没有价值,还可能拖垮 15s 预算。
+const MAX_SEARCH_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// code_search 遍历条目上限:防御异常庞大的目录树(正常代码库远小于此)。
+const MAX_SCAN_ENTRIES: usize = 100_000;
 
 /// coding 工具的命令执行入口:`sandbox` 为 Some（清单 `sandbox.builtin = "local"` 或
 /// 已连接沙箱扩展）时命令经 `Sandbox::exec`（工作区 cd + 沙箱超时/输出上限）；
@@ -68,7 +74,7 @@ fn coding_output(stdout: &str, stderr: &str, exit_code: i32, args: &[&str]) -> R
         text.push_str(&format!("\n[stderr] {stderr}"));
     }
     if text.len() > 32 * 1024 {
-        text.truncate(32 * 1024);
+        text = crate::engine::truncate_utf8(&text, 32 * 1024);
         text.push_str("\n[output truncated at 32KB]");
     }
     Ok(text)
@@ -130,6 +136,13 @@ impl Tool for GitDiff {
             cmd.push("--cached");
         }
         if let Some(r) = args.get("ref").and_then(Value::as_str) {
+            // git 选项注入防御：`--output=<path>` 之类以 '-' 开头的参数会把 diff
+            // 写到任意路径——绕过工作区约束，且本工具是 Read 副作用（不经审批）。
+            if r.starts_with('-') {
+                return Ok(ToolResult::error(format!(
+                    "invalid ref '{r}': must not start with '-'"
+                )));
+            }
             cmd.push(r);
         }
         match self.exec.git(&cmd) {
@@ -208,17 +221,27 @@ impl Tool for CodeSearch {
         let root = self.ws.root.clone();
         let mut hits = vec![];
         let mut stack = vec![root.clone()];
+        let mut scanned = 0usize;
         let skip = |p: &std::path::Path| {
             p.file_name().map(|n| n == ".git" || n == "target" || n == "node_modules").unwrap_or(false)
         };
-        while let Some(dir) = stack.pop() {
+        'outer: while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
             for e in entries.flatten() {
+                scanned += 1;
+                if scanned > MAX_SCAN_ENTRIES {
+                    break 'outer; // 异常庞大的目录树：返回已有结果而非扫到超时
+                }
                 let p = e.path();
                 if skip(&p) { continue; }
+                // 符号链接一律跳过（DirEntry::file_type 不跟随）：跟随链接会读出
+                // 工作区外的内容，目录链接环还会无限遍历。
+                if e.file_type().map(|t| t.is_symlink()).unwrap_or(true) { continue; }
                 if p.is_dir() {
                     stack.push(p);
                 } else {
+                    // 超大文件（生成物/混合文本）逐行扫没有价值还拖垮 15s 预算——跳过。
+                    if e.metadata().map(|m| m.len() > MAX_SEARCH_FILE_BYTES).unwrap_or(true) { continue; }
                     let rel = p.strip_prefix(&root).unwrap_or(&p).to_string_lossy().to_lowercase();
                     if !path_filter.is_empty() && !rel.contains(&path_filter) { continue; }
                     let Ok(text) = std::fs::read_to_string(&p) else { continue };
@@ -229,7 +252,7 @@ impl Tool for CodeSearch {
                         }
                     }
                 }
-                if hits.len() >= max { break; }
+                if hits.len() >= max { break 'outer; }
             }
         }
         if hits.is_empty() {
@@ -269,5 +292,54 @@ mod tests {
         let none = t.invoke(&ctx(), &json!({"query": "zzz_not_there"})).unwrap();
         assert!(none.content.contains("no matches"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn git_diff_rejects_option_injection_via_ref() {
+        // `--output=<path>` 是 git 自身选项：会把 diff 写到任意路径（Read 副作用、
+        // 不经审批、绕过工作区）。以 '-' 开头的 ref 一律拒绝。
+        let dir = std::env::temp_dir().join(format!("gd-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() % 1_000_000));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = GitDiff { exec: Arc::new(CodingExec::new(None, Workspace::from_dir(&dir))) };
+        let r = tool.invoke(&ctx(), &json!({"ref": "--output=/tmp/akit-gitdiff-pwn"})).unwrap();
+        assert!(r.is_error, "{}", r.content);
+        assert!(r.content.contains("must not start with '-'"), "{}", r.content);
+        assert!(!std::path::Path::new("/tmp/akit-gitdiff-pwn").exists(), "注入的输出文件不得被创建");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn code_search_skips_symlinks_and_dangling_link_dirs() {
+        let base = std::env::temp_dir().join(format!("cs-link-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() % 1_000_000));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join("src/a.rs"), "SECRET_TOKEN_XYZ inside\n").unwrap();
+        // 指向工作区外的文件链接与目录链接（目录链接里也有同 token 文件）
+        std::fs::write(outside.join("leaked.txt"), "SECRET_TOKEN_XYZ outside\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("leaked.txt"), ws.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("linkdir")).unwrap();
+        // 悬空目录链接自指成环——跟随会无限遍历
+        std::os::unix::fs::symlink("..", ws.join("loopdir")).unwrap();
+
+        let t = CodeSearch { ws: Workspace::from_dir(&ws) };
+        let r = t.invoke(&ctx(), &json!({"query": "SECRET_TOKEN_XYZ"})).unwrap();
+        assert!(r.content.contains("src/a.rs"), "工作区内文件应命中: {}", r.content);
+        assert!(!r.content.contains("leaked"), "不得读出链接目标: {}", r.content);
+        assert!(!r.content.contains("outside"), "不得经目录链接外读: {}", r.content);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn coding_output_truncates_cjk_at_char_boundary() {
+        // 中文 diff 输出超 32KB：旧实现 String::truncate 在字符内部 panic
+        let big = "中文diff输出内容".repeat(3000); // 3000 * 8 chars * 3 bytes ≈ 72KB
+        let out = coding_output(&big, "", 0, &["diff"]).unwrap();
+        assert!(out.len() < 33 * 1024, "截断后应封顶: {}", out.len());
+        assert!(out.contains("[output truncated at 32KB]"));
     }
 }

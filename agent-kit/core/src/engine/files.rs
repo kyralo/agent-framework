@@ -8,7 +8,7 @@
 //! 安全：路径白名单限定工作区。工作区根由装配层解析（manifest `[sandbox.config] workdir` >
 //! 环境变量 `AGENT_KIT_WORKDIR` > 进程 cwd）并**注入到工具实例**——每个 Runtime 携带自己的
 //! 工作区，同一进程多 Runtime 互不影响。拒绝绝对路径穿越与 `..` 逃逸；
-//! 目标路径经 canonicalize 校验真实位置（防符号链接逃逸）。
+//! 目标路径经 canonicalize 校验真实位置（防符号链接逃逸，含悬空链接——拒绝跟随）。
 
 use std::path::{Path, PathBuf};
 
@@ -62,9 +62,13 @@ impl Workspace {
         let target = self.root.join(p);
         // 逐级向上找最深已存在的祖先做 canonicalize（新文件/新目录还没有实体），
         // 其余未存在部分按字面拼接——符号链接只能在已存在部分逃逸，会被前缀检查拦下。
+        // 存在性必须用 symlink_metadata 判定（而不是 exists()）：悬空符号链接的
+        // exists() 为 false，会被误当成"待创建的新文件"字面拼回，随后的 fs::write
+        // 会跟随链接在**工作区外**创建目标（逃逸）；按"有实体（含悬空链接）"停下，
+        // 悬空链接 canonicalize 失败即整体拒绝。
         let mut suffix: Vec<std::ffi::OsString> = vec![];
         let mut ancestor = target.clone();
-        while !ancestor.exists() {
+        while ancestor.symlink_metadata().is_err() {
             match ancestor.parent() {
                 Some(parent) => {
                     if let Some(name) = ancestor.file_name() {
@@ -75,9 +79,10 @@ impl Workspace {
                 None => break,
             }
         }
-        let canonical = ancestor
-            .canonicalize()
-            .map_err(|e| AgentError::Tool(format!("cannot resolve '{rel}': {e}")))?;
+        let canonical = ancestor.canonicalize().map_err(|_| {
+            // 有实体（symlink_metadata 成功）却无法 canonicalize：悬空符号链接。
+            AgentError::Tool(format!("path '{rel}' is a dangling symlink; refusing to follow"))
+        })?;
         if !canonical.starts_with(&self.canonical_root) {
             return Err(AgentError::Tool(format!(
                 "path '{rel}' escapes the workspace (symlink?)"
@@ -144,8 +149,11 @@ impl Tool for FileReadTool {
                 content.len()
             )));
         }
-        let end = (offset + length).min(content.len());
-        let slice = &content[offset..end];
+        // 字节偏移可能落在多字节 UTF-8 字符内部（中文文件 + 模型算错 offset）——
+        // 直接切片会 panic 打掉基座；两端都回落到最近的字符边界再切。
+        let start = floor_char_boundary(&content, offset);
+        let end = ceil_char_boundary(&content, offset.saturating_add(length).min(content.len()));
+        let slice = &content[start..end];
         let truncated = end < content.len();
         let mut text = String::from(slice);
         if truncated {
@@ -226,21 +234,47 @@ impl Tool for FileEditTool {
 }
 
 /// 在文件中找到与 old_string 最接近的片段（用于错误提示）。
+/// 按**字符**比较——字节窗口切片 `&content[i..i+n]` 在多字节 UTF-8 内容
+/// （中文文件 + 拼错的 old_string）上会 panic，打掉整个基座。
 fn find_closest(content: &str, old: &str) -> Option<String> {
-    let target_len = old.len().min(80);
-    let mut best: Option<(usize, &str)> = None;
-    for i in 0..content.len().saturating_sub(target_len) {
-        let window = &content[i..i + target_len];
-        let dist = hamming(window, &old[..target_len.min(old.len())]);
-        if best.is_none() || dist < best.unwrap().0 {
-            best = Some((dist, window));
+    let target: Vec<char> = old.chars().take(40).collect();
+    if target.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = content.chars().collect();
+    if chars.len() < target.len() {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None; // (汉明距离, 起始字符下标)
+    for start in 0..=(chars.len() - target.len()) {
+        let dist = target
+            .iter()
+            .zip(&chars[start..start + target.len()])
+            .filter(|(a, b)| a != b)
+            .count();
+        if best.is_none_or(|(d, _)| dist < d) {
+            best = Some((dist, start));
         }
     }
-    best.map(|(_, w)| w.chars().take(40).collect())
+    best.map(|(_, s)| chars[s..s + target.len()].iter().collect())
 }
 
-fn hamming(a: &str, b: &str) -> usize {
-    a.bytes().zip(b.bytes()).map(|(x, y)| if x == y { 0 } else { 1 }).sum()
+/// 字节下标回落到最近的字符边界（向下取整）。
+fn floor_char_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// 字节下标回落到最近的字符边界（向上取整）。
+fn ceil_char_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
 }
 
 pub struct FileWriteTool {
@@ -387,6 +421,66 @@ mod tests {
         let r2 = tool.invoke(&ctx(), &json!({"path": "new/file.txt", "content": "overwritten"})).unwrap();
         assert!(!r2.is_error);
         assert_eq!(std::fs::read_to_string(dir.join("new/file.txt")).unwrap(), "overwritten");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_write_rejects_dangling_symlink_escape() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let dir = setup_workspace();
+        let outside = std::env::temp_dir().join(format!("akit-escape-{}-{}", std::process::id(),
+            format!("{:?}", std::thread::current().id()).chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse::<u64>().unwrap_or(0) % 1_000_000));
+        let _ = std::fs::remove_file(&outside);
+        // 悬空符号链接：目标不存在——exists() 为 false，曾被误判为"待创建的新文件"
+        // 字面拼回，写入时跟随链接在工作区外创建目标（逃逸）。
+        std::os::unix::fs::symlink(&outside, dir.join("evil")).unwrap();
+        let tool = FileWriteTool { ws: Workspace::from_dir(&dir) };
+        let r = tool.invoke(&ctx(), &json!({"path": "evil", "content": "pwned"})).unwrap();
+        assert!(r.is_error, "{}", r.content);
+        assert!(r.content.contains("dangling symlink"), "{}", r.content);
+        assert!(!outside.exists(), "悬空链接目标不得被创建");
+        // 路径中段的悬空链接同样拒绝（`sub` 是悬空链接 → 不可 canonicalize）
+        std::os::unix::fs::symlink(outside.join("missing-target"), dir.join("sub")).unwrap();
+        let r2 = tool.invoke(&ctx(), &json!({"path": "sub/evil", "content": "pwned"})).unwrap();
+        assert!(r2.is_error, "路径中段的悬空链接同样拒绝: {}", r2.content);
+        assert!(!outside.join("missing-target").exists());
+        let _ = std::fs::remove_file(dir.join("evil"));
+        let _ = std::fs::remove_file(dir.join("sub"));
+        std::fs::remove_dir_all(&dir).ok();
+        let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn file_read_offset_on_multibyte_content_never_panics() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let dir = setup_workspace();
+        // 中文文件：字节 1 落在多字节字符内部——旧实现直接切片 panic
+        let cjk = "中文内容用于边界测试".repeat(30);
+        std::fs::write(dir.join("cjk.txt"), &cjk).unwrap();
+        let tool = FileReadTool { ws: Workspace::from_dir(&dir) };
+        for offset in [1usize, 2, 4, 5, 7] {
+            let r = tool.invoke(&ctx(), &json!({"path": "cjk.txt", "offset": offset, "length": 10})).unwrap();
+            assert!(!r.is_error, "offset={offset}: {}", r.content);
+        }
+        // offset+length 溢出防护：极大 offset 也不 panic（beyond-length 报错）
+        let r = tool.invoke(&ctx(), &json!({"path": "cjk.txt", "offset": u64::MAX / 2, "length": 10})).unwrap();
+        assert!(r.is_error, "{}", r.content);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn file_edit_hint_on_cjk_content_never_panics() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let dir = setup_workspace();
+        std::fs::write(dir.join("cjk.txt"), "部署服务到生产环境并验证健康检查通过\n回滚脚本已就绪\n").unwrap();
+        let tool = FileEditTool { ws: Workspace::from_dir(&dir) };
+        // 中文内容 + 拼错的 old_string：旧实现按字节窗口切片 panic
+        let r = tool.invoke(&ctx(), &json!({
+            "path": "cjk.txt", "old_string": "部署服务到生产环境并验证健康检查不通过", "new_string": "x"
+        })).unwrap();
+        assert!(r.is_error);
+        assert!(r.content.contains("not found"), "{}", r.content);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

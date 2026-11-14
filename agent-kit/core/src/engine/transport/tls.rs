@@ -95,6 +95,17 @@ pub fn token_ok(accepted: &Option<Vec<String>>, presented: Option<&str>) -> bool
     }
 }
 
+/// 从环境变量装载 TLS acceptor（serve_base 用）：
+/// - 未配置（`AGENT_KIT_TLS_CERT`/`KEY` 缺任一或为空）→ `Ok(None)`，明文监听；
+/// - 配置了但无效（路径不可读 / PEM 解析失败）→ `Err`——**fail-closed**，基座启动失败。
+///   静默回落明文会让"以为加密了"的部署裸奔，所以配置存在即必须成功。
+pub fn acceptor_from_env() -> std::result::Result<Option<Arc<rustls::ServerConfig>>, String> {
+    match TlsConfig::from_env() {
+        None => Ok(None),
+        Some(cfg) => cfg.server_acceptor().map(Some),
+    }
+}
+
 
 
 /// 测试/嵌入用的组合读写 trait（trait object 需要）。
@@ -162,5 +173,32 @@ impl std::io::Write for Conn {
             Conn::Boxed(s) => s.flush(),
             Conn::Tls(s) => s.flush(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// env 变量是进程级的：整个断言序列放在一个测试里顺序执行，结束时清理。
+    #[test]
+    fn acceptor_from_env_is_fail_closed() {
+        // 未配置 → 明文监听（None）
+        std::env::remove_var("AGENT_KIT_TLS_CERT");
+        std::env::remove_var("AGENT_KIT_TLS_KEY");
+        assert!(acceptor_from_env().unwrap().is_none());
+
+        // 只配置一半 → 仍未启用
+        std::env::set_var("AGENT_KIT_TLS_CERT", "/tmp/akit-nonexistent-cert.pem");
+        std::env::remove_var("AGENT_KIT_TLS_KEY");
+        assert!(acceptor_from_env().unwrap().is_none());
+
+        // 配置了但无效（文件不存在）→ Err——fail-closed，绝不静默回落明文
+        std::env::set_var("AGENT_KIT_TLS_KEY", "/tmp/akit-nonexistent-key.pem");
+        let err = acceptor_from_env().unwrap_err();
+        assert!(err.contains("cannot read TLS"), "{err}");
+
+        std::env::remove_var("AGENT_KIT_TLS_CERT");
+        std::env::remove_var("AGENT_KIT_TLS_KEY");
     }
 }

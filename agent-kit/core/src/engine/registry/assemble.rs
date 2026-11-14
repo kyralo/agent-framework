@@ -42,7 +42,7 @@ pub struct Runtime {
     /// 内置 echo 模型：`profile.llm = "builtin"` 显式选它（与配置文档承诺一致）——
     /// 不走 llm_for 的"缺键回退主模型"兜底路径。
     pub builtin_llm: Arc<dyn LlmProvider>,
-    /// 异步 delegate 注册表：handle -> 状态/答案（内存态，进程重启即失——异步委派是尽力而为）。
+    /// 异步 delegate 注册表：handle -> 状态/答案（条目持久化，重启可恢复中断子运行）。
     pub async_delegates: Arc<crate::engine::run_loop::AsyncDelegateRegistry>,
     /// 运行注册表：全部活跃运行（含挂起）可列举/按 run_id 寻址（agent.list_runs）。
     pub run_registry: Arc<crate::engine::run_loop::RunRegistry>,

@@ -77,7 +77,10 @@ export class ControlClient {
       hello.token = token;
     }
     client.startReading();
-    const ack = await client.call(helloEnvelope("hello-control", hello), 8000);
+    // 基座在回 hello_ack 前会等清单声明的插件到齐（connect_timeout_ms，缺省 15s，
+    // 可选插件缺失会等满）——超时必须大于基座侧等待窗口，否则"optional 插件降级"
+    // 场景在 TS 入口侧先超时。
+    const ack = await client.call(helloEnvelope("hello-control", hello), 30000);
     const payload = (ack.payload ?? {}) as any;
     if (payload.error) {
       client.close();

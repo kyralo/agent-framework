@@ -37,7 +37,7 @@ Python wheel:`pip install agent-kit`(内嵌基座二进制,无需 Rust 工具链
 
 ### 事件流
 
-统一事件实时推送(`event` 帧)到控制连接,同时随 run 响应返回完整集合:`run_started/llm_delta/llm_responded/llm_usage/context_compressed/todo_updated/review_looped/tool_started/tool_finished/run_suspended/run_resumed/run_finished/run_failed`。
+统一事件实时推送(`event` 帧)到控制连接,同时随 run 响应返回完整集合(15 种):`run_started/llm_delta/llm_responded/llm_usage/context_compressed/todo_updated/review_looped/eval_completed/delegate_started/tool_started/tool_finished/run_suspended/run_resumed/run_finished/run_failed`。
 
 ### 日志
 

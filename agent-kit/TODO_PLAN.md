@@ -9,7 +9,7 @@
 
 | 目标 | 数量 | 命令 |
 |---|---|---|
-| Rust | 249 个 `#[test]`（src 105 + tests 144；其中 5 个 bench 默认 ignored，实跑 244 with test-tls；debug 构建 + `test-hooks`/`test-tls`，默认 features 少 1 个钩子用例） | `cd core && cargo test --all-features --features test-tls` |
+| Rust | 262 个 `#[test]`（src 113 + tests 144 + bench 5；其中 5 个 bench 默认 ignored，实跑 257 with test-tls；debug 构建 + `test-hooks`/`test-tls`，默认 features 少 1 个钩子用例） | `cd core && cargo test --all-features --features test-tls` |
 | Python SDK | 26 | `cd sdk-python && python -m unittest discover -s tests` |
 | TypeScript SDK | 25 | `cd sdk-typescript && npm test` |
 | Java SDK | 35 | `cd sdk-java && mvn test` |
@@ -46,9 +46,9 @@
 ### SDK 层
 | 语言 | 测试 | OpenAI adapter | 状态 |
 |---|---|---|---|
-| Java | 22 | ✅ | ✅ |
-| Python | 17 | ✅ 零依赖 | ✅ + wheel 打包 |
-| TypeScript | 15 | ✅ | ✅ |
+| Java | 35 | ✅ | ✅ |
+| Python | 26 | ✅ 零依赖 | ✅ + wheel 打包 |
+| TypeScript | 25 | ✅ | ✅ |
 
 ### 基础设施
 | 项 | 状态 |
@@ -109,7 +109,7 @@
 |---|---|---|
 | 第 2 层：噪声直接删除（低价值不摘要直接删） | ✅ | `defaults/context.rs` 层 2 已实现 |
 | 第 4 层：归档式逐轮摘要（git-log 式保留脉络） | ⬜ | 每轮独立记录 |
-| 第 5 层：LLM 全量压缩（带熔断器） | 🔨 | 熔断器与 Summarizer 槽位已实现；真实摘要器缺（装配用 EchoSummarizer 占位，管线未接） |
+| 第 5 层：LLM 全量压缩（带熔断器） | ✅ | `context.summarizer = "llm"` 装配 LlmSummarizer（调用计入 LlmUsage 事件与 metrics）；连续失败熔断跳过摘要层 |
 | 任务相关性策略（CompressionMode 按 profile 调整预算加成） | ✅ | breadth/depth/inspiration |
 
 ### P1-G team_note 乐观锁 + delegate 验证（§10.5）
@@ -155,7 +155,7 @@
 | MCP stdio（握手+发现+注册） | ✅ |
 | Coding 工具包（git_status/diff/commit + code_search, AGENT_KIT_CODING=on） | ✅ |
 | 真实场景 e2e（HTTP LLM + RBAC 审批 + RAG + 文件落盘 + sqlite） | ✅ |
-| GitHub Actions CI（3 平台 Rust + 3 SDK + e2e + 真实场景 + clippy） | ⬜ | 此前误标 ✅——仓库无 `.github/`，回归依赖本地手动 cargo test |
+| GitHub Actions CI（Rust 双 feature + clippy + 3 SDK，Ubuntu 单平台） | ✅ | `.github/workflows/ci.yml`；多平台矩阵与真实场景 e2e 未做 |
 | MCP SSE transport | ⬜ |
 
 ### P1-3 二进制分发
@@ -170,7 +170,7 @@
 | 任务 | 状态 |
 |---|---|
 | inspect 骨架 | ✅ |
-| eval 命令(Pass@k/Pass^k/tokens/judge) | ✅ | `core/src/eval_cli.rs`；装配对齐 run(required 失败/optional 降级+WARNING)；--approve/--state-dir/--json；纯内置清单见 manifest.eval.json；入口侧 SDK 评测在路线图 |
+| eval 命令(Pass@k/Pass^k/tokens/judge) | ✅ | `core/src/eval_cli.rs`；装配对齐 run(required 失败/optional 降级+WARNING)；--approve/--state-dir/--json；纯内置清单见 manifest.eval.json；入口侧 SDK 评测三语言已落地 |
 | attribute 命令(首错定位+配置提示) | ✅ | |
 
 ### P1-5 Docker
@@ -210,8 +210,8 @@
 |---|---|
 | 口令握手 | ✅ |
 | RBAC | ✅ |
-| TLS 传输 | ⬜ |
-| 插件沙箱 | 🔨 | `run_command` 已接 Sandbox::exec(local=超时/输出上限,deny=无 exec 工具);文件/coding 工具与插件进程沙箱化在路线图 |
+| TLS 传输 | ✅ | `AGENT_KIT_TLS_CERT/KEY`（rustls，控制连接）+ `AGENT_KIT_TOKENS` 多令牌；插件连接须明文 |
+| 插件沙箱 | 🔨 | `run_command` 与 git 命令已接 Sandbox::exec(local=超时/输出上限,deny=无 exec 工具);文件三件套/code_search 是 fs 操作(工作区路径约束),插件进程沙箱化在路线图 |
 | 审计日志持久化 | ⬜ |
 
 ---

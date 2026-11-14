@@ -41,14 +41,14 @@ agent-kit 是一个**生产导向的 Agent 基座（skeleton）**：Rust 内核�
 2. **失败语义显式**——槽位装配期就声明 fail-open（context/tracer/hooks 降级内置）还是 fail-closed（permission/evals/state_store 报错），绝不静默。
 3. **进程边界清晰**——入口进程 / 基座进程 / 插件进程三段解耦；基座崩溃不影响入口，插件崩溃按槽位语义降级。
 4. **文档即契约**——CI 强制文档中的命令、链接、槽位表与实现一致（见 [测试策略](../engineering/testing-strategy.md)）。
-5. **尽力而为的诚实声明**——异步委派是内存态、进程重启即失；这类限制写进文档而不是藏起来（见 [已知限制](../process/known-limitations.md)）。
+5. **尽力而为的诚实声明**——异步委派是后台子任务，进程退出时未完成的子运行被放弃（委派条目已持久化，重启后中断子运行可经 resume 续跑）；这类限制写进文档而不是藏起来（见 [已知限制](../process/known-limitations.md)）。
 
 ## 不做什么（边界）
 
 - 不内置具体商业模型适配（SDK 提供 OpenAI 适配器示例，模型接入经 llm 槽位扩展）。
 - 不做分布式多机编排——单基座进程内多 Agent；跨进程 agent 寻址在路线图（见 [roadmap](../planning/roadmap.md)）。
 - 不提供 Web UI——前端是契约（Frontend trait），CLI 是默认实现。
-- TLS / 多租户认证不在内核——`AGENT_KIT_TOKEN` 提供共享令牌级别的基本防护。
+- 多租户数据隔离不在内核——TLS（`AGENT_KIT_TLS_CERT/KEY`）与多令牌（`AGENT_KIT_TOKENS`）提供传输与认证防护；租户间隔离在路线图。
 
 ## 下一步
 

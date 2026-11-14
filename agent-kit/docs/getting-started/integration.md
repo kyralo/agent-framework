@@ -260,7 +260,7 @@ kit.status()   # {"status":"ready|draining","in_flight":0,"events_total":42,"upt
 
 ## 7. 事件流（可观测）
 
-统一事件（随 run 响应返回 + 控制连接实时推送 `event` 帧）：`run_started`、`llm_delta`、`llm_responded`、`llm_usage`、`context_compressed`、`todo_updated`、`review_looped`、`tool_started`、`tool_finished`、`team_note`（写入时带版本号）、`run_suspended`、`run_resumed`、`run_finished`、`run_failed`。
+统一事件（随 run 响应返回 + 控制连接实时推送 `event` 帧，共 15 种）：`run_started`、`llm_delta`、`llm_responded`、`llm_usage`、`context_compressed`、`todo_updated`、`review_looped`、`eval_completed`、`delegate_started`、`tool_started`、`tool_finished`、`run_suspended`、`run_resumed`、`run_finished`、`run_failed`（15 种）。
 
 Prometheus 指标（`AGENT_KIT_METRICS_PORT`）：`agent_kit_runs_total/failed/suspended`、`llm_calls/tokens_total`、`tool_calls/errors_total`、`events_published_total`、`connections_active`、`in_flight`。
 

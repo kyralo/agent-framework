@@ -105,7 +105,10 @@ impl BlobStore {
         let text = fs::read_to_string(&path)
             .map_err(|e| AgentError::Storage(format!("cannot read reference '{id}': {e}")))?;
         if text.len() > MAX_READ {
-            Ok(format!("{}…[{} of {} bytes shown]", &text[..MAX_READ], MAX_READ, text.len()))
+            // 字节上限截断回落到 UTF-8 字符边界——字节切片在多字节字符内部会 panic
+            // （中文 blob + 256KB 上限即触发）。
+            let shown = crate::engine::truncate_utf8(&text, MAX_READ);
+            Ok(format!("{}…[{} of {} bytes shown]", shown, shown.len(), text.len()))
         } else {
             Ok(text)
         }
@@ -152,5 +155,29 @@ impl Tool for ReadReferenceTool {
             return Ok(ToolResult::error("missing required argument: id"));
         }
         Ok(ToolResult::ok(self.store.read(id)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_truncates_cjk_blob_at_char_boundary() {
+        let dir = std::env::temp_dir().join(format!(
+            "blobs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() % 1_000_000
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        BlobStore::set_test_dir(&dir);
+        let store = BlobStore::from_env();
+        // 中文 blob 超 256KB：旧实现按字节切片在多字节字符内部 panic
+        let big = "中文引用内容测试".repeat(40_000); // 8 chars × 3 bytes × 40000 ≈ 960KB
+        let reference = store.spill(&big).unwrap();
+        let text = store.read(&reference.id).unwrap();
+        assert!(text.len() < MAX_READ + 200, "{}", text.len());
+        assert!(text.contains("bytes shown"), "{}", &text[text.len().saturating_sub(120)..]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

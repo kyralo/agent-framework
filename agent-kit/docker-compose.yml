@@ -32,7 +32,7 @@ services:
           memory: 512M
           cpus: "2.0"
 
-  # PostgreSQL（生产级 checkpointer，可选——不用时基座用内置 SQLite）
+  # PostgreSQL（预留：基座当前使用内置 SQLite/file 后端，PostgreSQL StateStore 在路线图）
   postgres:
     image: postgres:16-alpine
     container_name: agent-kit-db

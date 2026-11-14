@@ -3,7 +3,7 @@
 //! 仅当清单配置 `sandbox.builtin = "local"` 时注册（显式 opt-in）——`deny`（默认）
 //! 不注册，"看不见即不可用"。side_effect = Dangerous：read_only 内置策略默认拒绝、
 //! RBAC 显式管控（allow/ask）；执行受沙箱超时强杀与输出上限约束。
-//! 覆盖面说明：内置文件/coding 工具不走沙箱（见 security-rbac.md）。
+//! 覆盖面说明：内置文件三件套与 code_search 不走沙箱（fs 操作；git 命令经沙箱路由，见 security-rbac.md）。
 //! 工作区：local 内置沙箱时命令自动前置 `cd <workdir> &&`（与文件/coding 工具同一
 //! 工作区根）；**远端沙箱扩展不前置**——工作区语义由插件定义。
 

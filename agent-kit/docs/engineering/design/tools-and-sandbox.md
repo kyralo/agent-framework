@@ -11,13 +11,13 @@
 
 ## 文件三件套（files.rs）
 
-- 路径约束：拒绝绝对路径与 `..`；工作区根优先级：manifest `[sandbox.config] workdir`（validate 校验非空字符串）> `AGENT_KIT_WORKDIR` > 进程 cwd；与 coding 工具共用同一解析（`files::workdir`）。
+- 路径约束：拒绝绝对路径与 `..`；工作区根优先级：manifest `[sandbox.config] workdir`（validate 校验非空字符串）> `AGENT_KIT_WORKDIR` > 进程 cwd；与 coding 工具共用同一 `Workspace`（per-Runtime 注入，构造时解析规范化根）。
 - `file_edit` 唯一匹配否则报错并列候选（防呆）；`file_read` 支持 offset/length（大文件分段）。
-- 边界：词法检查——工作区内符号链接可逃逸（canonicalize 在[路线图](../../planning/roadmap.md)）。
+- 边界：目标路径 canonicalize 最深已存在祖先 + 规范化前缀断言（悬空链接拒绝跟随，防逃逸）；校验与写入非原子（TOCTOU 残留，见[已知限制](../../process/known-limitations.md)）。
 
 ## coding 包（coding.rs，`AGENT_KIT_CODING=on`）
 
-- git 三件套 `git_status/git_diff/git_commit` + `code_search`（跳过 .git/target/node_modules）。
+- git 三件套 `git_status/git_diff/git_commit` + `code_search`（跳过 .git/target/node_modules 与全部符号链接、超大文件）。
 - **shell 注入防御**：所有参数与工作区路径经 `sh_quote`（POSIX 单引号转义）——测试用 `/tmp/x'; rm -rf / #` 验证中和；fake Sandbox 调用点测试验证真实下发的命令已转义（仅测 helper 会漏掉调用点回归）。
 - **沙箱路由**：功能沙箱（local/远端扩展）在位时 git 命令经 `Sandbox::exec`；deny/未配 → 直接执行（RBAC/审批管控）。装配日志如实声明覆盖面。
 
@@ -42,7 +42,7 @@
 
 | 能力 | 边界机制 | 不覆盖 |
 |---|---|---|
-| file_* | 路径词法约束（工作区根） | 符号链接逃逸（路线图） |
+| file_* | 路径约束 + canonicalize 前缀断言 | 校验与写入非原子（TOCTOU） |
 | git_* | sh_quote + 沙箱路由（若在位） | deny/未配沙箱时直接执行（RBAC 管控） |
 | run_command | 沙箱 exec + Dangerous 审批 | 沙箱自身的逃逸防护取决于实现 |
-| code_search | 只读扫描 | 不经沙箱（无命令执行） |
+| code_search | 只读扫描（跳过符号链接/超大文件） | 不经沙箱（无命令执行） |

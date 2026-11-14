@@ -46,6 +46,20 @@ pub(crate) fn preview(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
+/// 按**字节**上限截断，回落到 UTF-8 字符边界——`String::truncate` 与字节切片在
+/// 多字节字符内部会 panic（中文内容 + 64KB/32KB/256KB 输出上限即触发）。
+/// 返回值长度 ≤ max_bytes；用于工具输出/沙箱输出/blob 读取的封顶。
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s[..cut].to_string()
+}
+
 /// 结构化日志行（合法 JSON：字段间逗号、key/value 冒号——旧实现手工拼接曾产出坏 JSON）。
 pub fn structured_log_line(ts: u128, level: &str, msg: &str) -> String {
     serde_json::json!({ "ts": ts, "level": level, "msg": msg }).to_string()
@@ -68,7 +82,7 @@ macro_rules! elog {
 
 #[cfg(test)]
 mod tests {
-    use super::preview;
+    use super::{preview, truncate_utf8};
 
     #[test]
     fn preview_ascii() {
@@ -93,5 +107,26 @@ mod tests {
     #[test]
     fn preview_short_cjk_unchanged() {
         assert_eq!(preview("重启应用服务", 120), "重启应用服务");
+    }
+
+    #[test]
+    fn truncate_utf8_never_panics_and_caps_bytes() {
+        // ASCII：等同直接截断
+        assert_eq!(truncate_utf8("abcdef", 3), "abc");
+        assert_eq!(truncate_utf8("abc", 3), "abc");
+        assert_eq!(truncate_utf8("", 10), "");
+
+        // 中文 + 上限落在字符内部：回落到边界而非 panic（3 字节/字）
+        let s = "中文内容越界截断测试".repeat(100);
+        let out = truncate_utf8(&s, 64 * 1024);
+        assert!(out.len() <= 64 * 1024);
+        assert!(s.starts_with(&out), "截断必须是前缀");
+        assert!(out.is_char_boundary(out.len()));
+
+        // 上限恰好落在 3 字节字符中间（64*1024 % 3 != 0）
+        let three = "字".repeat(64 * 1024 / 3 + 2);
+        let out2 = truncate_utf8(&three, 64 * 1024);
+        assert!(out2.len() <= 64 * 1024 && out2.is_char_boundary(out2.len()));
+        assert!(three.starts_with(&out2));
     }
 }
