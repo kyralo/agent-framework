@@ -19,7 +19,7 @@
 | TS SDK | `sdk-typescript/test/` | 25 | 同上（node:test）+ listRuns |
 | Java SDK | `sdk-java/src/test/` | 35 | 编排/管线/协议/模型 + listRuns |
 
-分文件合计（`grep -c '#\[test\]'` 等实测）：engine_it 87 + pipeline_it 27 + control_it 11 + docs_it 9 + eval_it 4 + mcp_it 2 + env_it 2 + tls_it 3 + transport_it 3 + bench 5（ignored）= 153（tests/）+ src 126 = 279；`--all-features --features test-tls` 实跑 274（bench 5 ignored）。
+分文件合计（`grep -c '#\[test\]'` 等实测）：engine_it 88 + pipeline_it 27 + control_it 11 + docs_it 9 + eval_it 4 + mcp_it 2 + env_it 2 + tls_it 3 + transport_it 3 + bench 5（ignored）= 154（tests/）+ src 126 = 280；`--all-features --features test-tls` 实跑 275（bench 5 ignored）。
 
 ## 特殊策略
 

@@ -9,7 +9,7 @@
 
 | 目标 | 数量 | 命令 |
 |---|---|---|
-| Rust | 279 个 `#[test]`（src 126 + tests 148 + bench 5；其中 5 个 bench 默认 ignored，实跑 274 with test-tls；默认 features 少 tls_it 3 个 + 钩子 1 个用例） | `cd core && cargo test --all-features --features test-tls` |
+| Rust | 280 个 `#[test]`（src 126 + tests 149 + bench 5；其中 5 个 bench 默认 ignored，实跑 275 with test-tls；默认 features 少 tls_it 3 个 + 钩子 1 个用例） | `cd core && cargo test --all-features --features test-tls` |
 | Python SDK | 26 | `cd sdk-python && python -m unittest discover -s tests` |
 | TypeScript SDK | 25 | `cd sdk-typescript && npm test` |
 | Java SDK | 35 | `cd sdk-java && mvn test` |
@@ -54,9 +54,9 @@
 ### SDK 层
 | 语言 | 测试 | OpenAI adapter | 状态 |
 |---|---|---|---|
-| Java | 35 | ✅ | ✅ |
-| Python | 26 | ✅ 零依赖 | ✅ + wheel 打包 |
-| TypeScript | 25 | ✅ | ✅ |
+| Java | 36 | ✅ | ✅（含 TLS 插件握手测试） |
+| Python | 28 | ✅ 零依赖 | ✅ + wheel 打包（含 TLS 插件握手 + PG 可选集成测试） |
+| TypeScript | 26 | ✅ | ✅（含 TLS 插件握手测试） |
 
 ### 基础设施
 | 项 | 状态 |

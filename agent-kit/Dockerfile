@@ -6,6 +6,12 @@
 # ---- 阶段 1：编译 Rust 基座 ----
 FROM rust:1.82-slim AS builder
 
+# ring（rustls）与 rusqlite bundled 都要编译 C 代码——slim 镜像的工具链不保证
+# 完整，显式安装（幂等；缺 cc/perl 是 Docker 构建最常见的失败原因）
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential perl pkg-config ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /build
 # core/ 内含 Cargo.toml/Cargo.lock——整体拷入（.dockerignore 排除 target 等）
 COPY core/ ./

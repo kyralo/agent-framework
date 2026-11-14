@@ -2510,6 +2510,46 @@ fn mcp_manifest_rejects_non_string_args_elements() {
 }
 
 #[test]
+fn events_persist_to_local_log_even_for_in_memory_backend() {
+    // R16：事件日志全后端可用——in_memory 检查点后端也会在 AGENT_KIT_STATE_DIR
+    // 建本地 sqlite（事件流 + run_index + blob journal）。持久化经异步队列落盘，
+    // 所以这里轮询等待（秒级最终一致；文档已注明）。
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let dir = std::path::PathBuf::from(format!("/tmp/ak-eventlog-{}-{}", std::process::id(), nanos % 1_000_000));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let prev_state_dir = std::env::var("AGENT_KIT_STATE_DIR").ok();
+    std::env::set_var("AGENT_KIT_STATE_DIR", &dir);
+
+    let mut rt = builtin("");
+    rt.llm = Script::new(vec![Message::assistant("done")]);
+    let st = rt.run("hello").unwrap();
+    drop(rt);
+
+    let db = dir.join("agent-kit.db");
+    let mut found = false;
+    for _ in 0..100 {
+        if db.exists() {
+            let store = agent_kit::defaults::SqliteStateStore::new(&db).unwrap();
+            if let Ok(events) = store.load_events(&st.run_id) {
+                if events.iter().any(|e| e["type"] == "run_finished") {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(found, "异步队列落盘后 run_finished 事件必须可查（in_memory 后端）");
+
+    match prev_state_dir {
+        Some(v) => std::env::set_var("AGENT_KIT_STATE_DIR", v),
+        None => std::env::remove_var("AGENT_KIT_STATE_DIR"),
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn restart_with_file_backend_keeps_spilled_references_readable_after_gc() {
     // 回归（数据丢失）：blob 引用日志（journal）曾只在内置 sqlite 后端接线——
     // file/in_memory/remote 后端下，重启后的装配 GC 引用集合为空，把全部溢盘

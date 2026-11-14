@@ -95,6 +95,93 @@ class PluginRuntimeTest {
         return new Envelope(1, id, Kind.REQUEST, slot, method, "t", payload, null, null);
     }
 
+    /** TLS 握手测试：keytool（JDK 自带）生成自签名 PKCS12，SSLServerSocket
+     *  承载握手交换——PluginRuntime.connect 的 tls/tlsInsecure 选项（R17）
+     *  此前只有编译验证，本测试验证真实 TLS 握手 + 协议帧双向流动。 */
+    @Test
+    void tlsPluginConnectionCompletesHandshake() throws Exception {
+        java.nio.file.Path ks = java.nio.file.Files.createTempFile("akit-tls-", ".p12");
+        java.nio.file.Files.delete(ks); // keytool 拒绝已存在的空 keystore 文件
+        Process keytool = new ProcessBuilder(
+                "keytool", "-genkeypair", "-alias", "akit", "-keyalg", "RSA",
+                "-keysize", "2048", "-validity", "1", "-dname", "CN=localhost",
+                "-keystore", ks.toString(), "-storetype", "PKCS12", "-storepass", "akit-pass")
+                .redirectErrorStream(true).start();
+        String toolOut;
+        try (java.io.InputStream in = keytool.getInputStream()) {
+            toolOut = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        }
+        if (!keytool.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)
+                || keytool.exitValue() != 0) {
+            throw new IllegalStateException("keytool 生成 keystore 失败（exit=" + keytool.exitValue() + "）: " + toolOut);
+        }
+
+        java.security.KeyStore store = java.security.KeyStore.getInstance("PKCS12");
+        try (java.io.InputStream in = java.nio.file.Files.newInputStream(ks)) {
+            store.load(in, "akit-pass".toCharArray());
+        }
+        javax.net.ssl.KeyManagerFactory kmf =
+                javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm());
+        kmf.init(store, "akit-pass".toCharArray());
+        javax.net.ssl.SSLContext ctx = javax.net.ssl.SSLContext.getInstance("TLS");
+        ctx.init(kmf.getKeyManagers(), null, null);
+
+        javax.net.ssl.SSLServerSocket server =
+                (javax.net.ssl.SSLServerSocket) ctx.getServerSocketFactory()
+                        .createServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress());
+        java.util.concurrent.atomic.AtomicReference<JsonNode> hello = new java.util.concurrent.atomic.AtomicReference<>();
+        CountDownLatch done = new CountDownLatch(1);
+        Thread serverThread = new Thread(() -> {
+            // SSLSocket.close() 会等客户端 close_notify（客户端握手后保持连接），
+            // 最长 15s——所以握手交换完成就计数，close 放在后台不阻塞判定。
+            try (javax.net.ssl.SSLSocket s =
+                     (javax.net.ssl.SSLSocket) server.accept()) {
+                s.setSoTimeout(15_000);
+                s.setTcpNoDelay(true);
+                Envelope hs = FrameCodec.read(s.getInputStream());
+                hello.set(hs.payload());
+                com.fasterxml.jackson.databind.node.ObjectNode ack = Json.MAPPER.createObjectNode();
+                ack.putArray("accepted").add(Json.MAPPER.createObjectNode().put("slot", "llm").put("mode", "replace"));
+                ack.putArray("rejected");
+                FrameCodec.write(s.getOutputStream(), Envelope.helloAck(hs.id(), ack));
+                done.countDown();
+            } catch (Exception e) {
+                e.printStackTrace();
+                done.countDown();
+            }
+        }, "tls-fake-base");
+        serverThread.setDaemon(true);
+        serverThread.start();
+
+        LlmProvider echo = new LlmProvider() {
+            @Override public String name() { return "tls-java"; }
+            @Override public LlmResponse complete(CallContext ctx, LlmRequest req) {
+                return new LlmResponse(Message.assistant("ok"));
+            }
+        };
+        PluginRuntime plugin = PluginRuntime.builder("tls-java").llm(echo).build();
+        try {
+            plugin.connect("127.0.0.1", server.getLocalPort(), null, 5000, true, true);
+        } finally {
+            server.close();
+        }
+        if (!done.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+            StackTraceElement[] st = null;
+            for (Thread th : Thread.getAllStackTraces().keySet()) {
+                if ("tls-fake-base".equals(th.getName())) {
+                    st = th.getStackTrace();
+                }
+            }
+            throw new AssertionError("TLS 服务端未在期限内完成握手；tls-fake-base 线程栈: "
+                    + java.util.Arrays.toString(st));
+        }
+        JsonNode h = hello.get();
+        if (h == null) throw new AssertionError("TLS 服务端应收到握手 hello");
+        if (!"tls-java".equals(h.path("plugin").asText()) || !"plugin".equals(h.path("role").asText())) {
+            throw new AssertionError("hello 载荷不匹配: " + h);
+        }
+    }
+
     @Test
     void handshakeDeclaresMultiplexCancelAndStreaming() throws Exception {
         FakeBase base = new FakeBase();
