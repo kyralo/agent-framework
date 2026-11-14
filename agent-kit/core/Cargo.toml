@@ -2,6 +2,8 @@
 name = "agent-kit"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/kyralo/agent-framework"
 description = "Agent skeleton: layered traits + one simple instance per layer + a message pipeline for out-of-process extensions"
 
 [lib]
@@ -25,9 +27,10 @@ test-tls = ["rcgen"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 signal-hook = "0.3"
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 toml = "1.1.8"
 libc = "0.2"
 rustls = { version = "0.23", features = ["ring"] }
-rustls-pemfile = "2"
+rustls-pki-types = { version = "1", features = ["std"] }
+ring = "0.17"
 rcgen = { version = "0.13", optional = true }

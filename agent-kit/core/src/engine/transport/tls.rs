@@ -5,11 +5,10 @@
 //! 认证增强：`AGENT_KIT_TOKENS`（逗号分隔多令牌）——任意一个令牌即可通过认证，
 //! 兼容 `AGENT_KIT_TOKEN`（单令牌）。多租户数据隔离仍是路线图。
 
-use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 
 /// TLS 服务端配置（证书 + 私钥 PEM 路径）。
 #[derive(Clone, Debug)]
@@ -30,16 +29,17 @@ impl TlsConfig {
     }
 
     fn load(&self) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
-        let cert_pem = fs::read(&self.cert_path)
-            .map_err(|e| format!("cannot read TLS cert {}: {e}", self.cert_path.display()))?;
-        let key_pem = fs::read(&self.key_path)
-            .map_err(|e| format!("cannot read TLS key {}: {e}", self.key_path.display()))?;
-        let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_slice())
-            .collect::<std::result::Result<_, _>>()
+        // rustls-pemfile 已停止维护（RUSTSEC-2025-0134）；改用 rustls 官方
+        // pki-types 的 PemObject 解析（同一 PEM 语义，零额外依赖）。
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&self.cert_path)
+            .map_err(|e| format!("cannot read TLS cert {}: {e}", self.cert_path.display()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| format!("invalid TLS cert PEM: {e}"))?;
-        let key = rustls_pemfile::private_key(&mut key_pem.as_slice())
-            .map_err(|e| format!("invalid TLS key PEM: {e}"))?
-            .ok_or("TLS key PEM contains no private key")?;
+        if certs.is_empty() {
+            return Err("TLS cert PEM contains no certificate".to_string());
+        }
+        let key = PrivateKeyDer::from_pem_file(&self.key_path)
+            .map_err(|e| format!("cannot read/invalid TLS key {}: {e}", self.key_path.display()))?;
         Ok((certs, key))
     }
 

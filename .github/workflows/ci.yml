@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   rust:
@@ -99,6 +100,23 @@ jobs:
           java-version: "17"
       - name: mvn test
         run: mvn -B test
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: cargo audit (RustSec advisories)
+        working-directory: agent-kit/core
+        run: cargo audit
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: npm audit (production dependencies)
+        working-directory: agent-kit/sdk-typescript
+        run: npm audit --omit=dev --audit-level=high
 
   docker:
     runs-on: ubuntu-latest

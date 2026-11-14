@@ -8,6 +8,7 @@
 //!
 //! 依赖方向单向：`contracts` ← `engine`；`defaults` 只依赖 `contracts`。
 
+pub mod backup;
 pub mod contracts;
 pub mod defaults;
 pub mod engine;

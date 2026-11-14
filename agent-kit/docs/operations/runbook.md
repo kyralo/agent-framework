@@ -54,7 +54,27 @@ Python wheel:`pip install agent-kit`(内嵌基座二进制,无需 Rust 工具链
 
 `AGENT_KIT_LOG_FORMAT=json` 输出结构化 JSON 行(接 ELK/Loki);缺省人类可读文本;stdout 只留 `AGENT_KIT_READY` 协议行。
 
+## 备份与恢复
+
+状态目录（`AGENT_KIT_STATE_DIR`）包含检查点库、检索库与 blobs。备份是**完整快照**：
+SQLite 用 `VACUUM INTO` 生成事务一致副本，blobs 逐文件复制，并写 `backup.json`
+（逐文件 SHA-256）。
+
+```bash
+# 备份（目标目录必须不存在或为空）
+agent-kit backup --state-dir /var/lib/agentkit --out /backup/agentkit-$(date +%F)
+
+# 恢复（先停止基座；目标目录为空，或显式 --force 覆盖快照内文件）
+agent-kit restore --from /backup/agentkit-2026-11-15 --state-dir /var/lib/agentkit
+```
+
+- 恢复前会校验每个文件的大小与 SHA-256，恢复后对 SQLite 跑 `PRAGMA integrity_check`。
+- `--force` 只覆盖快照内文件，**不会删除**目标目录里的其他文件；恢复前请停止基座。
+- 备份范围仅状态目录；`AGENT_KIT_AUDIT_LOG` 若在目录外，需由部署层单独备份/采集。
+- 建议定时备份 + 定期恢复演练；记录 RPO/RTO，并将备份放到与主机故障域隔离的存储。
+
 ## 健康检查与优雅关停
+
 
 ```python
 kit.status()  # {"status":"ready|draining","in_flight":0,"events_total":42,"uptime_secs":300,"version":"0.1.0"}

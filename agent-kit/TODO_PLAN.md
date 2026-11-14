@@ -9,7 +9,7 @@
 
 | 目标 | 数量 | 命令 |
 |---|---|---|
-| Rust | 285 个 `#[test]`（src 127 + tests 153 + bench 5；其中 5 个 bench 默认 ignored，实跑 280 with test-tls；默认 features 少 tls_it 3 个 + 钩子 1 个用例） | `cd core && cargo test --all-features --features test-tls` |
+| Rust | 287 个 `#[test]`（src 129 + tests 153 + bench 5；其中 5 个 bench 默认 ignored，实跑 282 with test-tls；默认 features 由 CI 单独跑） | `cd core && cargo test --all-features --features test-tls` |
 | Python SDK | 26 | `cd sdk-python && python -m unittest discover -s tests` |
 | TypeScript SDK | 25 | `cd sdk-typescript && npm test` |
 | Java SDK | 35 | `cd sdk-java && mvn test` |
@@ -20,9 +20,9 @@
 
 | 类别 | 项 |
 |---|---|
-| 目标（R18.2/R18.3，需求触发） | 分层压缩第 4 层归档摘要 · delegate 结果验证 · BM25/RRF/embeddings · MCP SSE · OTLP tracer 示例 · 成本聚合报表 · Maven/npm/多平台 CI · 插件脚手架 CLI · Cursor token 基准验证 · Anthropic 适配器（按产品边界做 SDK 示例） |
-| 已交付（本轮） | PostgreSQL state_store 扩展示例（`sdk-python/examples/pg_state_store.py` + 指南；真实 PG 测试 `PG_DSN` 可选） |
-| 延期/边界 | 控制面单运行取消（known-limitations） · 心跳/断线重连（跨机需求触发） · 插件进程沙箱 · 跨进程 agent · 管线二进制编码 · 预算回收方向 · 前端多实现（Web UI 契约） |
+| 目标（需求触发） | embeddings 稠密检索（扩展接口） · MCP SSE · OTLP tracer 示例 · 成本聚合报表 · Maven/npm/多平台 CI · 插件脚手架 CLI · Cursor token 基准验证 · Anthropic 适配器（按产品边界做 SDK 示例） |
+| 已交付（近期） | 层 4 归档摘要 · delegate 结果验证 · BM25/RRF · budget_reclaim · PostgreSQL state_store 扩展示例 |
+| 延期/边界 | 控制面单运行取消（known-limitations） · 心跳/断线重连（跨机需求触发） · 插件进程沙箱 · 跨进程 agent · 管线二进制编码 · 前端多实现（Web UI 契约） |
 | 非目标（product-overview 边界） | 多实例水平扩展 · 多租户隔离与计费 · K8s Operator/Helm · Web 监控面板实现 · 异步运行时迁移 |
 
 ## 已完成的能力基线

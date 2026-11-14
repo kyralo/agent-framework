@@ -128,7 +128,9 @@ impl HybridMemoryStore {
                 params![
                     record.id, format_str(record.format), content,
                     backstory, person, relationship, tags,
-                    record.created_at, record.updated_at, record.confidence,
+                    i64::try_from(record.created_at).unwrap_or(i64::MAX),
+                    i64::try_from(record.updated_at).unwrap_or(i64::MAX),
+                    record.confidence,
                 ],
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -163,8 +165,10 @@ impl HybridMemoryStore {
                     row.get::<_, String>(0)?, row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<String>>(4)?, row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?, row.get::<_, u64>(7)?,
-                    row.get::<_, u64>(8)?, row.get::<_, f64>(9)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?.max(0) as u64,
+                    row.get::<_, i64>(8)?.max(0) as u64,
+                    row.get::<_, f64>(9)?,
                 ))
             })
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -264,7 +268,7 @@ impl HybridMemoryStore {
         let updated = serde_json::to_string(&card)?;
         conn.execute(
             "UPDATE memories SET content = ?, updated_at = ? WHERE id = ?",
-            params![updated, MemoryRecord::now_ms(), id],
+            params![updated, i64::try_from(MemoryRecord::now_ms()).unwrap_or(i64::MAX), id],
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(())

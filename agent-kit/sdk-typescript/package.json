@@ -2,6 +2,7 @@
   "name": "agent-kit-sdk",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
   "description": "TypeScript extension layer for the agent skeleton: abstract interfaces per module + message pipeline client",
   "scripts": {
     "build": "tsc -p .",

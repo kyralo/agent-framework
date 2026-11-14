@@ -19,14 +19,28 @@ const USAGE: &str = "usage:
   agent-kit inspect [--manifest manifest.json] [--session <id>] [--run <id>]
   agent-kit attribute [--run <id>]
   agent-kit eval --task-set tasks.json [--k 5] [--manifest manifest.json] [--approve] [--state-dir dir] [--judge-profile <name>] [--json]
+  agent-kit backup [--state-dir dir] --out dir
+  agent-kit restore --from dir [--state-dir dir] [--force]
     serve: launched by an entry process. Prints AGENT_KIT_READY <addr> on stdout.
     inspect: view sessions, runs, and event streams.
     eval: run each task k times; report Pass@k / Pass^k / avg steps / total tokens.
+    backup: consistent SQLite snapshot + blobs + SHA-256 manifest (state dir only).
+    restore: verify checksums then restore into an empty state dir (--force to overwrite).
     env AGENT_KIT_TOKEN, if set, must be presented by every connection.
     env AGENT_KIT_LOG_FORMAT=json for structured logging.";
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
+}
+
+fn state_dir_path(args: &[String]) -> std::path::PathBuf {
+    flag(args, "--state-dir")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(
+                std::env::var("AGENT_KIT_STATE_DIR").unwrap_or_else(|_| ".agent-kit-state".to_string()),
+            )
+        })
 }
 
 fn main() {
@@ -78,6 +92,31 @@ fn real_main() -> Result<()> {
                 .filter(|a| !a.starts_with("--"))
                 .ok_or_else(|| AgentError::Manifest(USAGE.to_string()))?;
             run(manifest_path, prompt, flag(&args, "--expect"))
+        }
+        Some("backup") => {
+            let out = flag(&args, "--out")
+                .ok_or_else(|| AgentError::Manifest("backup requires --out <dir>".to_string()))?;
+            let state = state_dir_path(&args);
+            let m = agent_kit::backup::backup(&state, std::path::Path::new(out))?;
+            println!(
+                "backup ok: {} file(s), format v{} -> {}",
+                m.files.len(),
+                m.format_version,
+                out
+            );
+            Ok(())
+        }
+        Some("restore") => {
+            let from = flag(&args, "--from")
+                .ok_or_else(|| AgentError::Manifest("restore requires --from <dir>".to_string()))?;
+            let state = state_dir_path(&args);
+            let n = agent_kit::backup::restore(
+                std::path::Path::new(from),
+                &state,
+                args.iter().any(|a| a == "--force"),
+            )?;
+            println!("restore ok: {} file(s) -> {}", n, state.display());
+            Ok(())
         }
         Some("eval") => {
             let task_set = flag(&args, "--task-set").unwrap_or("");

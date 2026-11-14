@@ -12,6 +12,8 @@
 | 每 profile 模型路由（评审者便宜模型/执行者强模型） | ✅ | `profile.llm = "<命名模型>"` | [registry 设计](../engineering/design/registry-manifest.md) |
 | 同步委派（父→子运行，共享预算树/会话/角色） | ✅ | 内置工具 `delegate` | [协作设计](../engineering/design/collaboration.md) |
 | 异步委派（后台线程 + handle 轮询 + handle 级取消） | ✅ | `delegate {async:true}` + `delegate_result` | [协作设计](../engineering/design/collaboration.md) |
+| delegate 结果验证（PASS 协议复核，失败≠结果无效） | ✅ | `delegate {verify:{profile,expect}}` | [协作设计](../engineering/design/collaboration.md) |
+| 预算回收（父回收子未使用余额，与授予对称） | ✅ | 内置工具 `budget_reclaim {handle,steps}` | [协作设计](../engineering/design/collaboration.md) |
 | 挂起/恢复（人工审批，resume_token） | ✅ | SDK `resume(token, approve)` / 控制协议 `agent.resume` | [run-loop 设计](../engineering/design/run-loop.md) |
 | 检查点版本化（高于引擎版本的检查点明确拒绝） | ✅ | 自动（`state_version`） | [run-loop 设计](../engineering/design/run-loop.md) |
 | 反思评审门（critic profile 审查 + 修订循环） | ✅ | `profile.review` | [run-loop 设计](../engineering/design/run-loop.md) |

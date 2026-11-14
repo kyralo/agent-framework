@@ -7,6 +7,13 @@
   <groupId>com.agentkit</groupId>
   <artifactId>agent-kit-sdk</artifactId>
   <version>0.1.0</version>
+  <licenses>
+    <license>
+      <name>Apache License, Version 2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+      <distribution>repo</distribution>
+    </license>
+  </licenses>
   <name>agent-kit-sdk</name>
   <description>Java extension layer for the agent skeleton: abstract interfaces per module + message pipeline client</description>
 

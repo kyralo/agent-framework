@@ -97,7 +97,7 @@ Manifest.parse(json|toml)
 | 检查点 | state.rs | 每次状态迁移 `save(state)`；file 后端消息级增量追加 |
 | 事件总线 | engine/events.rs | 15 种事件同步分发给订阅者（前端/指标/持久化） |
 | 失败语义 | registry/mod.rs `missing()` | required/fail → 装配错误；否则降级内置 + WARNING |
-| 熔断 | circuit.rs | **仅 llm 代理**：最近 10 次失败率 ≥60% 打开 30s 快速失败走降级链（其余槽位仅超时，无重试/熔断——弹性缺口见 known-limitations） |
+| 熔断 | circuit.rs | 17 个非 LLM 远端调用点统一 `guarded()` + `slot_breaker(8, 0.75, 5s)`（失败率 ≥75% 打开 5s 快速失败）；LLM 另有 fallback_to 降级链 |
 | 运行注册表 | run_loop.rs `RunRegistry` | 全部活跃运行可列举/按 run_id 寻址；挂起保留，终态摘除（`agent.list_runs`） |
 | draining | supervisor.rs | SIGTERM → 拒新任务 → 等在途运行 + 异步 delegate（≤30s grace） |
 

@@ -4,7 +4,7 @@
 # docker run -p 7878:7878 -v $(pwd)/manifest.json:/app/manifest.json agent-kit
 
 # ---- 阶段 1：编译 Rust 基座 ----
-FROM rust:1.82-slim AS builder
+FROM rust:1.89-slim AS builder
 
 # ring（rustls）与 rusqlite bundled 都要编译 C 代码——slim 镜像的工具链不保证
 # 完整，显式安装（幂等；缺 cc/perl 是 Docker 构建最常见的失败原因）

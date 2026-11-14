@@ -61,6 +61,8 @@ class BuildWithBase(build_py):
 setup(
     name="agent-kit",
     version="0.1.0",
+    license="Apache-2.0",
+    license_files=["../LICENSE", "../NOTICE"],
     description="Agent Kit: Rust engine + Python SDK for building AI agents",
     long_description=open(HERE / "README_PIP.md").read() if (HERE / "README_PIP.md").exists() else "",
     long_description_content_type="text/markdown",

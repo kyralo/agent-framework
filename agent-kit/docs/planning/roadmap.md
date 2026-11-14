@@ -10,7 +10,7 @@
 - 每 profile 模型路由（`profile.llm` 命名模型，装配期回退显式 WARNING）
 - 评测三层一语义（运行门 / eval CLI / SDK evaluate，`judge:` LLM-as-judge）
 - 可观测：15 种结构化事件、inspect 回放、attribute 归因、Prometheus 指标
-- 工程质量：Rust 285 测试（`--all-features --features test-tls` 实跑 280 + 5 bench ignored）、Python 28（含 PG 可选 1）/ TS 26（含 TLS 插件 1）/ Java 36（含 TLS 插件 1），clippy 双 feature 组合门禁，文档契约测试（事件数/事件名/控制方法表断言）
+- 工程质量：Rust 287 测试（`--all-features --features test-tls` 实跑 282 + 5 bench ignored）、Python 30（含 PG 可选 1）/ TS 26（含 TLS 插件 1）/ Java 36（含 TLS 插件 1），clippy 双 feature 组合门禁，文档契约测试（事件数/事件名/控制方法表断言）
 
 ## 近期（P1，需求触发即启动）
 
@@ -36,7 +36,7 @@
 - ~~typed channels~~ ✅ 已落地（`channel_write/read`：schema 校验 + replace/append/merge）
 - 前端契约的多实现（Web UI 经 Frontend trait 接入）
 - 管线二进制编码（大负载压缩，当前 JSON 帧）
-- 预算回收方向（父从子预算回收步数——授予方向已落地）
+- ~~预算回收方向~~ ✅ 已落地（`budget_reclaim`：父回收子未使用余额，与授予对称）
 
 ## 明确不做
 
