@@ -92,28 +92,28 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// journal 健康守卫（纯函数，便于单测）：发生过写失败且最新 journal 时间早于
-/// 首次失败时刻 → journal 可能缺新引用（失败期间保存的引用没记上），本轮保守
-/// 跳过删除。写恢复后（新引用的 last_seen 晚于首次失败）自动解除。
-fn journal_suspicious(errors: u64, first_error_ms: i64, max_last_seen: i64) -> bool {
-    errors > 0 && first_error_ms > 0 && max_last_seen < first_error_ms
+/// journal 健康守卫（纯函数，便于单测）：只要发生过写失败就保守停用 GC 删除，
+/// **直到基座重启**——失败窗口内保存的引用没有 journal 行，自愈式解除会把它们
+/// 暴露给下一轮回收（数据丢失风险）；宁可存储增长（有告警），绝不误删。
+/// 重启后恢复回收（活跃 run 的引用随检查点重新续期）。
+fn gc_blocked_by_journal_errors(errors: u64) -> bool {
+    errors > 0
 }
 
 /// 一轮 blob GC：journal + TTL 判定保留集合，删除其余文件；随后修剪窗口外的
 /// journal 行（其文件已删，防止日志库无限膨胀）。
 /// **空日志保护**：journal 读不到或为空 → 返回 0（不删任何文件）——
 /// 引用日志缺失时无法区分"确实无溢盘"与"日志库被误删"，宁可保守。
-/// **写失败守卫**：journal 健康异常（见 [`journal_suspicious`]）→ 同样跳过删除。
+/// **写失败守卫**：journal 曾写失败（见 [`gc_blocked_by_journal_errors`]）→ 同样跳过删除。
 pub(crate) fn blob_gc_pass(blobs: &BlobStore, sql: &SqliteStateStore, ttl_ms: i64) -> usize {
     let Ok(journal) = sql.blob_journal() else { return 0 };
     if journal.is_empty() {
         return 0;
     }
     let now = now_ms();
-    let max_last_seen = journal.iter().map(|(_, t)| *t).max().unwrap_or(0);
-    let (errors, first_error_ms) = sql.journal_health();
-    if journal_suspicious(errors, first_error_ms, max_last_seen) {
-        crate::elog!("[blobs] WARNING: journal 写失败后本轮跳过 GC（{errors} 次失败，最新引用早于首次失败）——存储可能增长，写恢复后自愈");
+    let (errors, _first_error_ms) = sql.journal_health();
+    if gc_blocked_by_journal_errors(errors) {
+        crate::elog!("[blobs] WARNING: journal 曾写失败（{errors} 次）——GC 停用删除直到基座重启（失败窗口内保存的引用没有日志行，误删风险）");
         return 0;
     }
     let kept: std::collections::BTreeSet<String> = journal
@@ -497,8 +497,9 @@ impl Runtime {
             std::thread::spawn(move || loop {
                 if let Some(sql) = sql_for_gc.as_ref() {
                     if retention_days > 0 {
-                        let now = now_ms();
-                        let _ = sql.delete_events_before(now - retention_days * 24 * 60 * 60 * 1000);
+                        let cutoff = now_ms() - retention_days * 24 * 60 * 60 * 1000;
+                        let _ = sql.delete_events_before(cutoff);
+                        let _ = sql.delete_run_index_before(cutoff);
                     }
                     let removed = blob_gc_pass(&blobs_for_gc, sql, ttl_ms);
                     if removed > 0 {
@@ -668,10 +669,16 @@ mod tests {
         assert!(blobs.read(&r.id).is_ok());
         assert!(!base.join("blobs").join("b-orphan1234567890.txt").exists());
 
-        // 过期：last_seen 落到 TTL 窗口之外 → journal 中的引用也删除
+        // 过期：last_seen 落到 TTL 窗口之外 → journal 中的引用也删除，
+        // 且对应 journal 行被修剪（防日志库膨胀）
         let _ = sql.blob_touch(std::slice::from_ref(&r.id), now_ms() - 60_000);
         let removed2 = blob_gc_pass(&blobs, &sql, 1_000);
         assert_eq!(removed2, 1);
+        assert!(sql.blob_journal().unwrap().is_empty(), "过期行应被修剪");
+
+        // 健康守卫：只要发生过写失败就停用删除（锁存到重启）
+        assert!(gc_blocked_by_journal_errors(1));
+        assert!(!gc_blocked_by_journal_errors(0), "无失败 → 正常回收");
         std::fs::remove_dir_all(&base).ok();
     }
 }

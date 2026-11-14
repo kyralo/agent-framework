@@ -241,6 +241,18 @@ impl SqliteStateStore {
         })
     }
 
+    /// 修剪 updated_at 早于 cutoff 的 run_index 行（与事件保留期同轮执行）。
+    pub fn delete_run_index_before(&self, cutoff_ms: i64) -> Result<usize> {
+        let conn = self.conn.lock().map_err(|_| poisoned())?;
+        // updated_at 是 datetime('now') 文本；strftime 返回 TEXT，必须 CAST 成
+        // INTEGER 再比较——SQLite 里 TEXT 与 INTEGER 比较恒为 TEXT 大。
+        conn.execute(
+            "DELETE FROM run_index WHERE CAST(strftime('%s', updated_at) AS INTEGER) < ?",
+            params![cutoff_ms / 1000],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))
+    }
+
     /// 只更新 run_index 状态（挂起/恢复/结束事件不带 session/profile 字段）。
     pub fn update_run_index_status(&self, run_id: &str, status: &str) -> Result<()> {
         on_locked(|| {
@@ -509,6 +521,11 @@ mod run_index_tests {
         let rows = store.list_indexed_runs("s-1").unwrap();
         assert_eq!(rows[0].1, "failed");
         assert_eq!(rows[0].2, Some(7));
+
+        // 保留期修剪：cutoff 晚于写入时刻 → 行被删
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+        assert_eq!(store.delete_run_index_before(now + 1000).unwrap(), 1);
+        assert!(store.list_indexed_runs("s-1").unwrap().is_empty());
 
         // 事件保留期修剪
         store.save_event("r-1", &json!({"type": "run_started"})).unwrap();

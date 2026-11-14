@@ -8,11 +8,18 @@
 ### Docker
 
 ```bash
-docker compose up -d                          # 基座 + PostgreSQL
-docker compose --profile monitoring up -d     # + Prometheus(9091) + Grafana(3300)
+# 一次性准备:自签名证书 + 口令
+mkdir -p certs && openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout certs/key.pem -out certs/cert.pem -days 365 -subj "/CN=agent-kit"
+export AGENT_KIT_TOKEN=$(openssl rand -hex 16)
+
+docker compose up -d                          # 基座(TLS + token)
+docker compose --profile monitoring up -d     # + Prometheus(内部网络) + Grafana(3300)
 ```
 
-Dockerfile:Rust 多阶段构建(slim)→ 精简运行时;非 root 用户;健康检查;资源限制(512M/2 CPU)。清单经 volume 挂载,状态目录持久卷。
+Dockerfile:Rust 多阶段构建(slim)→ 精简运行时;非 root 用户;`/healthz` 健康检查;资源限制(512M/2 CPU)。清单与证书经 volume 挂载,状态目录持久卷。
+
+**网络访问模型**:控制端口发布到宿主机 = 有意暴露,握手必须 `AGENT_KIT_TOKEN`、传输必须 TLS(`AGENT_KIT_TLS_CERT/KEY`,配置无效时基座拒绝启动)。metrics 无认证,仅绑定容器内部网络(`AGENT_KIT_METRICS_BIND=0.0.0.0`)供 Prometheus 抓取,不发布到宿主机。compose 默认挂载 `manifest.minimal.json`——compose 内没有插件进程,自带清单不要声明 required 插件;入口 SDK 用 `token` + `tls`/`tls_insecure` 选项连入。
 
 ### 手动
 

@@ -84,10 +84,12 @@ pub fn http_response(request: &str, body: &str) -> String {
     )
 }
 
-/// 启动 /metrics HTTP 端点（后台线程）。
-pub fn start_metrics_server(metrics: Arc<Metrics>, port: u16) -> std::io::Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
-    eprintln!("[metrics] listening on 127.0.0.1:{port}/metrics");
+/// 启动 /metrics HTTP 端点（后台线程）。`bind` 缺省 127.0.0.1——指标无认证，
+/// 只在容器内部网络被抓取时才设 `AGENT_KIT_METRICS_BIND=0.0.0.0`（且不要把
+/// 端口发布到宿主机）。
+pub fn start_metrics_server(metrics: Arc<Metrics>, bind: &str, port: u16) -> std::io::Result<()> {
+    let listener = TcpListener::bind((bind, port))?;
+    eprintln!("[metrics] listening on {bind}:{port}/metrics");
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };

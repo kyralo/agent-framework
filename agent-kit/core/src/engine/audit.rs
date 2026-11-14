@@ -26,6 +26,10 @@ pub struct AuditLog {
     path: PathBuf,
     max_bytes: u64,
     file: Mutex<Option<std::fs::File>>,
+    /// 写失败计数（打开/写入任一环节）；首次失败发一次 WARNING。
+    /// 审计缺失必须可见——静默失败曾让"看起来开了却没写"。
+    write_failures: std::sync::atomic::AtomicU64,
+    warned: std::sync::atomic::AtomicBool,
 }
 
 impl AuditLog {
@@ -40,7 +44,25 @@ impl AuditLog {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(16 * 1024 * 1024);
-        Some(AuditLog { path: PathBuf::from(path), max_bytes, file: Mutex::new(None) })
+        Some(AuditLog {
+            path: PathBuf::from(path),
+            max_bytes,
+            file: Mutex::new(None),
+            write_failures: std::sync::atomic::AtomicU64::new(0),
+            warned: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// 累计写失败次数（运维可观测；持续增长说明审计不可用，需检查磁盘/权限）。
+    pub fn write_failures(&self) -> u64 {
+        self.write_failures.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn note_failure(&self) {
+        let n = self.write_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) || n.is_multiple_of(1000) {
+            crate::elog!("[audit] WARNING: 审计写失败（累计 {} 次，path={}）——检查磁盘/权限", n + 1, self.path.display());
+        }
     }
 
     /// 追加一行审计记录；非治理事件静默跳过。写失败不阻断运行（尽力而为）。
@@ -55,7 +77,10 @@ impl AuditLog {
 
         let mut guard = match self.file.lock() {
             Ok(g) => g,
-            Err(_) => return,
+            Err(_) => {
+                self.note_failure();
+                return;
+            }
         };
         // 滚动：当前文件超限 → 改名 .1（覆盖旧归档），下次写入重建。
         if let Ok(meta) = std::fs::metadata(&self.path) {
@@ -72,11 +97,16 @@ impl AuditLog {
             }
             match std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
                 Ok(f) => *guard = Some(f),
-                Err(_) => return,
+                Err(_) => {
+                    self.note_failure();
+                    return;
+                }
             }
         }
         if let Some(f) = guard.as_mut() {
-            let _ = f.write_all(line.as_bytes());
+            if f.write_all(line.as_bytes()).is_err() {
+                self.note_failure();
+            }
         }
     }
 }
@@ -157,6 +187,22 @@ mod tests {
         let audit = AuditLog::from_env().unwrap();
         audit.record(&json!({ "type": "run_started", "run_id": "r-1" }));
         assert!(path.exists(), "父目录自动创建后审计必须可写");
+        std::env::remove_var("AGENT_KIT_AUDIT_LOG");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_failures_are_counted_not_silent() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let dir = temp_dir("failpath");
+        // 指向"文件"位置实际是目录 → open 必失败
+        let bad = dir.join("is-a-dir");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::env::set_var("AGENT_KIT_AUDIT_LOG", &bad);
+        let audit = AuditLog::from_env().unwrap();
+        audit.record(&json!({ "type": "run_started", "run_id": "r-1" }));
+        audit.record(&json!({ "type": "run_finished", "run_id": "r-1" }));
+        assert_eq!(audit.write_failures(), 2, "失败必须计数而非静默");
         std::env::remove_var("AGENT_KIT_AUDIT_LOG");
         std::fs::remove_dir_all(&dir).ok();
     }

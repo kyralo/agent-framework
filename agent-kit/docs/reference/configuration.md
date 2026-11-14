@@ -120,6 +120,7 @@ MCP server 经 stdio 启动并完成 initialize/tools/list；发现工具按 `si
 | `AGENT_KIT_MEMORY` | off | `on` 注册记忆工具 |
 | `AGENT_KIT_SKILLS_DIR` | 不启用 | Skills 扫描目录 |
 | `AGENT_KIT_METRICS_PORT` | 不启用 | Prometheus /metrics 端口 |
+| `AGENT_KIT_METRICS_BIND` | 127.0.0.1 | /metrics 绑定地址——指标无认证，仅容器内部网络抓取时设 0.0.0.0（不要发布到宿主机） |
 | `AGENT_KIT_TOKENS` | 不启用 | 多令牌认证（逗号分隔；任一命中即可连接） |
 | `AGENT_KIT_TLS_CERT` / `AGENT_KIT_TLS_KEY` | 不启用 | TLS 证书/私钥 PEM 路径——设置后监听升级为 TLS（SDK 用 tls 选项连接）；配置无效时基座启动失败（fail-closed） |
 | `AGENT_KIT_BLOB_TTL_MS` | 604800000（7 天） | blob GC 的引用存活窗口（全后端） |

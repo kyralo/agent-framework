@@ -1,0 +1,19 @@
+# 构建上下文只需要 core/ 与清单——其余全部排除（target 可达 GB 级）
+target/
+core/target/
+.git/
+.github/
+.agent-kit-state/
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.jsonl
+certs/
+docs/
+sdk-java/
+sdk-python/
+sdk-typescript/
+scripts/
+*.html
+*.png
+*.svg

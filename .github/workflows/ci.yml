@@ -67,3 +67,21 @@ jobs:
           java-version: "17"
       - name: mvn test
         run: mvn -B test
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker build（冒烟：构建即失败早于一切）
+        run: docker build -t agent-kit:ci .
+      - name: smoke run（READY 行 + healthz）
+        run: |
+          docker run --rm -d --name akit -e AGENT_KIT_TOKEN=smoke -e AGENT_KIT_METRICS_PORT=9090 agent-kit:ci
+          sleep 3
+          docker logs akit 2>&1 | grep AGENT_KIT_READY
+          docker exec akit curl -sf http://127.0.0.1:9090/healthz
+          docker rm -f akit
+      - name: compose config（变量插值校验）
+        run: |
+          cd agent-kit
+          AGENT_KIT_TOKEN=smoke docker compose config -q

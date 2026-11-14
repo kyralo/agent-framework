@@ -1,30 +1,39 @@
-# Agent Kit 完整环境：基座 + PostgreSQL + 示例
+# Agent Kit 基座容器——网络访问模型：**控制端口必须 token + TLS**。
 #
-# docker compose up -d
-# docker compose logs -f agent
-
-version: "3.9"
+# 1. 生成自签名证书与口令：
+#    mkdir -p certs && openssl req -x509 -newkey rsa:2048 -nodes \
+#      -keyout certs/key.pem -out certs/cert.pem -days 365 -subj "/CN=agent-kit"
+#    export AGENT_KIT_TOKEN=$(openssl rand -hex 16)
+# 2. 启动：
+#    docker compose up -d
+#    docker compose --profile monitoring up -d   # + Prometheus（内部网络抓取）
+# 3. 入口（SDK）连接：带 token + tls 选项（自签名证书配 tls_insecure=True），
+#    并挂载自己的清单——compose 内没有插件进程，清单不要声明 required 插件。
+#
+# metrics 无认证：仅绑定容器内部网络（AGENT_KIT_METRICS_BIND=0.0.0.0），不发布到宿主机；
+# Prometheus 经 compose 内部网络抓取 agent:9090。控制端口发布到宿主机 =
+# 有意暴露，必须 TLS + token（缺一基座拒绝连接/拒绝启动）。
 
 services:
-  # Rust 基座（Agent Engine）
   agent:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: agent-kit-base
     ports:
-      - "7878:7878"   # 管线端口
-      - "9090:9090"   # Prometheus metrics
+      - "7878:7878"   # 管线/控制端口（网络暴露：token + TLS 缺一不可）
     volumes:
-      - ./manifest.json:/app/manifest.json:ro
+      - ./manifest.minimal.json:/app/manifest.json:ro
+      - ${AGENT_KIT_TLS_CERT:-./certs/cert.pem}:/certs/cert.pem:ro
+      - ${AGENT_KIT_TLS_KEY:-./certs/key.pem}:/certs/key.pem:ro
       - agent-state:/app/.agent-kit-state
     environment:
       - AGENT_KIT_STATE_DIR=/app/.agent-kit-state
+      - AGENT_KIT_TOKEN=${AGENT_KIT_TOKEN:?AGENT_KIT_TOKEN 必填（openssl rand -hex 16 生成）}
+      - AGENT_KIT_TLS_CERT=/certs/cert.pem
+      - AGENT_KIT_TLS_KEY=/certs/key.pem
       - AGENT_KIT_METRICS_PORT=9090
-      - RUST_LOG=info
-    depends_on:
-      postgres:
-        condition: service_healthy
+      - AGENT_KIT_METRICS_BIND=0.0.0.0
     restart: unless-stopped
     deploy:
       resources:
@@ -32,37 +41,14 @@ services:
           memory: 512M
           cpus: "2.0"
 
-  # PostgreSQL（预留：基座当前使用内置 SQLite/file 后端，PostgreSQL StateStore 在路线图）
-  postgres:
-    image: postgres:16-alpine
-    container_name: agent-kit-db
-    environment:
-      POSTGRES_DB: agentkit
-      POSTGRES_USER: agent
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
-    ports:
-      - "5432:5432"
-    volumes:
-      - pg-data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U agent -d agentkit"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-    restart: unless-stopped
-
-  # Prometheus（指标采集，可选）
   prometheus:
     image: prom/prometheus:latest
     container_name: agent-kit-metrics
-    ports:
-      - "9091:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
-    restart: unless-stopped
     profiles: ["monitoring"]
+    restart: unless-stopped
 
-  # Grafana（可视化，可选）
   grafana:
     image: grafana/grafana:latest
     container_name: agent-kit-dashboard
@@ -70,9 +56,8 @@ services:
       - "3300:3000"
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
-    restart: unless-stopped
     profiles: ["monitoring"]
+    restart: unless-stopped
 
 volumes:
   agent-state:
-  pg-data:

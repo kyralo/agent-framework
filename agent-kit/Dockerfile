@@ -7,7 +7,8 @@
 FROM rust:1.82-slim AS builder
 
 WORKDIR /build
-COPY core/ Cargo.toml Cargo.lock ./
+# core/ 内含 Cargo.toml/Cargo.lock——整体拷入（.dockerignore 排除 target 等）
+COPY core/ ./
 RUN cargo build --release
 
 # ---- 阶段 2：运行时 ----

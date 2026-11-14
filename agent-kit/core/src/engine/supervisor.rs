@@ -110,8 +110,14 @@ pub fn serve_base(manifest_path: &str, listen: Option<&str>, exit_on_stdin_eof: 
     let server = PipelineServer::start_with_tls(manifest, &listen, tokens, tls)?;
     // 入口靠这一行拿到实际端口；日志都走 stderr，stdout 只留给协议。
     if let Some(port) = metrics_port {
+        // 绑定地址：缺省 127.0.0.1（指标无认证）；容器内被 Prometheus 抓取时
+        // 经 AGENT_KIT_METRICS_BIND=0.0.0.0 开放到内部网络（不要发布到宿主机）。
+        let metrics_bind = std::env::var("AGENT_KIT_METRICS_BIND")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
         match crate::engine::metrics::start_metrics_server(
-            crate::engine::metrics::shared_metrics(), port)
+            crate::engine::metrics::shared_metrics(), &metrics_bind, port)
         {
             Ok(()) => {}
             Err(e) => {
