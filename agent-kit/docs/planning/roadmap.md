@@ -10,7 +10,7 @@
 - 每 profile 模型路由（`profile.llm` 命名模型，装配期回退显式 WARNING）
 - 评测三层一语义（运行门 / eval CLI / SDK evaluate，`judge:` LLM-as-judge）
 - 可观测：15 种结构化事件、inspect 回放、attribute 归因、Prometheus 指标
-- 工程质量：Rust 235 测试（`--all-features` 实跑 230 + 5 bench ignored）、Python 25 / TS 24 / Java 34，clippy 双 feature 组合门禁，文档契约测试（含事件数断言）
+- 工程质量：Rust 249 测试（`--all-features --features test-tls` 实跑 244 + 5 bench ignored）、Python 26 / TS 25 / Java 35，clippy 双 feature 组合门禁，文档契约测试（含事件数断言）
 
 ## 近期（P1，需求触发即启动）
 
@@ -19,23 +19,24 @@
 | ~~远端 state_store 的 blob GC~~ ✅ 已落地 | 引用日志（本地 sqlite blob_refs 表）+ TTL（AGENT_KIT_BLOB_TTL_MS，缺省 7 天）——StateManager::save 刷新引用，GC 保留未过期项 | 无 |
 | ~~file 工具符号链接边界~~ ✅ 已落地 | 目标路径 canonicalize 最深已存在祖先 + 规范化前缀断言——符号链接逃逸直接拒绝（测试锚定） | 无 |
 | ~~异步委派持久化~~ ✅ 已落地 | 委派条目落 scratch（__delegate_registry）；重启恢复：中断子运行转挂起（合成 nonce）→ 标准 agent.resume 续跑 | 无 |
-| TLS / 连接认证增强 | 当前共享令牌 `AGENT_KIT_TOKEN`；多租户需要 per-connection 认证 | 部署需求 |
+| ~~TLS / 连接认证增强~~ ✅ 已落地（P1 提前完成） | TLS：AGENT_KIT_TLS_CERT/KEY（rustls）；认证：AGENT_KIT_TOKENS 多令牌集合。多租户数据隔离仍路线图 | 无 |
 
 ## 中期（P2，多 Agent 深化，详见 [multi-agent 路线图](../architecture/multi-agent.md)）
 
 | 项 | 说明 |
 |---|---|
 | ~~运行注册表通用化~~ ✅ 已落地 | engine `RunRegistry` + 控制面 `agent.list_runs` + 三语言 SDK `listRuns()`；挂起运行保留可寻址 |
-| ~~delegate_to~~ ✅ 对话往返已落地 | 收件箱自动投递（见上）+ `budget_grant` 预算再协商；专用 delegate_to 工具按需再加 | 无 |
+| ~~delegate_to~~ ✅ 对话往返已落地 | 收件箱自动投递（见上）+ `budget_grant` 预算再协商；专用 delegate_to 工具按需再加 |
 | ~~对等通信~~ ✅ 已落地（收件箱即通道） | 任意运行 → 任意活跃 run_id 的定向消息 + 自动投递；低延迟二进制通道仍路线图 |
-| 跨 agent 预算再协商 | 父运行动态给子运行追加/回收预算 |
+| ~~跨 agent 预算再协商~~ ✅ 已落地（授予方向） | `budget_grant`：父从自己剩余转入异步子预算——回收方向仍路线图 |
 
 ## 远期（P3，需求触发）
 
-- 跨进程 agent（方案 A：inbox 落共享存储；方案 B：独立 agent 服务进程）
-- typed channels（schema + reducer 的结构化 agent 间通信）
+- 跨进程 agent（方案 A：inbox 落共享存储——远端 state_store 下收件箱/通道已跨进程可用；方案 B：独立 agent 服务进程）
+- ~~typed channels~~ ✅ 已落地（`channel_write/read`：schema 校验 + replace/append/merge）
 - 前端契约的多实现（Web UI 经 Frontend trait 接入）
 - 管线二进制编码（大负载压缩，当前 JSON 帧）
+- 预算回收方向（父从子预算回收步数——授予方向已落地）
 
 ## 明确不做
 
