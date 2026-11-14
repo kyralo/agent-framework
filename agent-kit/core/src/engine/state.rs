@@ -22,6 +22,17 @@ pub fn new_id(prefix: &str) -> String {
     format!("{prefix}-{nanos:x}-{}", COUNTER.fetch_add(1, Ordering::SeqCst))
 }
 
+/// RunStatus → run_index 状态串（与事件订阅侧写入的取值一致）。
+fn status_str(s: &crate::contracts::RunStatus) -> &'static str {
+    use crate::contracts::RunStatus::*;
+    match s {
+        Running => "running",
+        Suspended => "suspended",
+        Finished => "finished",
+        Failed => "failed",
+    }
+}
+
 pub struct StateManager {
     store: Arc<dyn StateStore>,
     /// sqlite 后端时的直引(GC 等需要后端特定能力;其他后端 None)。
@@ -50,7 +61,7 @@ impl StateManager {
     }
 
     /// 检查点：整份运行状态落盘。每次状态机迁移调用一次。
-    /// 顺带刷新 blob 引用日志（远端模式 GC 的存活依据；本地模式 GC 直接扫活跃 RunState，无此需要）。
+    /// 顺带刷新 blob 引用日志（GC 存活依据，全后端）与 run_index 镜像（状态/步数）。
     pub fn save(&self, state: &RunState) -> Result<()> {
         let res = self.store.save_run(state);
         if let Some(sql) = &self.sqlite {
@@ -60,8 +71,20 @@ impl StateManager {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                let _ = sql.blob_touch(&refs, now);
+                if let Err(e) = sql.blob_touch(&refs, now) {
+                    // 写失败会让 journal 落后于真实引用——GC 的健康守卫据此保守跳过
+                    // 删除；这里必须告警而不是静默（无声失败曾是数据丢失的成因之一）。
+                    crate::elog!("[state] WARNING: blob journal write failed: {e} — GC 将保守跳过删除");
+                }
             }
+            // run_index 镜像：状态/步数随检查点同步（inspect --session 全后端可用）。
+            let _ = sql.upsert_run_index(
+                &state.run_id,
+                &state.session_id,
+                &state.profile,
+                status_str(&state.status),
+                Some(state.steps),
+            );
         }
         res
     }
@@ -159,6 +182,33 @@ mod tests {
             journal.iter().any(|(id, _)| id == "b-0123456789abcdef"),
             "save 必须刷新 blob 引用日志（任何检查点后端）: {journal:?}"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_upserts_run_index_with_steps_and_status() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-idx-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() % 1_000_000
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sqlite = Arc::new(crate::defaults::SqliteStateStore::new(dir.join("log.db")).unwrap());
+        let sm = StateManager::with_sqlite(
+            Arc::new(crate::defaults::InMemoryStateStore::new()),
+            Some(sqlite.clone()),
+        );
+
+        let st = state("r-1", 3);
+        sm.save(&st).unwrap();
+        let rows = sqlite.list_indexed_runs("s-1").unwrap();
+        assert_eq!(rows, vec![("r-1".into(), "running".into(), Some(3))], "检查点必须同步 run_index 的步数与状态");
+
+        let mut done = state("r-1", 5);
+        done.status = crate::contracts::RunStatus::Finished;
+        sm.save(&done).unwrap();
+        let rows = sqlite.list_indexed_runs("s-1").unwrap();
+        assert_eq!(rows, vec![("r-1".into(), "finished".into(), Some(5))], "终态检查点覆盖 run_index");
         std::fs::remove_dir_all(&dir).ok();
     }
 

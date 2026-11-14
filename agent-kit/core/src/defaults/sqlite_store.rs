@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -17,6 +18,10 @@ use crate::error::{AgentError, Result};
 
 pub struct SqliteStateStore {
     conn: Mutex<Connection>,
+    /// journal 写失败计数与首次失败时刻（毫秒）：blob GC 据此进入保守模式——
+    /// journal 可能缺新引用时宁可少删（存储增长），绝不误删活跃溢盘文件。
+    journal_write_errors: AtomicU64,
+    journal_first_error_ms: AtomicI64,
 }
 
 impl SqliteStateStore {
@@ -83,7 +88,11 @@ impl SqliteStateStore {
             CREATE INDEX IF NOT EXISTS idx_run_index_session ON run_index(session_id);",
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
-        Ok(SqliteStateStore { conn: Mutex::new(conn) })
+        Ok(SqliteStateStore {
+            conn: Mutex::new(conn),
+            journal_write_errors: AtomicU64::new(0),
+            journal_first_error_ms: AtomicI64::new(0),
+        })
     }
 
     /// 从 `AGENT_KIT_STATE_DIR` 读目录，数据库文件 `<dir>/agent-kit.db`。
@@ -111,18 +120,39 @@ impl SqliteStateStore {
     }
 
     /// 写入事件（可选，用于事件持久化）。
-    /// blob 引用日志：某 run 引用的溢盘 id 刷新 last_seen（远端模式 GC 的存活依据）。
+    /// blob 引用日志：某 run 引用的溢盘 id 刷新 last_seen（blob GC 的存活依据）。
+    /// 写失败计入 journal 健康统计（GC 据此保守跳过删除），错误本身返回给调用方。
     pub fn blob_touch(&self, ids: &[String], now_ms: i64) -> Result<()> {
-        let conn = self.conn.lock().map_err(|_| poisoned())?;
-        for id in ids {
-            conn.execute(
-                "INSERT INTO blob_refs (blob_id, last_seen) VALUES (?, ?)
-                 ON CONFLICT(blob_id) DO UPDATE SET last_seen = excluded.last_seen",
-                params![id, now_ms],
-            )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let result = (|| {
+            let conn = self.conn.lock().map_err(|_| poisoned())?;
+            for id in ids {
+                conn.execute(
+                    "INSERT INTO blob_refs (blob_id, last_seen) VALUES (?, ?)
+                     ON CONFLICT(blob_id) DO UPDATE SET last_seen = excluded.last_seen",
+                    params![id, now_ms],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.journal_write_errors.fetch_add(1, Ordering::Relaxed);
+            self.journal_first_error_ms.compare_exchange(0, now_ms, Ordering::Relaxed, Ordering::Relaxed).ok();
         }
-        Ok(())
+        result
+    }
+
+    /// journal 健康：(写失败次数, 首次失败时刻毫秒；0 = 从未失败)。
+    pub fn journal_health(&self) -> (u64, i64) {
+        (self.journal_write_errors.load(Ordering::Relaxed), self.journal_first_error_ms.load(Ordering::Relaxed))
+    }
+
+    /// 修剪 last_seen 早于 cutoff 的 journal 行（其文件已由同轮 GC 删除）。
+    /// 返回删除行数；journal 行只增不减会让长驻基座的日志库无限膨胀。
+    pub fn prune_blob_refs(&self, cutoff_ms: i64) -> Result<usize> {
+        let conn = self.conn.lock().map_err(|_| poisoned())?;
+        conn.execute("DELETE FROM blob_refs WHERE last_seen < ?", params![cutoff_ms])
+            .map_err(|e| AgentError::Storage(e.to_string()))
     }
 
     /// 全部已登记的 blob 引用及其最近出现时间。
@@ -485,6 +515,26 @@ mod run_index_tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
         assert_eq!(store.delete_events_before(now + 1000).unwrap(), 1);
         assert!(store.load_events("r-1").unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn blob_refs_prune_and_journal_health_baseline() {
+        let dir = std::env::temp_dir().join(format!(
+            "prune-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() % 1_000_000
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStateStore::new(dir.join("log.db")).unwrap();
+        assert_eq!(store.journal_health(), (0, 0), "初始无写失败");
+
+        store.blob_touch(&["b-old".into(), "b-fresh".into()], 1_000).unwrap();
+        store.blob_touch(&["b-fresh".into()], 10_000).unwrap();
+        // 修剪窗口外的旧行；仍在窗口内的保留
+        assert_eq!(store.prune_blob_refs(5_000).unwrap(), 1);
+        let journal = store.blob_journal().unwrap();
+        assert_eq!(journal, vec![("b-fresh".into(), 10_000)]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

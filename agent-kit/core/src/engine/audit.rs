@@ -66,6 +66,10 @@ impl AuditLog {
             }
         }
         if guard.is_none() {
+            // 父目录不存在时静默失败曾让审计"看起来开了却没写"——先建目录。
+            if let Some(parent) = self.path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             match std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
                 Ok(f) => *guard = Some(f),
                 Err(_) => return,
@@ -140,6 +144,20 @@ mod tests {
         assert!(dir.join("audit.1").exists(), "旧内容滚动到 .1");
         std::env::remove_var("AGENT_KIT_AUDIT_LOG");
         std::env::remove_var("AGENT_KIT_AUDIT_MAX_BYTES");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn creates_missing_parent_directories() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let dir = temp_dir("nested");
+        let path = dir.join("deep/nested/path/audit.jsonl");
+        assert!(!path.parent().unwrap().exists());
+        std::env::set_var("AGENT_KIT_AUDIT_LOG", &path);
+        let audit = AuditLog::from_env().unwrap();
+        audit.record(&json!({ "type": "run_started", "run_id": "r-1" }));
+        assert!(path.exists(), "父目录自动创建后审计必须可写");
+        std::env::remove_var("AGENT_KIT_AUDIT_LOG");
         std::fs::remove_dir_all(&dir).ok();
     }
 

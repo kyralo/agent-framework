@@ -92,21 +92,41 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// 一轮 blob GC：journal + TTL 判定保留集合，删除其余文件。
+/// journal 健康守卫（纯函数，便于单测）：发生过写失败且最新 journal 时间早于
+/// 首次失败时刻 → journal 可能缺新引用（失败期间保存的引用没记上），本轮保守
+/// 跳过删除。写恢复后（新引用的 last_seen 晚于首次失败）自动解除。
+fn journal_suspicious(errors: u64, first_error_ms: i64, max_last_seen: i64) -> bool {
+    errors > 0 && first_error_ms > 0 && max_last_seen < first_error_ms
+}
+
+/// 一轮 blob GC：journal + TTL 判定保留集合，删除其余文件；随后修剪窗口外的
+/// journal 行（其文件已删，防止日志库无限膨胀）。
 /// **空日志保护**：journal 读不到或为空 → 返回 0（不删任何文件）——
 /// 引用日志缺失时无法区分"确实无溢盘"与"日志库被误删"，宁可保守。
+/// **写失败守卫**：journal 健康异常（见 [`journal_suspicious`]）→ 同样跳过删除。
 pub(crate) fn blob_gc_pass(blobs: &BlobStore, sql: &SqliteStateStore, ttl_ms: i64) -> usize {
     let Ok(journal) = sql.blob_journal() else { return 0 };
     if journal.is_empty() {
         return 0;
     }
     let now = now_ms();
+    let max_last_seen = journal.iter().map(|(_, t)| *t).max().unwrap_or(0);
+    let (errors, first_error_ms) = sql.journal_health();
+    if journal_suspicious(errors, first_error_ms, max_last_seen) {
+        crate::elog!("[blobs] WARNING: journal 写失败后本轮跳过 GC（{errors} 次失败，最新引用早于首次失败）——存储可能增长，写恢复后自愈");
+        return 0;
+    }
     let kept: std::collections::BTreeSet<String> = journal
         .into_iter()
         .filter(|(_, last_seen)| now.saturating_sub(*last_seen) <= ttl_ms)
         .map(|(id, _)| id)
         .collect();
-    blobs.cleanup_orphans(&kept).unwrap_or(0)
+    let removed = blobs.cleanup_orphans(&kept).unwrap_or(0);
+    match sql.prune_blob_refs(now.saturating_sub(ttl_ms)) {
+        Ok(n) if n > 0 => crate::elog!("[blobs] GC pruned {n} stale journal row(s)"),
+        _ => {}
+    }
+    removed
 }
 
 impl Runtime {

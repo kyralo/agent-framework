@@ -28,7 +28,9 @@ COPY --from=builder /build/target/release/agent-kit /app/agent-kit
 # 默认清单（可被 volume 覆盖）
 COPY manifest.minimal.json /app/manifest.json
 
-# 健康检查：探 /healthz（基座真实在服务），而不是只校验清单文件
+# 健康检查：探 /healthz（基座真实在服务），而不是只校验清单文件。
+# 注意：/healthz 与 /metrics 同端口——容器部署必须保留 AGENT_KIT_METRICS_PORT
+#（本文件与 docker-compose 均已设 9090）；需完全解耦时由部署层加独立探针兜底。
 HEALTHCHECK --interval=30s --timeout=3s --retries=3 \
     CMD curl -sf http://127.0.0.1:${AGENT_KIT_METRICS_PORT:-9090}/healthz || exit 1
 
