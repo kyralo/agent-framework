@@ -42,7 +42,7 @@ python3 examples/pg_state_store.py "帮我总结这段文本"
 ## 验证数据落了 PG
 
 ```sql
-SELECT run_id, status, jsonb_typeof(state) FROM agentkit_runs ORDER BY updated_at DESC LIMIT 5;
+SELECT run_id, state->>'status' AS status, jsonb_typeof(state) FROM agentkit_runs ORDER BY updated_at DESC LIMIT 5;
 SELECT session_id FROM agentkit_scratch;
 ```
 

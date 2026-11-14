@@ -22,6 +22,20 @@ except ImportError:
 REASON = "需要 PG_DSN 环境变量与 psycopg2（pip install psycopg2-binary）"
 
 
+class JsonbShapeTest(unittest.TestCase):
+    """不依赖 PG/驱动的形状兼容测试：psycopg2 可能返回 dict/list（自动反序列化），
+    也可能返回 str（手工驱动）——两种都必须能读。"""
+
+    def test_load_jsonb_accepts_both_shapes(self) -> None:
+        from pg_state_store import _load_jsonb
+
+        self.assertEqual(_load_jsonb('{"a": 1}'), {"a": 1})
+        self.assertEqual(_load_jsonb({"a": 1}), {"a": 1})
+        self.assertEqual(_load_jsonb("[1, 2]"), [1, 2])
+        self.assertEqual(_load_jsonb([1, 2]), [1, 2])
+        self.assertIsNone(_load_jsonb(None))
+
+
 @unittest.skipUnless(DSN and HAS_DRIVER, REASON)
 class PgStateStoreRoundTripTest(unittest.TestCase):
     def setUp(self) -> None:

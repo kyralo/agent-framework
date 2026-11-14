@@ -43,6 +43,16 @@ CREATE TABLE IF NOT EXISTS agentkit_scratch (
 """
 
 
+def _load_jsonb(value):
+    """psycopg2 默认把 json/jsonb 反序列化成 Python dict/list；手工驱动的
+    text 结果也可能是 str——两种形状都要兼容（否则 json.loads(dict) 直接 TypeError）。"""
+    if value is None:
+        return None
+    if isinstance(value, (dict, list)):
+        return value
+    return json.loads(value)
+
+
 class PgStateStore(StateStore):
     """检查点/草稿区落 PostgreSQL（JSONB 整值覆盖写，无增量）。
 
@@ -73,7 +83,7 @@ class PgStateStore(StateStore):
         with self._conn.cursor() as cur:
             cur.execute("SELECT state FROM agentkit_runs WHERE run_id = %s", (run_id,))
             row = cur.fetchone()
-        return json.loads(row[0]) if row else None
+        return _load_jsonb(row[0]) if row else None
 
     def save_scratch(self, session_id: str, scratch: dict) -> None:
         with self._conn.cursor() as cur:
@@ -87,7 +97,7 @@ class PgStateStore(StateStore):
         with self._conn.cursor() as cur:
             cur.execute("SELECT scratch FROM agentkit_scratch WHERE session_id = %s", (session_id,))
             row = cur.fetchone()
-        return json.loads(row[0]) if row else None
+        return _load_jsonb(row[0]) if row else None
 
 
 class EchoLlm(LlmProvider):

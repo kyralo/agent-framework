@@ -20,8 +20,9 @@
 
 | 类别 | 项 |
 |---|---|
-| 目标（需求触发即做） | 分层压缩第 4 层归档摘要 · delegate 结果验证 · BM25/RRF/embeddings · MCP SSE · OTLP tracer 示例 · 成本聚合报表 · PostgreSQL state_store 示例 · Maven/npm/多平台 CI · Anthropic 适配器（按产品边界做 SDK 示例） · 控制面取消（先协议设计 spike） · 心跳重连 · 插件进程沙箱 · Cursor token 基准验证 |
-| 延期（P3，见 roadmap） | 跨进程 agent · 管线二进制编码 · 预算回收方向 · 前端多实现（Web UI 契约） |
+| 目标（R18.2/R18.3，需求触发） | 分层压缩第 4 层归档摘要 · delegate 结果验证 · BM25/RRF/embeddings · MCP SSE · OTLP tracer 示例 · 成本聚合报表 · Maven/npm/多平台 CI · 插件脚手架 CLI · Cursor token 基准验证 · Anthropic 适配器（按产品边界做 SDK 示例） |
+| 已交付（本轮） | PostgreSQL state_store 扩展示例（`sdk-python/examples/pg_state_store.py` + 指南；真实 PG 测试 `PG_DSN` 可选） |
+| 延期/边界 | 控制面单运行取消（known-limitations） · 心跳/断线重连（跨机需求触发） · 插件进程沙箱 · 跨进程 agent · 管线二进制编码 · 预算回收方向 · 前端多实现（Web UI 契约） |
 | 非目标（product-overview 边界） | 多实例水平扩展 · 多租户隔离与计费 · K8s Operator/Helm · Web 监控面板实现 · 异步运行时迁移 |
 
 ## 已完成的能力基线
