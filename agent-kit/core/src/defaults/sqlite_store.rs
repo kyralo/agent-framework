@@ -123,7 +123,7 @@ impl SqliteStateStore {
     /// blob 引用日志：某 run 引用的溢盘 id 刷新 last_seen（blob GC 的存活依据）。
     /// 写失败计入 journal 健康统计（GC 据此保守跳过删除），错误本身返回给调用方。
     pub fn blob_touch(&self, ids: &[String], now_ms: i64) -> Result<()> {
-        let result = (|| {
+        let result = on_locked(|| {
             let conn = self.conn.lock().map_err(|_| poisoned())?;
             for id in ids {
                 conn.execute(
@@ -134,7 +134,7 @@ impl SqliteStateStore {
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
             }
             Ok(())
-        })();
+        });
         if result.is_err() {
             self.journal_write_errors.fetch_add(1, Ordering::Relaxed);
             self.journal_first_error_ms.compare_exchange(0, now_ms, Ordering::Relaxed, Ordering::Relaxed).ok();
@@ -150,9 +150,11 @@ impl SqliteStateStore {
     /// 修剪 last_seen 早于 cutoff 的 journal 行（其文件已由同轮 GC 删除）。
     /// 返回删除行数；journal 行只增不减会让长驻基座的日志库无限膨胀。
     pub fn prune_blob_refs(&self, cutoff_ms: i64) -> Result<usize> {
-        let conn = self.conn.lock().map_err(|_| poisoned())?;
-        conn.execute("DELETE FROM blob_refs WHERE last_seen < ?", params![cutoff_ms])
-            .map_err(|e| AgentError::Storage(e.to_string()))
+        on_locked(|| {
+            let conn = self.conn.lock().map_err(|_| poisoned())?;
+            conn.execute("DELETE FROM blob_refs WHERE last_seen < ?", params![cutoff_ms])
+                .map_err(|e| AgentError::Storage(e.to_string()))
+        })
     }
 
     /// 全部已登记的 blob 引用及其最近出现时间。
@@ -243,14 +245,16 @@ impl SqliteStateStore {
 
     /// 修剪 updated_at 早于 cutoff 的 run_index 行（与事件保留期同轮执行）。
     pub fn delete_run_index_before(&self, cutoff_ms: i64) -> Result<usize> {
-        let conn = self.conn.lock().map_err(|_| poisoned())?;
-        // updated_at 是 datetime('now') 文本；strftime 返回 TEXT，必须 CAST 成
-        // INTEGER 再比较——SQLite 里 TEXT 与 INTEGER 比较恒为 TEXT 大。
-        conn.execute(
-            "DELETE FROM run_index WHERE CAST(strftime('%s', updated_at) AS INTEGER) < ?",
-            params![cutoff_ms / 1000],
-        )
-        .map_err(|e| AgentError::Storage(e.to_string()))
+        on_locked(|| {
+            let conn = self.conn.lock().map_err(|_| poisoned())?;
+            // updated_at 是 datetime('now') 文本；strftime 返回 TEXT，必须 CAST 成
+            // INTEGER 再比较——SQLite 里 TEXT 与 INTEGER 比较恒为 TEXT 大。
+            conn.execute(
+                "DELETE FROM run_index WHERE CAST(strftime('%s', updated_at) AS INTEGER) < ?",
+                params![cutoff_ms / 1000],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))
+        })
     }
 
     /// 只更新 run_index 状态（挂起/恢复/结束事件不带 session/profile 字段）。

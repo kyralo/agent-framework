@@ -13,6 +13,11 @@ use agent_kit::pipeline::{Envelope, Kind, PipelineServer};
 use agent_kit::runtime::Runtime;
 use serde_json::json;
 
+/// 两个测试都设置进程级 AGENT_KIT_STATE_DIR 且在 cargo 多线程下并行——
+/// R16 起每个装配都开本地 sqlite 日志库，先后拿到不同 env 值会对同一库
+/// 建立两个连接（写竞争）。串行化到锁内。
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn envelope(kind: Kind, id: &str, payload: serde_json::Value) -> Envelope {
     Envelope { v: 1, id: id.into(), kind, slot: String::new(), method: String::new(), trace_id: String::new(), payload, error: None, deadline_ms: None }
 }
@@ -27,6 +32,7 @@ fn connect(addr: SocketAddr, hello: serde_json::Value) -> (TcpStream, serde_json
 
 #[test]
 fn model_memory_write_goes_through_hooks() {
+    let _g = ENV_LOCK.lock().unwrap();
     // 装配级验证:hooks 注入 memory 工具后,模型的 memory_write 走 on_memory_write(source=model)
     // 被拒、不落库;随后的 memory_read(经 on_memory_read 放行)确认无记录。
     std::env::set_var("AGENT_KIT_MEMORY", "on");
@@ -99,6 +105,7 @@ fn model_memory_write_goes_through_hooks() {
 
 #[test]
 fn async_delegate_persists_and_recovers_after_restart() {
+    let _g = ENV_LOCK.lock().unwrap();
     // 异步委派持久化：基座"重启"（新 Runtime，同一 state 目录）后，
     // 中断的子运行转挂起并可经 agent.resume 续跑——"尽力而为"升级为"可恢复"。
     use agent_kit::engine::run_loop::{self, RunRequest};
