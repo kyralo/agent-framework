@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="fig-seq" viewBox="0 0 1160 500" role="img" aria-label="agent-kit 功能时序：从 SDK 提交运行到评测评审与事件输出的六步时序">
+  <defs>
+    <marker id="fig-seq-a-violet" markerWidth="9" markerHeight="8" refX="7" refY="4" orient="auto"><polygon points="0 0, 9 4, 0 8" fill="#7c3aed"></polygon></marker>
+    <marker id="fig-seq-a-orange" markerWidth="9" markerHeight="8" refX="7" refY="4" orient="auto"><polygon points="0 0, 9 4, 0 8" fill="#f97316"></polygon></marker>
+    <filter id="fig-seq-shadow" x="-20%" y="-20%" width="140%" height="160%"><feDropShadow dx="0" dy="3" stdDeviation="6" flood-color="#0f172a" flood-opacity="0.12"></feDropShadow></filter>
+    <style>
+      #fig-seq text{font-family:"PingFang SC","HarmonyOS Sans SC","Microsoft YaHei",-apple-system,"Segoe UI",Arial,sans-serif}
+      #fig-seq .f-title{font-size:30px;font-weight:700;fill:#111827}
+      #fig-seq .f-subtitle{font-size:14px;font-weight:500;fill:#6b7280}
+      #fig-seq .f-section{font-size:13px;font-weight:700;fill:#2563eb;letter-spacing:1.2px}
+      #fig-seq .f-nt{font-size:15px;font-weight:700;fill:#111827}
+      #fig-seq .f-ns{font-size:11px;font-weight:500;fill:#6b7280}
+      #fig-seq .f-num{font-size:15px;font-weight:700;fill:#ffffff}
+      #fig-seq .f-al{font-size:11px;font-weight:600;fill:#6b7280}
+      #fig-seq .f-lg{font-size:12px;font-weight:500;fill:#6b7280}
+      #fig-seq .f-fn{font-size:12px;font-weight:500;fill:#64748b}
+    </style>
+  </defs>
+  <rect width="1160" height="500" fill="#ffffff"></rect>
+  <text x="580" y="58" text-anchor="middle" class="f-title">功能时序：一次带工具调用的运行</text>
+  <text x="580" y="86" text-anchor="middle" class="f-subtitle">控制通道串行受理 · ReAct 循环 · 工具/委派 · 评测评审 · 事件与检查点</text>
+  <line x1="120" y1="104" x2="1040" y2="104" stroke="#e2e8f0" stroke-width="1"></line>
+  <text x="1040" y="150" text-anchor="end" class="f-al">时间 →</text>
+
+  <!-- edges first -->
+  <path d="M 220,260 H 234" fill="none" stroke="#7c3aed" stroke-width="2.4" stroke-linecap="round" marker-end="url(#fig-seq-a-violet)"></path>
+  <path d="M 396,260 H 410" fill="none" stroke="#7c3aed" stroke-width="2.4" stroke-linecap="round" marker-end="url(#fig-seq-a-violet)"></path>
+  <path d="M 572,260 H 586" fill="none" stroke="#7c3aed" stroke-width="2.4" stroke-linecap="round" marker-end="url(#fig-seq-a-violet)"></path>
+  <path d="M 748,260 H 762" fill="none" stroke="#7c3aed" stroke-width="2.4" stroke-linecap="round" marker-end="url(#fig-seq-a-violet)"></path>
+  <path d="M 924,260 H 938" fill="none" stroke="#7c3aed" stroke-width="2.4" stroke-linecap="round" marker-end="url(#fig-seq-a-violet)"></path>
+  <path d="M 844,330 V 372 H 492 V 334" fill="none" stroke="#f97316" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#fig-seq-a-orange)"></path>
+
+  <!-- cards -->
+  <g filter="url(#fig-seq-shadow)">
+    <rect x="62" y="190" width="156" height="140" rx="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.8"></rect>
+    <circle cx="90" cy="216" r="16" fill="#2563eb"></circle>
+    <text x="90" y="222" text-anchor="middle" class="f-num">1</text>
+    <text x="114" y="216" class="f-nt">提交 run</text>
+    <text x="78" y="252" class="f-ns">input / profile</text>
+    <text x="78" y="274" class="f-ns">session / roles</text>
+    <text x="78" y="296" class="f-ns">agent.run 帧</text>
+  </g>
+  <g filter="url(#fig-seq-shadow)">
+    <rect x="238" y="190" width="156" height="140" rx="10" fill="#eef0ff" stroke="#4f46e5" stroke-width="1.8"></rect>
+    <circle cx="266" cy="216" r="16" fill="#4f46e5"></circle>
+    <text x="266" y="222" text-anchor="middle" class="f-num">2</text>
+    <text x="290" y="216" class="f-nt">受理与装配</text>
+    <text x="254" y="252" class="f-ns">等插件到齐</text>
+    <text x="254" y="274" class="f-ns">Runtime 构建</text>
+    <text x="254" y="296" class="f-ns">draining 拒绝</text>
+  </g>
+  <g filter="url(#fig-seq-shadow)">
+    <rect x="414" y="190" width="156" height="140" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.8"></rect>
+    <circle cx="442" cy="216" r="16" fill="#7c3aed"></circle>
+    <text x="442" y="222" text-anchor="middle" class="f-num">3</text>
+    <text x="466" y="216" class="f-nt">组装上下文</text>
+    <text x="430" y="252" class="f-ns">notes → 压缩</text>
+    <text x="430" y="274" class="f-ns">归档 · 检查点</text>
+    <text x="430" y="296" class="f-ns">状态栏注入</text>
+  </g>
+  <g filter="url(#fig-seq-shadow)">
+    <rect x="590" y="190" width="156" height="140" rx="10" fill="#e6f6f3" stroke="#0d9488" stroke-width="1.8"></rect>
+    <circle cx="618" cy="216" r="16" fill="#0d9488"></circle>
+    <text x="618" y="222" text-anchor="middle" class="f-num">4</text>
+    <text x="642" y="216" class="f-nt">模型决策</text>
+    <text x="606" y="252" class="f-ns">complete(_stream)</text>
+    <text x="606" y="274" class="f-ns">文本 / tool_calls</text>
+    <text x="606" y="296" class="f-ns">llm_delta 推送</text>
+  </g>
+  <g filter="url(#fig-seq-shadow)">
+    <rect x="766" y="190" width="156" height="140" rx="10" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.8"></rect>
+    <circle cx="794" cy="216" r="16" fill="#4f46e5"></circle>
+    <text x="794" y="222" text-anchor="middle" class="f-num">5</text>
+    <text x="818" y="216" class="f-nt">工具 / 委派</text>
+    <text x="782" y="252" class="f-ns">权限 / 预算</text>
+    <text x="782" y="274" class="f-ns">沙箱 · delegate</text>
+    <text x="782" y="296" class="f-ns">审批 → 挂起</text>
+  </g>
+  <g filter="url(#fig-seq-shadow)">
+    <rect x="942" y="190" width="156" height="140" rx="10" fill="#f1f5f9" stroke="#475569" stroke-width="1.8"></rect>
+    <circle cx="970" cy="216" r="16" fill="#475569"></circle>
+    <text x="970" y="222" text-anchor="middle" class="f-num">6</text>
+    <text x="994" y="216" class="f-nt">门与输出</text>
+    <text x="958" y="252" class="f-ns">eval / review</text>
+    <text x="958" y="274" class="f-ns">answer / events</text>
+    <text x="958" y="296" class="f-ns">检查点 / audit</text>
+  </g>
+
+  <!-- actor labels -->
+  <text x="70" y="172" class="f-section">SDK</text>
+  <text x="246" y="172" class="f-section">控制通道</text>
+  <text x="422" y="172" class="f-section">引擎</text>
+  <text x="598" y="172" class="f-section">插件 · LLM</text>
+  <text x="774" y="172" class="f-section">引擎 · 插件</text>
+  <text x="950" y="172" class="f-section">引擎 · 存储</text>
+
+  <!-- loop label -->
+  <rect x="560" y="378" width="216" height="18" rx="5" fill="#ffffff" opacity="0.94"></rect>
+  <text x="668" y="392" text-anchor="middle" class="f-al">下一轮 ReAct：工具结果回到模型</text>
+
+  <!-- legend -->
+  <line x1="62" y1="438" x2="92" y2="438" stroke="#7c3aed" stroke-width="2.4" stroke-linecap="round"></line>
+  <text x="100" y="442" class="f-lg">步骤推进</text>
+  <line x1="196" y1="438" x2="226" y2="438" stroke="#f97316" stroke-width="2.4" stroke-linecap="round"></line>
+  <text x="234" y="442" class="f-lg">ReAct 回环</text>
+  <text x="62" y="478" class="f-fn">图 2 · 功能时序 · 控制通道串行受理；工具结果驱动下一轮模型调用；评测/评审门通过后发事件并落检查点</text>
+</svg>

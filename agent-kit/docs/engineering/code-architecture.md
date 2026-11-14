@@ -9,6 +9,14 @@
 
 交互版（可缩放/检索/追踪关系）：[system-architecture.html](diagrams/system-architecture.html)
 
+## 功能图组
+
+三张按功能视角重绘的图（模块架构 / 运行时序 / 功能流程）：
+
+- [功能模块架构](diagrams/functional/functional-modules.svg) · [功能时序](diagrams/functional/functional-sequence.svg) · [功能流程](diagrams/functional/functional-flow.svg)
+- 连续阅读：[functional-overview.html](diagrams/functional/functional-overview.html)（内联同一份 SVG）
+- 文件说明与再生命令：[functional/README.md](diagrams/functional/README.md)
+
 三个进程域：
 
 | 进程域 | 内容 | 生命周期 |
