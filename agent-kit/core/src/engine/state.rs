@@ -90,7 +90,12 @@ impl StateManager {
             let index_key = (state.steps, status_str(&state.status));
             let changed = {
                 let mut last = self.last_index.lock().map_err(|_| poisoned_idx())?;
-                last.insert(state.run_id.clone(), index_key) != Some(index_key)
+                let changed = last.insert(state.run_id.clone(), index_key) != Some(index_key);
+                // 终态后不再有检查点：移除条目，避免长驻进程按历史 run 数无限增长。
+                if matches!(state.status, crate::contracts::RunStatus::Finished | crate::contracts::RunStatus::Failed) {
+                    last.remove(&state.run_id);
+                }
+                changed
             };
             if changed {
                 let _ = sql.upsert_run_index(

@@ -26,7 +26,7 @@ import os
 import sys
 
 from agentkit import AgentKit, PluginRuntime
-from agentkit.models import LlmResponse, Message
+from agentkit.models import LlmResponse, Message, Role
 from agentkit.spi import LlmProvider, StateStore
 
 SCHEMA = """
@@ -98,7 +98,7 @@ class EchoLlm(LlmProvider):
 
     def complete(self, ctx, request) -> LlmResponse:
         last = request.messages[-1].content if request.messages else ""
-        return LlmResponse(message=Message(role="assistant", content=f"pg-echo: {last}"))
+        return LlmResponse(message=Message(role=Role.ASSISTANT, content=f"pg-echo: {last}"))
 
 
 def main() -> None:

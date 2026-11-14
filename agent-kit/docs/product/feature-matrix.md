@@ -82,7 +82,7 @@
 | eval CLI（Pass@k / Pass^k / 步数 / tokens） | ✅ | `agent-kit eval --task-set ...` | [评测设计](../engineering/design/eval-system.md) |
 | SDK evaluate（三语言，judge 回调） | ✅ | `AgentKit.evaluate(...)` | [评测设计](../engineering/design/eval-system.md) |
 | LLM-as-judge（`judge:<标准>` 前缀） | ✅ | expect 前缀 | [评测设计](../engineering/design/eval-system.md) |
-| 会话回放 / 运行归因（事件日志全后端可用） | ✅ | `agent-kit inspect` / `attribute` | [runbook](../operations/runbook.md) |
+| 会话回放 / 运行归因（事件日志全后端可用；异步落盘，运行刚结束可能秒级滞后） | ✅ | `agent-kit inspect` / `attribute` | [runbook](../operations/runbook.md) |
 
 ## 8. 扩展与集成
 

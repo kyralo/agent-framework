@@ -430,30 +430,20 @@ impl Runtime {
             std::thread::spawn(move || {
                 for (rid, v) in event_rx {
                     let _ = store.save_event(&rid, &v);
-                    // run_index 镜像：started 带 session/profile 建行；其余事件只更新状态。
-                    match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
-                        "run_started" => {
-                            let _ = store.upsert_run_index(
-                                &rid,
-                                v.get("session_id").and_then(|x| x.as_str()).unwrap_or(""),
-                                v.get("profile").and_then(|x| x.as_str()).unwrap_or(""),
-                                "running",
-                                None,
-                            );
-                        }
-                        "run_suspended" => { let _ = store.update_run_index_status(&rid, "suspended"); }
-                        "run_resumed" => { let _ = store.update_run_index_status(&rid, "running"); }
-                        "run_finished" => { let _ = store.update_run_index_status(&rid, "finished"); }
-                        "run_failed" => { let _ = store.update_run_index_status(&rid, "failed"); }
-                        _ => {}
-                    }
+                    // run_index 不在这里维护：StateManager::save 在每次检查点时
+                    // 同步 upsert（含 steps/status），是权威源。若由事件线程更新，
+                    // 队列积压时旧的 run_started 会把已完成的 status 写回 running。
                 }
             });
             let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
             bus.subscribe(Box::new(move |e| {
                 if let Ok(v) = serde_json::to_value(e) {
                     let rid = v.get("run_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    if event_tx.send((rid, v)).is_err() && !dropped.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    // **try_send**：队列满时丢弃新事件而不是阻塞发布线程——
+                    // 运行热路径绝不能被慢磁盘反压（回放/归因是尽力而为）。
+                    if event_tx.try_send((rid, v)).is_err()
+                        && !dropped.swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
                         crate::elog!("[registry] WARNING: 事件持久化队列满/写线程退出——后续事件不再落盘（回放尽力而为）");
                     }
                 }
