@@ -42,7 +42,8 @@
 | 文件三件套（读/精确替换/整写，工作区约束） | ✅ | `file_read` / `file_edit` / `file_write` | [工具设计](../engineering/design/tools-and-sandbox.md) |
 | git 三件套 + 代码搜索 | ✅ | `AGENT_KIT_CODING=on` | [工具设计](../engineering/design/tools-and-sandbox.md) |
 | 沙箱（本地命令执行，非隔离；deny 默认） | ✅ | manifest `sandbox.builtin = "local"` | [工具设计](../engineering/design/tools-and-sandbox.md) |
-| MCP stdio 客户端（多路复用/超时/side_effect） | ✅ | tools 槽位 `builtin = "mcp"` | [工具设计](../engineering/design/tools-and-sandbox.md) |
+| MCP 客户端：stdio（多路复用）+ Streamable HTTP（JSON/SSE、会话、HTTPS） | ✅ | tools 槽位 `builtin = "mcp"`（`command` 或 `url`） | [工具设计](../engineering/design/tools-and-sandbox.md) |
+| 稠密检索扩展接口（可换 Embedder；kb_add/kb_search） | ✅（Python 参考） | `agentkit.retrieval` + tools 槽位 | [SDK 设计](../engineering/design/sdk-design.md) |
 | 大结果溢盘 + 按需读取 | ✅ | 自动（`result_ref_bytes`）+ `read_reference` | [上下文指南](../guides/context-engineering.md) |
 | 工具索引模式（>20 个工具自动降 token） | ✅ | 自动 | [tool_detail](../guides/tool-development.md) |
 | Skills 渐进披露 | ✅ | `AGENT_KIT_SKILLS_DIR` | [工具开发指南](../guides/tool-development.md) |
@@ -69,12 +70,14 @@
 |---|---|---|---|
 | RBAC 角色 + 工具白名单 | ✅ | manifest `permission.builtin = "rbac"` | [security-rbac](../guides/security-rbac.md) |
 | Hook 六类挂点（run/llm/tool/context/memory/suspend） | ✅ | hooks 槽位扩展 | [hooks-guide](../guides/hooks-guide.md) |
+| 内容策略 guardrails（input/llm_output/tool_args/tool_result，fail-closed、并行） | ✅ | `guardrails` 槽位（内置 `rules` 或扩展） | [configuration](../reference/configuration.md) |
 | 预算树（步数+时限，子运行共享扣减） | ✅ | manifest `limits` | [run-loop 设计](../engineering/design/run-loop.md) |
 | handle 级取消（组合标记沿树传播，嵌套异步全停） | ✅ | `delegate_result {cancel:true}` | [协作设计](../engineering/design/collaboration.md) |
 | 优雅关停（SIGTERM draining，等异步子运行） | ✅ | `agent-kit serve` | [runbook](../operations/runbook.md) |
 | Prometheus 指标（/metrics，仅本机 GET） | ✅ | `AGENT_KIT_METRICS_PORT=9090 agent-kit serve ...` | [runbook](../operations/runbook.md) |
 | /healthz 探活端点（metrics 端口） | ✅ | `GET http://127.0.0.1:9090/healthz` | [runbook](../operations/runbook.md) |
 | 审计日志（治理事件 JSONL + 大小滚动） | ✅ | `AGENT_KIT_AUDIT_LOG=path agent-kit serve ...` | [runbook](../operations/runbook.md) |
+| OpenTelemetry OTLP/HTTP 导出（后台批量、非阻塞） | ✅ | `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 agent-kit serve ...` | [configuration](../reference/configuration.md) |
 
 ## 7. 评测与可观测
 
@@ -90,8 +93,9 @@
 
 | 功能 | 状态 | 入口 | 深入文档 |
 |---|---|---|---|
-| 11 槽位全接通（进程外插件） | ✅ | manifest `extensions` | [registry 设计](../engineering/design/registry-manifest.md) |
+| 12 槽位全接通（进程外插件） | ✅ | manifest `extensions` | [registry 设计](../engineering/design/registry-manifest.md) |
 | 三语言 SDK（入口 + 插件双端，SPI 对等） | ✅ | sdk-java / sdk-python / sdk-typescript | [SDK 设计](../engineering/design/sdk-design.md) |
 | OpenAI 适配器示例 | ✅ | 各 SDK `adapters` | [SDK 设计](../engineering/design/sdk-design.md) |
+| Anthropic / Gemini 原生适配器 | ✅（Python 参考） | `agentkit.adapters.AnthropicAdapter/GeminiAdapter`（零依赖；工具调用/流式） | [SDK 设计](../engineering/design/sdk-design.md) |
 | 清单校验（一次性报全部问题 + 保留名/参数校验） | ✅ | `agent-kit validate --manifest ...` | [registry 设计](../engineering/design/registry-manifest.md) |
 | 跨进程 agent 寻址（typed channels 已落地） | 📋 | — | [roadmap](../planning/roadmap.md) |

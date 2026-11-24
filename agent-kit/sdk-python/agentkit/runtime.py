@@ -49,12 +49,13 @@ class PluginRuntime:
                  memory: Optional[MemoryStore] = None,
                  sandbox: Optional[Sandbox] = None,
                  state_store: Optional[StateStore] = None,
+                 guardrail: Optional["Guardrail"] = None,
                  version: str = "0.0.0",
                  max_in_flight: int = 16):
         if (llm is None and not tools and permission is None and not hooks
                 and context is None and planner is None and tracer is None
-                and evaluator is None and memory is None and sandbox is None
-                and state_store is None):
+                and evaluator is None and guardrail is None and memory is None
+                and sandbox is None and state_store is None):
             raise ValueError("nothing to register: set llm, tools, permission, hooks or any slot extension")
         self.name = name
         self.version = version
@@ -65,6 +66,7 @@ class PluginRuntime:
         self.planner = planner
         self.tracer = tracer
         self.evaluator = evaluator
+        self.guardrail = guardrail
         self.memory = memory
         self.sandbox = sandbox
         self.state_store = state_store
@@ -123,6 +125,8 @@ class PluginRuntime:
             implements.append({"slot": "tracer", "mode": "replace"})
         if self.evaluator:
             implements.append({"slot": "evals", "mode": "replace"})
+        if self.guardrail is not None:
+            implements.append({"slot": "guardrails", "mode": "add"})
         if self.memory:
             implements.append({"slot": "memory", "mode": "replace"})
         if self.sandbox:
@@ -319,6 +323,14 @@ class PluginRuntime:
         if env.slot == "tracer" and env.method == "span":
             self.tracer.span(ctx, payload.get("name") or "", payload.get("detail") or "")
             return Envelope.response(env.id, env.trace_id, {"ok": True})
+        if env.slot == "guardrails" and env.method == "check" and self.guardrail is not None:
+            r = self.guardrail.check(ctx, payload.get("stage") or "", payload.get("payload") or {})
+            verdict = r.get("verdict") if isinstance(r, dict) else None
+            if verdict not in ("allow", "block"):
+                return Envelope.failure(env.id, env.trace_id, "bad_verdict",
+                                        "guardrail must return {verdict: allow|block}")
+            return Envelope.response(env.id, env.trace_id,
+                {"verdict": verdict, "reason": r.get("reason", "")})
         if env.slot == "evals" and env.method == "evaluate":
             r = self.evaluator.evaluate(payload.get("expected") or "", payload.get("actual") or "")
             return Envelope.response(env.id, env.trace_id, {"passed": bool(r.get("passed")), "detail": r.get("detail", "")})

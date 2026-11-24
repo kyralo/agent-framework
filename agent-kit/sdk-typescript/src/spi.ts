@@ -96,6 +96,19 @@ export interface Tracer {
   span(ctx: CallContext, name: string, detail: string): void;
 }
 
+/** 内容策略（add 槽位，经管线）：fail-closed——异常/未知 verdict 由内核按拒绝处理。 */
+export type GuardrailStage = "input" | "llm_output" | "tool_args" | "tool_result";
+
+export interface GuardrailVerdict {
+  verdict: "allow" | "block";
+  reason?: string;
+}
+
+export interface Guardrail {
+  /** 同一插件的多条策略可在实现内部聚合；内核负责跨插件并行。 */
+  check(ctx: CallContext, stage: GuardrailStage, payload: unknown): GuardrailVerdict | Promise<GuardrailVerdict>;
+}
+
 /** 评测判分（replace 槽位，经管线）：fail-closed——失败按 FAIL 处理。 */
 export interface Evaluator {
   evaluate(expected: string, actual: string): { passed: boolean; detail?: string };

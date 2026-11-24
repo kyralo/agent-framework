@@ -248,3 +248,363 @@ class OpenAIAdapter(LlmProvider):
     @property
     def call_count(self) -> int:
         return self._call_count
+
+
+# ---------------------------------------------------------------------------
+# 通用 HTTP（Anthropic / Gemini 共用；零依赖 urllib）
+# ---------------------------------------------------------------------------
+
+def _post_json(url: str, headers: Dict[str, str], payload: Dict[str, Any],
+               timeout: float, retries: int, backoff: float, stream: bool = False) -> Any:
+    body = json.dumps(payload).encode("utf-8")
+    last_err: Optional[Exception] = None
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            resp = urllib.request.urlopen(req, timeout=timeout)
+            if stream:
+                return resp
+            return json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError,
+                json.JSONDecodeError) as e:
+            last_err = e
+            if attempt < retries:
+                import sys
+                import time
+                delay = backoff * (2 ** attempt)
+                print(f"[adapter] attempt {attempt + 1} failed ({e}), retrying in {delay:.1f}s",
+                      file=sys.stderr)
+                time.sleep(delay)
+    raise RuntimeError(f"adapter failed after {retries + 1} attempts: {last_err}")
+
+
+def _sse_json(resp) -> Any:
+    """逐个产出 SSE `data:` JSON；[DONE] 结束。"""
+    for raw in resp:
+        line = raw.decode("utf-8", errors="replace").strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            return
+        try:
+            yield json.loads(data)
+        except json.JSONDecodeError:
+            continue
+
+
+class AnthropicAdapter(LlmProvider):
+    """Anthropic Messages API 原生适配器（零依赖）。
+
+    与 OpenAI 的差异：system 是顶层字段；工具调用/结果分别是 assistant 的
+    `tool_use` 与 user 的 `tool_result` content block；工具 schema 字段是
+    `input_schema`。默认 `anthropic-version: 2023-06-01`。
+    """
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: str = "claude-sonnet-4-5",
+        base_url: str = "https://api.anthropic.com/v1",
+        max_tokens: int = 4096,
+        max_retries: int = 3,
+        retry_backoff_s: float = 1.0,
+        timeout_s: float = 120.0,
+        anthropic_version: str = "2023-06-01",
+    ):
+        self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.max_tokens = max_tokens
+        self.max_retries = max_retries
+        self.retry_backoff = retry_backoff_s
+        self.timeout = timeout_s
+        self.anthropic_version = anthropic_version
+        self._total_tokens = 0
+        self._call_count = 0
+
+    def name(self) -> str:
+        return f"anthropic:{self.model}"
+
+    def streaming(self) -> bool:
+        return True
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "Content-Type": "application/json",
+            "x-api-key": self.api_key,
+            "anthropic-version": self.anthropic_version,
+        }
+
+    def _to_anthropic_messages(self, messages: List[Message]):
+        system_parts: List[str] = []
+        out: List[Dict[str, Any]] = []
+
+        def push(role: str, blocks: List[Dict[str, Any]]):
+            if not blocks:
+                return
+            if out and out[-1]["role"] == role:
+                out[-1]["content"].extend(blocks)
+            else:
+                out.append({"role": role, "content": blocks})
+
+        for m in messages:
+            if m.role is Role.SYSTEM:
+                if m.content:
+                    system_parts.append(m.content)
+            elif m.role is Role.USER:
+                push("user", [{"type": "text", "text": m.content}])
+            elif m.role is Role.ASSISTANT:
+                blocks: List[Dict[str, Any]] = []
+                if m.content:
+                    blocks.append({"type": "text", "text": m.content})
+                for tc in m.tool_calls:
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": tc.id,
+                        "name": tc.name,
+                        "input": tc.arguments if isinstance(tc.arguments, dict) else {},
+                    })
+                push("assistant", blocks)
+            elif m.role is Role.TOOL:
+                push("user", [{
+                    "type": "tool_result",
+                    "tool_use_id": m.tool_call_id or "",
+                    "content": m.content,
+                }])
+        return "\n\n".join(system_parts), out
+
+    def _to_anthropic_tools(self, tools: List[ToolSpec]) -> List[Dict[str, Any]]:
+        return [{
+            "name": t.name,
+            "description": t.description,
+            "input_schema": t.parameters or {"type": "object", "properties": {}},
+        } for t in tools]
+
+    def _parse_response(self, body: Dict) -> LlmResponse:
+        from agentkit.models import ToolCall
+        text_parts: List[str] = []
+        calls: List[ToolCall] = []
+        for block in body.get("content") or []:
+            if block.get("type") == "text":
+                text_parts.append(block.get("text") or "")
+            elif block.get("type") == "tool_use":
+                calls.append(ToolCall(id=block.get("id", ""), name=block.get("name", ""),
+                                      arguments=block.get("input") or {}))
+        usage = body.get("usage") or {}
+        self._total_tokens += int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+        self._call_count += 1
+        msg = Message(role=Role.ASSISTANT, content="".join(text_parts), tool_calls=calls)
+        return LlmResponse(message=msg)
+
+    def complete(self, ctx: CallContext, request: LlmRequest) -> LlmResponse:
+        system, messages = self._to_anthropic_messages(request.messages)
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "messages": messages,
+        }
+        if system:
+            payload["system"] = system
+        if request.tools:
+            payload["tools"] = self._to_anthropic_tools(request.tools)
+        body = _post_json(f"{self.base_url}/messages", self._headers(), payload,
+                          self.timeout, self.max_retries, self.retry_backoff)
+        return self._parse_response(body)
+
+    def complete_stream(self, ctx: CallContext, request: LlmRequest, deltas: DeltaEmitter) -> LlmResponse:
+        from agentkit.models import ToolCall
+        system, messages = self._to_anthropic_messages(request.messages)
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "messages": messages,
+            "stream": True,
+        }
+        if system:
+            payload["system"] = system
+        if request.tools:
+            payload["tools"] = self._to_anthropic_tools(request.tools)
+        resp = _post_json(f"{self.base_url}/messages", self._headers(), payload,
+                          self.timeout, self.max_retries, self.retry_backoff, stream=True)
+        text_parts: List[str] = []
+        blocks: Dict[int, Dict[str, Any]] = {}
+        for event in _sse_json(resp):
+            etype = event.get("type")
+            if etype == "content_block_start":
+                idx = event.get("index", 0)
+                block = event.get("content_block") or {}
+                if block.get("type") == "tool_use":
+                    blocks[idx] = {"id": block.get("id", ""), "name": block.get("name", ""),
+                                   "json": ""}
+            elif etype == "content_block_delta":
+                delta = event.get("delta") or {}
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    text_parts.append(delta["text"])
+                    deltas.text(delta["text"])
+                elif delta.get("type") == "input_json_delta":
+                    idx = event.get("index", 0)
+                    blocks.setdefault(idx, {"id": "", "name": "", "json": ""})
+                    blocks[idx]["json"] += delta.get("partial_json") or ""
+            elif etype == "message_stop":
+                break
+        calls: List[ToolCall] = []
+        for idx in sorted(blocks):
+            b = blocks[idx]
+            try:
+                args = json.loads(b["json"]) if b["json"] else {}
+            except json.JSONDecodeError:
+                args = {}
+            calls.append(ToolCall(id=b["id"], name=b["name"], arguments=args))
+        self._call_count += 1
+        return LlmResponse(message=Message(role=Role.ASSISTANT, content="".join(text_parts), tool_calls=calls))
+
+    @property
+    def total_tokens(self) -> int:
+        return self._total_tokens
+
+    @property
+    def call_count(self) -> int:
+        return self._call_count
+
+
+class GeminiAdapter(LlmProvider):
+    """Google Gemini generateContent 原生适配器（零依赖）。
+
+    system 用 `systemInstruction`；工具 schema 用 `functionDeclarations`；
+    工具调用/结果用 `functionCall` / `functionResponse`（后者按**工具名**关联，
+    适配器从历史里的 tool_call_id -> name 映射）。
+    """
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: str = "gemini-2.5-flash",
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+        max_output_tokens: Optional[int] = None,
+        max_retries: int = 3,
+        retry_backoff_s: float = 1.0,
+        timeout_s: float = 120.0,
+    ):
+        self.api_key = (api_key or os.environ.get("GEMINI_API_KEY")
+                        or os.environ.get("GOOGLE_API_KEY") or "")
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.max_output_tokens = max_output_tokens
+        self.max_retries = max_retries
+        self.retry_backoff = retry_backoff_s
+        self.timeout = timeout_s
+        self._total_tokens = 0
+        self._call_count = 0
+
+    def name(self) -> str:
+        return f"gemini:{self.model}"
+
+    def streaming(self) -> bool:
+        return True
+
+    def _headers(self) -> Dict[str, str]:
+        return {"Content-Type": "application/json", "x-goog-api-key": self.api_key}
+
+    def _to_gemini(self, messages: List[Message]):
+        system_parts: List[str] = []
+        contents: List[Dict[str, Any]] = []
+        name_by_id: Dict[str, str] = {}
+        for m in messages:
+            if m.role is Role.ASSISTANT:
+                for tc in m.tool_calls:
+                    if tc.id:
+                        name_by_id[tc.id] = tc.name
+        for m in messages:
+            if m.role is Role.SYSTEM:
+                if m.content:
+                    system_parts.append(m.content)
+                continue
+            if m.role is Role.USER:
+                contents.append({"role": "user", "parts": [{"text": m.content}]})
+            elif m.role is Role.ASSISTANT:
+                parts: List[Dict[str, Any]] = []
+                if m.content:
+                    parts.append({"text": m.content})
+                for tc in m.tool_calls:
+                    parts.append({"functionCall": {
+                        "name": tc.name,
+                        "args": tc.arguments if isinstance(tc.arguments, dict) else {},
+                    }})
+                contents.append({"role": "model", "parts": parts})
+            elif m.role is Role.TOOL:
+                name = name_by_id.get(m.tool_call_id or "", m.tool_call_id or "tool")
+                contents.append({"role": "user", "parts": [{"functionResponse": {
+                    "name": name,
+                    "response": {"content": m.content},
+                }}]})
+        return "\n\n".join(system_parts), contents
+
+    def _payload(self, request: LlmRequest, stream: bool) -> Dict[str, Any]:
+        system, contents = self._to_gemini(request.messages)
+        payload: Dict[str, Any] = {"contents": contents}
+        if system:
+            payload["systemInstruction"] = {"parts": [{"text": system}]}
+        if request.tools:
+            payload["tools"] = [{"functionDeclarations": [{
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.parameters or {"type": "object", "properties": {}},
+            } for t in request.tools]}]
+        if self.max_output_tokens:
+            payload["generationConfig"] = {"maxOutputTokens": self.max_output_tokens}
+        return payload
+
+    def _parse_response(self, body: Dict) -> LlmResponse:
+        from agentkit.models import ToolCall
+        candidate = (body.get("candidates") or [{}])[0]
+        parts = (candidate.get("content") or {}).get("parts") or []
+        text_parts: List[str] = []
+        calls: List[ToolCall] = []
+        for i, part in enumerate(parts):
+            if part.get("text"):
+                text_parts.append(part["text"])
+            fc = part.get("functionCall")
+            if fc:
+                calls.append(ToolCall(id=f"gemini-call-{i}", name=fc.get("name", ""),
+                                      arguments=fc.get("args") or {}))
+        usage = body.get("usageMetadata") or {}
+        self._total_tokens += int(usage.get("totalTokenCount") or 0)
+        self._call_count += 1
+        return LlmResponse(message=Message(role=Role.ASSISTANT,
+                                           content="".join(text_parts), tool_calls=calls))
+
+    def complete(self, ctx: CallContext, request: LlmRequest) -> LlmResponse:
+        url = f"{self.base_url}/models/{self.model}:generateContent"
+        body = _post_json(url, self._headers(), self._payload(request, False),
+                          self.timeout, self.max_retries, self.retry_backoff)
+        return self._parse_response(body)
+
+    def complete_stream(self, ctx: CallContext, request: LlmRequest, deltas: DeltaEmitter) -> LlmResponse:
+        from agentkit.models import ToolCall
+        url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
+        resp = _post_json(url, self._headers(), self._payload(request, True),
+                          self.timeout, self.max_retries, self.retry_backoff, stream=True)
+        text_parts: List[str] = []
+        calls: List[ToolCall] = []
+        for chunk in _sse_json(resp):
+            candidate = (chunk.get("candidates") or [{}])[0]
+            for part in (candidate.get("content") or {}).get("parts") or []:
+                if part.get("text"):
+                    text_parts.append(part["text"])
+                    deltas.text(part["text"])
+                fc = part.get("functionCall")
+                if fc:
+                    calls.append(ToolCall(id=f"gemini-call-{len(calls)}", name=fc.get("name", ""),
+                                          arguments=fc.get("args") or {}))
+        self._call_count += 1
+        return LlmResponse(message=Message(role=Role.ASSISTANT,
+                                           content="".join(text_parts), tool_calls=calls))
+
+    @property
+    def total_tokens(self) -> int:
+        return self._total_tokens
+
+    @property
+    def call_count(self) -> int:
+        return self._call_count

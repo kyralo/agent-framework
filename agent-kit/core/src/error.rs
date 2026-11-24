@@ -8,6 +8,8 @@ pub enum AgentError {
     Remote(String, String),
     Llm(String),
     Tool(String),
+    /// Guardrail 拒绝或检查失败（fail-closed）。
+    Guardrail(String),
     Storage(String),
     Sandbox(String),
     Stopped(String),
@@ -25,6 +27,7 @@ impl fmt::Display for AgentError {
             AgentError::Remote(code, m) => write!(f, "remote error {code}: {m}"),
             AgentError::Llm(m) => write!(f, "llm error: {m}"),
             AgentError::Tool(m) => write!(f, "tool error: {m}"),
+            AgentError::Guardrail(m) => write!(f, "guardrail: {m}"),
             AgentError::Storage(m) => write!(f, "storage error: {m}"),
             AgentError::Sandbox(m) => write!(f, "sandbox error: {m}"),
             AgentError::Stopped(m) => write!(f, "stopped: {m}"),

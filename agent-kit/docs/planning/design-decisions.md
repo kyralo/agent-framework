@@ -6,7 +6,7 @@
 ## AD-1 机制在引擎，策略在扩展
 
 - **背景**：Agent 框架常见两种失败——机制缺失（没有预算/审计/取消，跑飞无人知）与机制过死（把某种模型/工具/权限写死在内核）。
-- **决策**：预算树、检查点、取消、权限裁决执行、事件、评测门做进 Rust 内核；模型、工具、上下文策略、记忆、规划器、权限策略内容、Hook 全部走 11 个槽位以进程外插件接入。
+- **决策**：预算树、检查点、取消、权限裁决执行、事件、评测门做进 Rust 内核；模型、工具、上下文策略、记忆、规划器、权限策略内容、Hook、Guardrail 全部走 12 个槽位以进程外插件接入。
 - **代价**：跨进程调用有延迟与序列化成本；管线协议需要版本化（`protocol_version`）。
 
 ## AD-2 显式状态机而非隐式循环
@@ -21,10 +21,10 @@
 - **决策**：入口进程经 **TCP JSON 帧**（控制通道）驱动基座；插件经**第二条 TCP 管线**接入槽位；MCP server 由基座 stdio 拉起。帧协议带 `deadline_ms`、幂等键、多路复用。
 - **代价**：两套协议要文档化（[protocol](../reference/protocol.md)）；本地回环 TCP 延迟约 0.1-0.3ms/帧，换来的是崩溃隔离与语言自由。
 
-## AD-4 11 槽位 registry + manifest 一次性校验
+## AD-4 12 槽位 registry + manifest 一次性校验
 
 - **背景**：扩展点散乱（环境变量、代码注册、配置文件混用）时，"装了什么、降级到什么"无法回答。
-- **决策**：11 个槽位（capability: llm/tools/context/memory/planner；policy: permission/hooks/tracer/evals；foundation: state_store/sandbox）全部走 manifest 声明；`validate` 一次性报出**全部**问题（未知槽位、重复命名模型、保留名、MCP 参数类型……），装配期决定降级还是失败。
+- **决策**：12 个槽位（capability: llm/tools/context/memory/planner；policy: permission/hooks/guardrails/tracer/evals；foundation: state_store/sandbox）全部走 manifest 声明；`validate` 一次性报出**全部**问题（未知槽位、重复命名模型、保留名、MCP 参数类型……），装配期决定降级还是失败。
 - **代价**：manifest schema 是公共契约，演进要保守；换来的是"装了什么"一眼可查 + 测试锚定文档。
 
 ## AD-5 失败语义显式三分

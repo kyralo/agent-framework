@@ -507,3 +507,35 @@ class PermissionHookPipelineTest(unittest.TestCase):
         env.deadline_ms = 1  # 1970 年，必然过期
         reply = plugin._dispatch(env, CallContext("t", "r", ""))
         self.assertEqual(reply.error.code, "deadline_exceeded")
+
+
+class GuardrailTest(unittest.TestCase):
+    def test_guardrail_handshake_and_check_dispatch(self):
+        from agentkit.spi import Guardrail
+
+        class G(Guardrail):
+            def check(self, ctx, stage, payload):
+                if payload.get("input") == "bad":
+                    return {"verdict": "block", "reason": "policy"}
+                return {"verdict": "allow"}
+
+        base = FakeBase()
+        base.start(lambda conn: None)
+        plugin = PluginRuntime("t", guardrail=G())
+        plugin.connect("127.0.0.1", base.port, None, 3.0)
+        try:
+            slots = [i["slot"] for i in base.hello["implements"]]
+            self.assertIn("guardrails", slots)
+            ctx = CallContext("t", "r", "")
+            ok = plugin._dispatch(
+                request_frame("g1", "guardrails", "check",
+                              {"stage": "input", "payload": {"input": "fine"}}), ctx)
+            self.assertEqual(ok.payload["verdict"], "allow")
+            blocked = plugin._dispatch(
+                request_frame("g2", "guardrails", "check",
+                              {"stage": "input", "payload": {"input": "bad"}}), ctx)
+            self.assertEqual(blocked.payload["verdict"], "block")
+            self.assertEqual(blocked.payload["reason"], "policy")
+        finally:
+            plugin.close()
+            base.join()

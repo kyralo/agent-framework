@@ -196,7 +196,7 @@ agent-kit run "your prompt" --manifest manifest.toml --expect "关键词"
 视同未设置（三语言一致的约定），回退调用方默认/default。返回 `summary`（Pass@k/Pass^k）
 与逐任务明细；不依赖内核 CLI，插件型 Agent 无需外部评测进程。
 
-管线已接通**全部 11 个槽位**。`required: true` 对所有槽位生效：声明扩展的插件未接入时装配失败，而不是静默降级到内置。
+管线已接通**全部 12 个槽位**。`required: true` 对所有槽位生效：声明扩展的插件未接入时装配失败，而不是静默降级到内置。
 
 ## 5. 配置参考
 

@@ -28,6 +28,7 @@ export interface PluginOptions {
   planner?: import("./spi").Planner;
   tracer?: import("./spi").Tracer;
   evaluator?: import("./spi").Evaluator;
+  guardrail?: import("./spi").Guardrail;
   memory?: import("./spi").MemoryStore;
   sandbox?: import("./spi").Sandbox;
   stateStore?: import("./spi").StateStore;
@@ -46,6 +47,7 @@ export class PluginRuntime {
   readonly planner?: import("./spi").Planner;
   readonly tracer?: import("./spi").Tracer;
   readonly evaluator?: import("./spi").Evaluator;
+  readonly guardrail?: import("./spi").Guardrail;
   readonly memory?: import("./spi").MemoryStore;
   readonly sandbox?: import("./spi").Sandbox;
   readonly stateStore?: import("./spi").StateStore;
@@ -74,6 +76,7 @@ export class PluginRuntime {
     this.planner = opts.planner;
     this.tracer = opts.tracer;
     this.evaluator = opts.evaluator;
+    this.guardrail = opts.guardrail;
     this.memory = opts.memory;
     this.sandbox = opts.sandbox;
     this.stateStore = opts.stateStore;
@@ -86,7 +89,7 @@ export class PluginRuntime {
     }
     if (!this.llm && this.tools.size === 0 && !this.permission && this.hooks.length === 0
         && !this.context && !this.planner && !this.tracer && !this.evaluator
-        && !this.memory && !this.sandbox && !this.stateStore) {
+        && !this.guardrail && !this.memory && !this.sandbox && !this.stateStore) {
       throw new Error("nothing to register: set llm, tools, permission, hooks or any slot extension");
     }
   }
@@ -199,6 +202,7 @@ export class PluginRuntime {
     if (this.planner) implementsArr.push({ slot: "planner", mode: "replace" });
     if (this.tracer) implementsArr.push({ slot: "tracer", mode: "replace" });
     if (this.evaluator) implementsArr.push({ slot: "evals", mode: "replace" });
+    if (this.guardrail) implementsArr.push({ slot: "guardrails", mode: "add" });
     if (this.memory) implementsArr.push({ slot: "memory", mode: "replace" });
     if (this.sandbox) implementsArr.push({ slot: "sandbox", mode: "replace" });
     if (this.stateStore) implementsArr.push({ slot: "state_store", mode: "replace" });
@@ -349,6 +353,14 @@ export class PluginRuntime {
     if (env.slot === "tracer" && env.method === "span" && this.tracer) {
       this.tracer.span(ctx, payload.name ?? "", payload.detail ?? "");
       return responseEnvelope(env.id, env.trace_id, { ok: true });
+    }
+    if (env.slot === "guardrails" && env.method === "check" && this.guardrail) {
+      const r = await this.guardrail.check(ctx, payload.stage ?? "", payload.payload);
+      if (!r || (r.verdict !== "allow" && r.verdict !== "block")) {
+        return failureEnvelope(env.id, env.trace_id, "bad_verdict",
+          "guardrail must return {verdict: allow|block}");
+      }
+      return responseEnvelope(env.id, env.trace_id, { verdict: r.verdict, reason: r.reason ?? "" });
     }
     if (env.slot === "evals" && env.method === "evaluate" && this.evaluator) {
       const r = this.evaluator.evaluate(payload.expected ?? "", payload.actual ?? "");

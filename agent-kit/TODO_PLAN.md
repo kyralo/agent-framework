@@ -9,7 +9,7 @@
 
 | 目标 | 数量 | 命令 |
 |---|---|---|
-| Rust | 287 个 `#[test]`（src 129 + tests 153 + bench 5；其中 5 个 bench 默认 ignored，实跑 282 with test-tls；默认 features 由 CI 单独跑） | `cd core && cargo test --all-features --features test-tls` |
+| Rust | 311 个 `#[test]`（src 147 + tests 159 + bench 5；其中 5 个 bench 默认 ignored，实跑 306 with test-tls；默认 features 由 CI 单独跑） | `cd core && cargo test --all-features --features test-tls` |
 | Python SDK | 26 | `cd sdk-python && python -m unittest discover -s tests` |
 | TypeScript SDK | 25 | `cd sdk-typescript && npm test` |
 | Java SDK | 35 | `cd sdk-java && mvn test` |
@@ -20,7 +20,7 @@
 
 | 类别 | 项 |
 |---|---|
-| 目标（需求触发） | embeddings 稠密检索（扩展接口） · MCP SSE · OTLP tracer 示例 · 成本聚合报表 · Maven/npm/多平台 CI · 插件脚手架 CLI · Cursor token 基准验证 · Anthropic 适配器（按产品边界做 SDK 示例） |
+| 目标（需求触发） | 内置 embeddings API · 成本聚合报表 · Maven/npm/多平台 CI · 插件脚手架 CLI · Cursor token 基准验证 · Anthropic/Gemini 的 TS/Java 原生适配 |
 | 已交付（近期） | 层 4 归档摘要 · delegate 结果验证 · BM25/RRF · budget_reclaim · PostgreSQL state_store 扩展示例 |
 | 延期/边界 | 控制面单运行取消（known-limitations） · 心跳/断线重连（跨机需求触发） · 插件进程沙箱 · 跨进程 agent · 管线二进制编码 · 前端多实现（Web UI 契约） |
 | 非目标（product-overview 边界） | 多实例水平扩展 · 多租户隔离与计费 · K8s Operator/Helm · Web 监控面板实现 · 异步运行时迁移 |
@@ -144,7 +144,8 @@
 |---|---|---|
 | BM25 稀疏检索（替代 TF-IDF 打分） | ✅ | Okapi BM25（k1=1.2, b=0.75）与 TF-IDF 余弦并行打分 |
 | RRF（Reciprocal Rank Fusion）融合排序 | ✅ | k=60 名次融合（缺席路文档只计单路贡献） |
-| 接 embeddings API（OpenAI/本地模型） | ⬜ | 稠密侧——留扩展接口 |
+| 稠密检索扩展接口（`Embedder` + 索引 + `kb_add/kb_search`，Python 参考） | ✅ | 内核 RAG 保持词法混合检索；语义检索经 tools 槽位接入 |
+| 内置 embeddings API 调用 | ⬜ | 需确定网络/凭证/维度迁移策略后再做 |
 
 ---
 
@@ -156,7 +157,9 @@
 | OpenAI 兼容 adapter | Python | ✅ 零依赖 |
 | OpenAI 兼容 adapter | Java | ✅ |
 | OpenAI 兼容 adapter | TypeScript | ✅ |
-| Anthropic adapter | 全部 | ⬜ |
+| Anthropic adapter | Python（原生 Messages API） | ✅ |
+| Gemini adapter | Python（原生 generateContent） | ✅ |
+| Anthropic/Gemini | TypeScript / Java | ⬜（可先用 OpenAI 兼容端点） |
 
 ### P1-2 MCP 客户端
 | 任务 | 状态 |
@@ -165,7 +168,7 @@
 | Coding 工具包（git_status/diff/commit + code_search, AGENT_KIT_CODING=on） | ✅ |
 | 真实场景 e2e（HTTP LLM + RBAC 审批 + RAG + 文件落盘 + sqlite） | ✅ |
 | GitHub Actions CI（Rust 双 feature + clippy + 3 SDK，Ubuntu 单平台） | ✅ | `.github/workflows/ci.yml`；多平台矩阵与真实场景 e2e 未做 |
-| MCP SSE transport | ⬜ |
+| MCP Streamable HTTP（JSON/SSE 响应、`Mcp-Session-Id`、HTTPS + bearer token） | ✅ |
 
 ### P1-3 二进制分发
 | 任务 | 状态 |
@@ -199,7 +202,7 @@
 | 健康检查 | ✅ |
 | /healthz 探活端点 + 指标绑定告警 / REQUIRED fail-closed | ✅ |
 | 事件日志与检查点后端解耦（全后端可回放 + run_index 镜像 + 保留期） | ✅ |
-| OpenTelemetry OTLP 导出 | ⬜ |
+| OpenTelemetry OTLP 导出（HTTP/JSON，GenAI 语义约定可见部分；内建 `otlp`） | ✅ |
 | 成本聚合报表 | ⬜ |
 
 ### P2-2 持久化

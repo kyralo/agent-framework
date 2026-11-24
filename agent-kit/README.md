@@ -126,11 +126,12 @@ fallback = "builtin"
 | 规则 | 说明 |
 | --- | --- |
 | 分层与模块 | `layers.<layer>.<module>`，层名与模块名见 `core/src/slots.rs` |
-| 启用 | `enabled` 默认 `true`；只有可选模块（memory、planner、sandbox、tracer、hooks、evals）可关闭 |
+| 启用 | `enabled` 默认 `true`；只有可选模块（memory、planner、sandbox、tracer、hooks、guardrails、evals）可关闭 |
 | 内置实例 | `builtin` 选内置实现（如 context 的 `simple`/`budget`、state_store 的 `in_memory`/`file`、sandbox 的 `deny`/`local`），缺省取槽位表第一个；全部接口与内置实现见 [docs/reference/interfaces.md](docs/reference/interfaces.md) |
 | 扩展模式 | `replace`（单实现槽位）、`add`（多实现槽位，如 tools）、`intercept`（hooks） |
 | 冲突 | 单实现槽位注册多个扩展 → 启动校验报错；多实现槽位工具重名 → 装配报错 |
 | 降级 | `fallback: builtin`（默认）或 `fail`；`required: true` 表示插件必须在入口接入时已连上，否则控制连接握手失败 |
+| 内容策略（guardrails） | `guardrails` 槽位 fail-closed、多实现并行：input / llm_output / tool_args / tool_result；内置 `rules` 支持拒绝子串、工具名与长度上限，复杂策略用扩展 |
 | 角色（RBAC） | 顶层 `roles` 声明角色表（allow/ask/deny，条目为工具名、副作用等级或 `*`）；`profiles.*.roles` 指派，`run` 请求 `roles` 声明主体角色；`policy.permission` 选内置 `rbac` 启用；被拒工具对模型隐藏 |
 | 未接通的槽位 | 注册扩展会被校验拒绝，而不是静默忽略 |
 
@@ -143,11 +144,11 @@ fallback = "builtin"
 
 ## 当前接通范围与已知限制
 
-- **管线已接通**：全部 11 个槽位——`llm`（replace）、`tools`（add）、`permission`（replace，fail-closed）、`hooks`（intercept，fail-open）、`context`（replace，fail-open 回退内置组装器）、`memory` / `planner` / `state_store`（replace，错误透传——检查点保存失败使该 run Failed）、`tracer`（replace，fail-open）、`evals`（replace，fail-closed）、`sandbox`（replace，`local`/扩展注册 `run_command`）。三语言 SDK 已支持全部槽位的实现注册（state_store 以不透明 JSON 透传）。
+- **管线已接通**：全部 12 个槽位——`llm`（replace）、`tools`（add）、`permission`（replace，fail-closed）、`hooks`（intercept，fail-open）、`guardrails`（add，fail-closed，四阶段并行）、`context`（replace，fail-open 回退内置组装器）、`memory` / `planner` / `state_store`（replace，错误透传——检查点保存失败使该 run Failed）、`tracer`（replace，fail-open；内置 `stderr` / `otlp`）、`evals`（replace，fail-closed）、`sandbox`（replace，`local`/扩展注册 `run_command`）。三语言 SDK 已支持全部槽位的实现注册（state_store 以不透明 JSON 透传）。
 - **多路复用与增量历史**：插件在握手时声明 `capabilities.multiplex` 与 `max_in_flight` 即可同连接并发处理多个请求；声明 `capabilities.incremental_history` 后 llm 请求按"基准 id + 后缀"发送（每步线上字节 O(新增) 而非 O(全部历史)，SDK 缓存透明重建，miss 自动全量重发）；未声明的旧插件自动退回旧语义。内核超时后向声明了 `capabilities.cancel` 的插件发 `cancel` 帧，插件侧 `CallContext.cancelled()` 可提前退出。
 - **流式 + 实时推送**：模型层声明 `streaming()` 后可经 `DeltaEmitter` 发 `llm.delta` 增量事件；未声明的实现自动退化为"一次完整增量"。控制连接把每个事件作为 `event` 帧实时推给入口（等待 run 期间即可看到增量），响应里仍带完整集合。
 - **并行执行**：同一步内的只读工具与 `delegate` 子运行按 `limits.parallel_tools` 并行（权限与 hooks 前置检查保持顺序），写类工具串行作批次边界，结果按调用顺序写回。
-- **MCP 工具生态**：`tools.builtin = "mcp"` + `config.command/args/env` 启动 MCP stdio server，自动发现并注册工具；工具副作用默认 `write`，可用 `config.side_effects` 按名覆盖；`config.timeout_ms` 控制工具调用超时；连接多路复用（读线程按 JSON-RPC id 分发），多个工具调用可同时在途；server 的 stderr 经内核日志转发（JSON 模式下不污染日志流）。
+- **MCP 工具生态**：`tools.builtin = "mcp"` 支持 stdio（`config.command/args/env`）与 Streamable HTTP（`config.url`，JSON/SSE 响应、`Mcp-Session-Id`、HTTPS + `bearer_token_env`），自动发现并注册工具；工具副作用默认 `write`，可用 `config.side_effects` 按名覆盖；`config.timeout_ms` 控制工具调用超时；stdio 连接多路复用（读线程按 JSON-RPC id 分发），HTTP 每请求一条连接、天然并发；server 的 stderr 经内核日志转发（JSON 模式下不污染日志流）。
 - **自动评测门**：profile 配 `eval.expect` 后每次运行结束自动判分并发布 `eval_completed`；`eval.require_pass = true` 时未通过使 run 失败（流水线回归门）。
 - **反思（Reflection）**：profile 声明 `review` 即启用评审门——答案先经 critic profile 的子运行审查（PASS / 反馈修订循环），修订次数硬顶、消耗共享步数预算，每轮发 `review_looped` 事件。
 - **自动评测门**：profile 配 `eval.expect` 后每次运行结束自动判分并发布 `eval_completed`（带 answer_preview）；`eval.require_pass = true` 时未通过使 run 失败（流水线回归门）。`judge:<标准>` 前缀走 LLM-as-judge（与 eval CLI 同语义）。

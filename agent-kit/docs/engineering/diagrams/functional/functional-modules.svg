@@ -20,7 +20,7 @@
   </defs>
   <rect width="1400" height="1050" fill="#ffffff"></rect>
   <text x="700" y="58" text-anchor="middle" class="f-title">agent-kit 功能模块架构（详细）</text>
-  <text x="700" y="86" text-anchor="middle" class="f-subtitle">入口进程 · 契约层 · 基座引擎（11 槽位全接通）· 扩展进程 · 可替换状态后端</text>
+  <text x="700" y="86" text-anchor="middle" class="f-subtitle">入口进程 · 契约层 · 基座引擎（12 槽位全接通）· 扩展进程 · 可替换状态后端</text>
   <line x1="120" y1="104" x2="1280" y2="104" stroke="#e2e8f0" stroke-width="1"></line>
 
   <!-- regions -->
@@ -71,7 +71,7 @@
   <text x="60" y="570" class="f-ns2">SDK 拉起基座 · 控制连接跟随入口生命周期</text>
 
   <!-- contracts -->
-  <text x="60" y="666" class="f-nt">11 槽位 + Frontend</text>
+  <text x="60" y="666" class="f-nt">12 槽位 + Frontend</text>
   <text x="60" y="696" class="f-ns2">LlmProvider · Tool · ContextAssembler</text>
   <text x="60" y="718" class="f-ns2">PermissionPolicy · Hook · Planner</text>
   <text x="60" y="740" class="f-ns2">Tracer · Evaluator · MemoryStore</text>
@@ -89,7 +89,7 @@
   <g filter="url(#fig-mod-shadow)">
     <rect x="705" y="170" width="275" height="110" rx="10" fill="#eef0ff" stroke="#4f46e5" stroke-width="1.8"></rect>
     <text x="725" y="200" class="f-nt">装配与治理</text>
-    <text x="725" y="224" class="f-ns">manifest.validate / slots 11</text>
+    <text x="725" y="224" class="f-ns">manifest.validate / slots 12</text>
     <text x="725" y="244" class="f-ns">assemble / fallback / named model</text>
     <text x="725" y="264" class="f-ns2">guard.Budget · RBAC · 熔断</text>
   </g>
@@ -126,7 +126,7 @@
   <g filter="url(#fig-mod-shadow)">
     <rect x="400" y="650" width="280" height="110" rx="10" fill="#f8fafc" stroke="#334155" stroke-width="1.8"></rect>
     <text x="420" y="680" class="f-nt">治理与策略</text>
-    <text x="420" y="704" class="f-ns">permission / RBAC · hooks 六挂点</text>
+    <text x="420" y="704" class="f-ns">permission/RBAC · hooks · guardrails</text>
     <text x="420" y="724" class="f-ns">sandbox（local/deny）· circuit</text>
     <text x="420" y="744" class="f-ns2">budget/cancel · review/eval 门</text>
   </g>
@@ -144,15 +144,15 @@
     <rect x="1060" y="170" width="280" height="130" rx="10" fill="#e6f6f3" stroke="#0d9488" stroke-width="1.8"></rect>
     <text x="1080" y="200" class="f-nt">PluginRuntime</text>
     <text x="1080" y="224" class="f-ns">llm · tools · permission</text>
-    <text x="1080" y="244" class="f-ns">hooks · context · planner</text>
-    <text x="1080" y="264" class="f-ns2">tracer · evals · memory</text>
+    <text x="1080" y="244" class="f-ns">hooks · guardrails · context</text>
+    <text x="1080" y="264" class="f-ns2">planner · tracer · evals · memory</text>
     <text x="1080" y="284" class="f-ns2">sandbox · state_store</text>
   </g>
   <g filter="url(#fig-mod-shadow)">
     <rect x="1060" y="320" width="280" height="80" rx="10" fill="#f8fafc" stroke="#334155" stroke-width="1.8"></rect>
     <text x="1080" y="348" class="f-nt">MCP Server</text>
     <text x="1080" y="370" class="f-ns">stdio · 工具发现/多路复用</text>
-    <text x="1080" y="388" class="f-ns2">SSE transport 规划</text>
+    <text x="1080" y="388" class="f-ns2">stdio · Streamable HTTP</text>
   </g>
   <g filter="url(#fig-mod-shadow)">
     <rect x="1060" y="420" width="280" height="80" rx="10" fill="#f8fafc" stroke="#334155" stroke-width="1.8"></rect>
@@ -160,7 +160,7 @@
     <text x="1080" y="470" class="f-ns">无读端克隆 · multiplex 降级为 1</text>
     <text x="1080" y="488" class="f-ns2">超时关闭连接 · 需重连</text>
   </g>
-  <text x="1060" y="540" class="f-ns2">11 槽位方法经插件管线调用</text>
+  <text x="1060" y="540" class="f-ns2">12 槽位方法经插件管线调用</text>
 
   <!-- storage -->
   <g filter="url(#fig-mod-shadow)">
@@ -193,5 +193,5 @@
   <text x="558" y="1026" class="f-lg">插件管线</text>
   <line x1="660" y1="1022" x2="690" y2="1022" stroke="#7c3aed" stroke-width="2.4" stroke-linecap="round"></line>
   <text x="698" y="1026" class="f-lg">引擎内数据流 / 契约依赖</text>
-  <text x="64" y="1042" class="f-fn">图 1 · 功能模块架构 · 入口经控制通道拉起基座；扩展经插件管线提供 11 槽位实现；引擎只依赖 contracts，状态后端可替换</text>
+  <text x="64" y="1042" class="f-fn">图 1 · 功能模块架构 · 入口经控制通道拉起基座；扩展经插件管线提供 12 槽位实现；引擎只依赖 contracts，状态后端可替换</text>
 </svg>

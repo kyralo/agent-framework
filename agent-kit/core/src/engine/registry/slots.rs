@@ -43,7 +43,8 @@ pub static SLOTS: &[SlotDef] = &[
     // 策略：权限规则、hooks、追踪、评测
     SlotDef { layer: "policy", name: "permission", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["read_only", "rbac"], optional: false, wired: true },
     SlotDef { layer: "policy", name: "hooks", cardinality: Cardinality::Multi, modes: INTERCEPT, builtins: &["logging"], optional: true, wired: true },
-    SlotDef { layer: "policy", name: "tracer", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["stderr"], optional: true, wired: true },
+    SlotDef { layer: "policy", name: "guardrails", cardinality: Cardinality::Multi, modes: ADD, builtins: &["rules"], optional: true, wired: true },
+    SlotDef { layer: "policy", name: "tracer", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["stderr", "otlp"], optional: true, wired: true },
     SlotDef { layer: "policy", name: "evals", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["contains"], optional: true, wired: true },
     // 基础设施后端：状态存储、沙箱
     SlotDef { layer: "foundation", name: "state_store", cardinality: Cardinality::Single, modes: REPLACE, builtins: &["in_memory", "file", "sqlite"], optional: false, wired: true },

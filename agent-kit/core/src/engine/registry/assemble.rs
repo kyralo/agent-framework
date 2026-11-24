@@ -10,8 +10,9 @@ use crate::defaults::*;
 use crate::engine::blobs::{BlobStore, ReadReferenceTool};
 use crate::engine::events::EventBus;
 use crate::engine::remote::{
-    RemoteContextAssembler, RemoteEvaluator, RemoteHook, RemoteLlm, RemoteMemoryStore,
-    RemotePermission, RemotePlanner, RemoteSandbox, RemoteStateStore, RemoteTool, RemoteTracer,
+    RemoteContextAssembler, RemoteEvaluator, RemoteGuardrail, RemoteHook, RemoteLlm,
+    RemoteMemoryStore, RemotePermission, RemotePlanner, RemoteSandbox, RemoteStateStore, RemoteTool,
+    RemoteTracer,
 };
 use crate::engine::run_loop::{self, RunRequest};
 use crate::engine::state::StateManager;
@@ -68,6 +69,8 @@ pub struct Runtime {
     pub policy: Arc<dyn PermissionPolicy>,
     pub tracer: Option<Arc<dyn Tracer>>,
     pub hooks: Vec<Arc<dyn Hook>>,
+    /// 内容策略（fail-closed、并行检查）；空链零开销。
+    pub guardrails: Vec<Arc<dyn Guardrail>>,
     pub evaluator: Option<Arc<dyn Evaluator>>,
     pub frontend: Arc<dyn Frontend>,
 }
@@ -589,9 +592,51 @@ impl Runtime {
                         if let Some(ext) = &ext_tracer {
                             missing(&ext.plugin, "tracer", ext.required, ext.fallback)?;
                         }
-                        on("tracer").then(|| Arc::new(StderrTracer) as Arc<dyn Tracer>)
+                        on("tracer").then(|| {
+                            let cfg = manifest.resolve("tracer");
+                            // 显式 builtin 优先于环境变量；仅"未显式配置"时由
+                            // OTEL_EXPORTER_OTLP_ENDPOINT 自动选择 otlp。
+                            let explicit = manifest
+                                .layers
+                                .get("policy")
+                                .and_then(|m| m.get("tracer"))
+                                .and_then(|c| c.builtin.as_deref());
+                            let otlp = cfg.builtin == "otlp"
+                                || (explicit.is_none() && std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").is_ok());
+                            if otlp {
+                                match crate::defaults::OtlpTracer::from_env() {
+                                    Ok(t) => Arc::new(t) as Arc<dyn Tracer>,
+                                    Err(e) => {
+                                        crate::elog!("[otlp] disabled ({e}); falling back to stderr tracer");
+                                        Arc::new(StderrTracer) as Arc<dyn Tracer>
+                                    }
+                                }
+                            } else {
+                                Arc::new(StderrTracer) as Arc<dyn Tracer>
+                            }
+                        })
                     }
                 }
+            },
+            guardrails: {
+                let cfg = manifest.resolve("guardrails");
+                let mut gs: Vec<Arc<dyn Guardrail>> = Vec::new();
+                if cfg.enabled {
+                    if cfg.builtin == "rules" {
+                        if let Some(cfgv) = &cfg.config {
+                            if let Some(r) = crate::defaults::RulesGuardrail::from_config(cfgv)? {
+                                gs.push(Arc::new(r));
+                            }
+                        }
+                    }
+                    for ext in &cfg.extensions {
+                        match connected(pipeline, &ext.plugin, "guardrails") {
+                            Some(conn) => gs.push(Arc::new(RemoteGuardrail::new(conn))),
+                            None => missing(&ext.plugin, "guardrails", ext.required, ext.fallback)?,
+                        }
+                    }
+                }
+                gs
             },
             hooks,
             evaluator: {

@@ -5,7 +5,7 @@
 
 ## 槽位定义（slots.rs）
 
-11 个槽位，四个层：
+12 个槽位，四个层：
 
 | 层 | 槽位 | 基数 | 模式 | 内置实现 | wired |
 |---|---|---|---|---|---|
@@ -16,7 +16,8 @@
 | capability | planner | 单（可选） | replace | noop | ✅ |
 | policy | permission | 单 | replace | read_only/rbac | ✅ |
 | policy | hooks | 多 | intercept | logging | ✅ |
-| policy | tracer | 单（可选） | replace | stderr | ✅ |
+| policy | guardrails | 多 | add | rules | ✅ |
+| policy | tracer | 单（可选） | replace | stderr、otlp | ✅ |
 | policy | evals | 单（可选） | replace | contains | ✅ |
 | foundation | state_store | 单 | replace | in_memory/file/sqlite | ✅ |
 | foundation | sandbox | 单（可选） | replace | deny/local | ✅ |
@@ -29,7 +30,8 @@
 
 - 未知层/槽位/内置实现/模式；单实现槽多扩展（命名模型除外——`model` 标签不占基数）。
 - `profiles.*.llm`：必须引用已声明的命名模型；**保留名 `"builtin"` 合法**（显式选内置 echo），但 llm 扩展的 `model` 标签不得使用保留名（会得到永远选不中的死配置，validate 拒绝）。
-- MCP builtin 配置：`command` 必填、`args` 必须全字符串、`side_effects` 值限 read/write/dangerous。
+- MCP builtin 配置：`command` 或 `url` 二选一、`args` 必须全字符串、`side_effects` 值限 read/write/dangerous；HTTP 非回环强制 HTTPS + token。
+- guardrails 配置：`stages` 取值、长度上限 > 0、`deny_substrings`/`deny_tools` 全字符串。
 - `profile.eval` 需要评测门、`review.critic` 必须存在、`max_revisions ≥ 1`。
 - `declared_plugins` 包含 fallback_to 链节点（optional）——supervisor 据此等待插件接入。
 
@@ -49,7 +51,7 @@
 | 语义 | 槽位 | 行为 |
 |---|---|---|
 | fail-open | context / tracer / hooks | 降级内置继续跑（WARNING） |
-| fail-closed | permission / evals / state_store | 执行期拒绝/判失败（装配仍可成功，运行期 fail-closed） |
+| fail-closed | permission / evals / guardrails / state_store | 执行期拒绝/判失败（装配仍可成功，运行期 fail-closed） |
 | 错误透传 | planner / memory | 错误作为工具结果给模型决策 |
 | 装配失败 | 任何 `required: true` 或 `fallback: "fail"` | `Runtime::build` 返回 Err |
 

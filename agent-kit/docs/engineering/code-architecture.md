@@ -25,7 +25,7 @@
 | **基座进程** | `agent-kit serve`：transport + run_loop + registry + guard + bus + toolreg + state | SDK 拉起 / CLI 直启 |
 | **插件进程** | PluginRuntime（Java/Py/TS 实现 SPI）+ MCP server（stdio） | 基座拉起/等待接入 |
 
-入口 ↔ 基座走**控制通道**（`agent.run/resume/status/scratch_*/shutdown`）；插件 ↔ 基座走**插件管线**（11 槽位方法）。两条通道共用一套帧协议（[pipeline-protocol](design/pipeline-protocol.md)）。
+入口 ↔ 基座走**控制通道**（`agent.run/resume/status/scratch_*/shutdown`）；插件 ↔ 基座走**插件管线**（12 槽位方法）。两条通道共用一套帧协议（[pipeline-protocol](design/pipeline-protocol.md)）。
 
 ## 模块地图（core/src）
 
@@ -53,7 +53,7 @@ engine/                   ── 引擎机制
   ├── guard.rs              Budget（组合取消标记）/ check_step / tool_allowed
   ├── registry/
   │   ├── manifest.rs(774)  清单解析 + 一次性校验 + fallback/required 语义
-  │   ├── slots.rs          11 槽位定义（cardinality/modes/builtins/wired）
+  │   ├── slots.rs          12 槽位定义（cardinality/modes/builtins/wired）
   │   └── assemble.rs(524)  Runtime 装配（命名模型/降级链/沙箱路由/事件持久化）
   ├── transport/            TCP 帧层：codec（length-prefix JSON）/ envelope / server（多路复用）
   ├── remote.rs(867)        11 个远端槽位代理 + RemoteHook 合并语义

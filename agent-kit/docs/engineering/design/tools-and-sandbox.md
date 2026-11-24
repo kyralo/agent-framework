@@ -27,11 +27,12 @@
 - **工作区**：local 内置沙箱时命令自动前置 `cd '<workdir>' &&`（sh_quote 转义，与文件/coding 同一根）；**远端沙箱不前置**——目录语义由插件定义（README 已注明）。
 - 超时与输出上限内置。
 
-## MCP stdio 客户端（mcp.rs）
+## MCP 客户端（mcp.rs + mcp_http.rs）
 
 - `tools.builtin = "mcp"` + `config {command, args, env, side_effects, timeout_ms}`；基座拉起子进程并把 `config.env` 逐项注入其环境（GitHub/Slack 等 server 靠 env 传 token）。
 - PendingMap 按 JSON-RPC id 多路复用；stderr 转发到 `elog!`（JSON 日志模式不污染）。
-- 工具名**直接使用 MCP server 返回的 `name`**（不加前缀）；`side_effects` 按工具覆盖默认值；Drop 时 shutdown 优雅关停。
+- 工具名**直接使用 MCP server 返回的 `name`**（不加前缀）；`side_effects` 按工具覆盖默认值；stdio Drop 时 shutdown 优雅关停。
+- HTTP 模式走 Streamable HTTP（2025-03-26）：`POST` JSON-RPC，响应解析 JSON 或 SSE（真正解 chunked）；`Mcp-Session-Id` 与协商后的 `MCP-Protocol-Version` 自动回传；HTTPS 用 webpki 根 + 可选 `ca_pem`；非回环强制 HTTPS + bearer token；每请求一条连接（并发无需共享读线程）。
 - manifest 校验：command 必填、args 全字符串、side_effects 值域。
 
 ## Skills（skills.rs）

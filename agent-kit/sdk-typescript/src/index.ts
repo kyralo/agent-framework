@@ -12,7 +12,7 @@ export {
   normalizeSpec, toolOk, toolError,
 } from "./model";
 export {
-  ContextAssembler, DeltaEmitter, Evaluator, Hook, LlmProvider, MemoryStore,
+  ContextAssembler, DeltaEmitter, Evaluator, Guardrail, GuardrailStage, GuardrailVerdict, Hook, LlmProvider, MemoryStore,
   PermissionPolicy, Planner, Sandbox, StateStore, Tool, Tracer, Verdict,
   supportsStreaming, completeWith,
 } from "./spi";

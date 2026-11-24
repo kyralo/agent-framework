@@ -15,7 +15,8 @@
 | capability | `planner` | `Planner` | 单实现 | replace | `noop` | ✅ 已接通（错误按契约透传） |
 | policy | `permission` | `PermissionPolicy` | 单实现 | replace | `read_only`、`rbac` | ✅ 已接通（fail-closed） |
 | policy | `hooks` | `Hook` | 多实现 | intercept | `logging` | ✅ 已接通（fail-open，六类挂点全转发） |
-| policy | `tracer` | `Tracer` | 单实现 | replace | `stderr` | ✅ 已接通（fail-open） |
+| policy | `guardrails` | `Guardrail` | 多实现 | add | `rules` | ✅ 已接通（fail-closed，四阶段并行） |
+| policy | `tracer` | `Tracer` | 单实现 | replace | `stderr`、`otlp` | ✅ 已接通（fail-open） |
 | policy | `evals` | `Evaluator` | 单实现 | replace | `contains` | ✅ 已接通（fail-closed） |
 | foundation | `state_store` | `StateStore` | 单实现 | replace | `in_memory`、`file`、`sqlite` | ✅ 已接通（错误透传；事件日志/run_index/blob 引用日志在本地 sqlite 日志库，全后端可用；blob GC 周期执行：journal + TTL + 空日志保护） |
 | foundation | `sandbox` | `Sandbox` | 单实现 | replace | `deny`、`local` | ✅ 已接通（`local`/扩展注册内置 `run_command` 工具） |
@@ -76,7 +77,7 @@ pub trait Tool: Send + Sync {
 
 - **语义**：多实现槽位，内置与各插件的工具并存，名字不能冲突（`delegate` 为引擎保留）。`invoke` 可能被并发调用（同一步的只读工具并行）；错误应转成 `ToolResult::error` 而不是中断运行。`tools.builtin` 字段仅用于能力声明/校验——内置工具按环境变量与清单配置自动注册，不做“只选一个”的筛选。
 - **内置工具**：`clock`（时间）、`read_reference`（溢盘取回）、`todo_write`（规划待办）、`file_read`/`file_edit`/`file_write`（文件三件套）、`team_note_write`/`team_note_read`（团队笔记）、`tool_detail`（索引模式取详情）；按环境变量可选注册 `retrieval_add`/`retrieval_search`、`memory_write`/`memory_read`、`skill_load`、`git_status`/`git_diff`/`git_commit`/`code_search`。
-- **内置 `mcp`**：`builtin = "mcp"` + `config = { command, args, default_side_effect?, side_effects? }` 启动 MCP stdio server 并注册其发现的工具；副作用默认 `write`，可按工具名覆盖。
+- **内置 `mcp`**：`builtin = "mcp"` + `config = { command, args, default_side_effect?, side_effects? }` 启动 MCP stdio server 并注册其发现的工具；HTTP 模式用 `config.url`（Streamable HTTP 2025-03-26，JSON/SSE 响应，`bearer_token_env` 鉴权，非回环强制 HTTPS），与 `command` 二选一。副作用默认 `write`，可按工具名覆盖。
 - **Java**：`spi/Tool`；握手时按 `spec()` 生成工具清单。
 
 ## capability.context — `ContextAssembler`
@@ -146,6 +147,27 @@ pub trait Hook: Send + Sync {
 - **语义**：多实现槽位。`before_tool` 在权限检查之后、执行之前按调用顺序同步执行（审批顺序确定）；`after_tool` 在结果写回前执行。
 - **内置 `logging`**：把每次调用前后写到 stderr。
 
+## policy.guardrails — `Guardrail`
+
+```rust
+pub enum GuardrailStage { Input, LlmOutput, ToolArgs, ToolResult }
+
+pub enum GuardrailVerdict { Allow, Block { reason: String } }
+
+pub trait Guardrail: Send + Sync {
+    fn name(&self) -> &str;
+    fn check(&self, ctx: &CallCtx, stage: GuardrailStage, payload: &Value) -> Result<GuardrailVerdict>;
+}
+```
+
+- 与 hooks 的区别：**fail-closed**（检查错误/超时/未知返回一律拒绝）、多实现**并行**（一个拒绝即拒绝）。
+- 阶段与 payload：`input {input}`、`llm_output {text, tool_calls}`、`tool_args {tool, arguments}`、
+  `tool_result {tool, content, is_error}`。input 拒绝 → run 不启动；llm_output 拒绝 → run Failed；
+  tool_args/tool_result 拒绝 → 该工具调用返回错误结果，run 继续。
+- **内置 `rules`**：`deny_substrings`（大小写不敏感子串）、`deny_tools`（工具名）、
+  `max_input_chars` / `max_output_chars`（llm_output 与 tool_result）、`stages`（默认全阶段）。
+  空配置不注册（零开销）；PII/模型分类等复杂策略用 `guardrails` 槽位扩展。
+
 ## policy.tracer — `Tracer`
 
 ```rust
@@ -155,6 +177,7 @@ pub trait Tracer: Send + Sync {
 ```
 
 - **内置 `stderr`**：`[trace <epoch_ms> <trace_id> run <run_id>] name: detail`。
+- **内置 `otlp`**：OpenTelemetry OTLP/HTTP JSON 导出（`POST /v1/traces`），后台批量、非阻塞，队列满丢弃并告警一次。选择方式：`builtin = "otlp"`，或设置 `OTEL_EXPORTER_OTLP_ENDPOINT`（默认 `http://127.0.0.1:4318`）后自动启用；`OTEL_SERVICE_NAME`（默认 `agent-kit`）、`OTEL_EXPORTER_OTLP_HEADERS`（`k=v,k2=v2`）可选。仅支持 `http://`——HTTPS 由本地 Collector 终止（sidecar 部署）；导出失败只告警，不影响运行。span 带 `agent_kit.*` 属性，llm/tool 额外映射 `gen_ai.operation.name`/`gen_ai.provider.name`/`gen_ai.tool.name`（能解析时）。
 
 ## policy.evals — `Evaluator`
 

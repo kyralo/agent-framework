@@ -115,7 +115,7 @@
   <g filter="url(#fig-seq-shadow)">
     <rect x="970" y="150" width="180" height="64" rx="10" fill="#e6f6f3" stroke="#0d9488" stroke-width="1.8"></rect>
     <text x="990" y="178" class="f-nt">插件 / LLM</text>
-    <text x="990" y="198" class="f-ns">11 槽位 SPI</text>
+    <text x="990" y="198" class="f-ns">12 槽位 SPI</text>
   </g>
   <g filter="url(#fig-seq-shadow)">
     <rect x="1190" y="150" width="180" height="64" rx="10" fill="#f8fafc" stroke="#334155" stroke-width="1.8"></rect>

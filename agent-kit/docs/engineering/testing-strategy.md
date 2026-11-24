@@ -6,20 +6,20 @@
 
 | 层 | 位置 | 数量（debug + test-hooks） | 覆盖 |
 |---|---|---|---|
-| 单元（lib + bin） | `core/src/**` 内嵌 `#[cfg(test)]` | 102 | manifest 校验(含 sandbox.config/metrics_port)/evaluator 语义/guard/registry 分类/budget（lib 98 + bin 4） |
-| 集成（engine） | `core/tests/engine_it.rs` | 83 | 状态机/委派/取消/黑板/模型路由/沙箱引述/挂起恢复/workdir 约束/收件箱自动投递/运行注册表 |
-| 集成（管线） | `core/tests/pipeline_it.rs` | 27 | 多路复用/增量历史/超时/幂等/流式/熔断 |
-| MCP | `core/tests/mcp_it.rs` | 2 | Python fake MCP server（配置/side_effect/并发） |
+| 单元（lib + bin） | `core/src/**` 内嵌 `#[cfg(test)]` | 147 | manifest 校验/MCP HTTP/guardrails/OTLP/evaluator/guard/budget（lib 143 + bin 4） |
+| 集成（engine） | `core/tests/engine_it.rs` | 96 | 状态机/委派/取消/黑板/模型路由/沙箱/挂起恢复/运行注册表/guardrails |
+| 集成（管线） | `core/tests/pipeline_it.rs` | 28 | 多路复用/增量历史/超时/幂等/流式/熔断/远程 guardrail |
+| MCP | `core/tests/mcp_it.rs` | 3 | stdio + Streamable HTTP（会话/工具调用） |
 | 控制通道 | `core/tests/control_it.rs` | 11 | run/resume/list_runs/status/scratch/shutdown 端到端 |
-| 文档契约 | `core/tests/docs_it.rs` | 7 | 命令存在/链接可解析/槽位表一致/事件数一致 |
+| 文档契约 | `core/tests/docs_it.rs` | 9 | 命令存在/链接可解析/槽位表一致/事件数/事件名一致 |
 | eval | `core/tests/eval_it.rs` | 4 | CLI 判分/任务集口径 |
-| 环境相关 | `core/tests/env_it.rs` | 1 | 依赖 env 的用例（隔离防串扰） |
+| 环境相关 | `core/tests/env_it.rs` | 2 | 依赖 env 的用例（隔离防串扰） |
 | bench | `core/tests/bench.rs` | 5（默认 ignored） | 12 维度性能，退化时回归可见 |
-| Python SDK | `sdk-python/tests/` | 26 | 入口/插件管线/evaluate 编排/listRuns |
-| TS SDK | `sdk-typescript/test/` | 25 | 同上（node:test）+ listRuns |
+| Python SDK | `sdk-python/tests/` | 37 | 入口/插件管线/evaluate/listRuns/adapters/guardrails/稠密检索 |
+| TS SDK | `sdk-typescript/test/` | 26 | 同上（node:test）+ listRuns |
 | Java SDK | `sdk-java/src/test/` | 35 | 编排/管线/协议/模型 + listRuns |
 
-分文件合计（`grep -c '#\[test\]'` 等实测）：engine_it 92 + pipeline_it 27 + control_it 11 + docs_it 9 + eval_it 4 + mcp_it 2 + env_it 2 + tls_it 3 + transport_it 3 + bench 5（ignored）= 158（tests/）+ src 129 = 287；`--all-features --features test-tls` 实跑 282（bench 5 ignored）。
+分文件合计（`grep -c '#\[test\]'` 等实测）：engine_it 96 + pipeline_it 28 + control_it 11 + docs_it 9 + eval_it 4 + mcp_it 3 + env_it 2 + tls_it 3 + transport_it 3 + bench 5（ignored）= 164（tests/）+ src 147 = 311；`--all-features --features test-tls` 实跑 306（bench 5 ignored）。
 
 ## 特殊策略
 

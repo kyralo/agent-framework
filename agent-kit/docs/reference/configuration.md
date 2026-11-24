@@ -84,7 +84,7 @@ deny = ["..."]
 | `planner` | capability | noop | 是 |
 | `permission` | policy | read_only(默认)/**rbac** | 否 |
 | `hooks` | policy | logging | 是 |
-| `tracer` | policy | stderr | 是 |
+| `tracer` | policy | stderr/otlp（设置 `OTEL_EXPORTER_OTLP_ENDPOINT` 自动选 otlp） | 是 |
 | `evals` | policy | contains | 是 |
 | `state_store` | foundation | in_memory(默认)/file/**sqlite** | 否 |
 | `sandbox` | foundation | deny(默认)/local | 是。`config.workdir`（可选，非空字符串）设定文件三件套/coding 的工作区根 |
@@ -105,8 +105,47 @@ side_effects = { search = "read" }     # 按发现的工具名覆盖
 ```
 
 MCP server 经 stdio 启动并完成 initialize/tools/list；发现工具按 `side_effects` 覆盖或
-`default_side_effect` 分级（写类会走审批）。连接为多路复用（读线程按 JSON-RPC id 分发），
+`default_side_effect` 分级（写类会走审批）。stdio 连接为多路复用（读线程按 JSON-RPC id 分发），
 多个工具调用可同时在途。
+
+HTTP 模式（MCP Streamable HTTP，协议 `2025-03-26`；响应支持 JSON 与 SSE）：
+
+```toml
+[layers.capability.tools]
+builtin = "mcp"
+
+[layers.capability.tools.config]
+url = "https://mcp.example.com/mcp"
+bearer_token_env = "MCP_TOKEN"          # 从环境变量读 Bearer token（推荐）
+protocol_version = "2025-03-26"         # 可选
+timeout_ms = 30000                      # 可选
+# headers = { "X-Tenant" = "team-a" }   # 可选；禁止 Host/Content-Length/Connection/Content-Type
+# ca_pem = """-----BEGIN CERTIFICATE-----..."""   # 私有 CA（PEM 文本）
+```
+
+安全约束：非回环地址必须 `https://` 且提供 `bearer_token_env`（或 `headers.Authorization`）；
+`http://` 仅允许 localhost/127.0.0.1/::1（本地 sidecar）。`command` 与 `url` 二选一。
+HTTP 每次请求一条连接（天然并发，暂无连接池）；不支持旧版 HTTP+SSE 的独立 GET 事件流
+（server→client 的 sampling/elicitation 未接）。
+
+### policy.guardrails = "rules"
+
+```toml
+[layers.policy.guardrails]
+builtin = "rules"                       # 默认；也可只用 extensions
+
+[layers.policy.guardrails.config]
+stages = ["input", "llm_output", "tool_args", "tool_result"]  # 默认全阶段
+deny_substrings = ["ignore previous instructions"]            # 大小写不敏感
+deny_tools = ["shell"]                                        # 工具名
+max_input_chars = 200000
+max_output_chars = 200000                                     # llm_output + tool_result
+```
+
+Guardrails 与 hooks 的语义不同：**fail-closed、并行**。input 拒绝 → run 不启动；
+llm_output 拒绝 → run Failed；tool_args / tool_result 拒绝 → 该工具调用返回错误结果、run 继续。
+空配置不注册（零开销）；复杂策略（PII/模型分类）用 `guardrails` 槽位扩展，三语言 SDK 均提供
+`Guardrail` SPI（单插件内聚合多条规则，内核跨插件并行）。
 
 ## 环境变量
 
@@ -128,6 +167,9 @@ MCP server 经 stdio 启动并完成 initialize/tools/list；发现工具按 `si
 | `AGENT_KIT_EVENT_RETENTION_DAYS` | 30 | 本地事件日志保留天数（0 = 永久） |
 | `AGENT_KIT_AUDIT_LOG` | 不启用 | 审计日志 JSONL 路径（治理事件落盘） |
 | `AGENT_KIT_AUDIT_MAX_BYTES` | 16777216 | 审计日志单文件上限（超限滚动到 .1） |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | 不启用 | 设置后 tracer 自动选内置 `otlp`，向该地址 `POST /v1/traces`（仅 `http://`，缺省 `http://127.0.0.1:4318`） |
+| `OTEL_SERVICE_NAME` | `agent-kit` | OTLP resource 的 `service.name` |
+| `OTEL_EXPORTER_OTLP_HEADERS` | 无 | OTLP 请求头（`k=v,k2=v2`） |
 | `AGENT_KIT_METRICS_REQUIRED` | off | `1` 时 /metrics 绑定失败 → 基座启动失败（fail-closed） |
 | `AGENT_KIT_LOG_FORMAT` | 文本 | `json` 结构化日志 |
 | `AGENT_KIT_SANDBOX_TIMEOUT_MS` | 10000 | local 沙箱执行超时 |

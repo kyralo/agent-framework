@@ -8,8 +8,8 @@
 entry      AgentKit：入口门面——拉起基座子进程 / 控制通道 / run·resume·evaluate·scratchPut·status·close
 runtime    PluginRuntime：插件端——hello 握手声明槽位 + serve() 分发管线方法（deadline 前置检查）
 spi        契约接口：Tool / LlmProvider / Hook(六类) / PermissionPolicy / ContextAssembler /
-           Planner / MemoryStore / Evaluator / Sandbox / StateStore / Tracer / DeltaEmitter
-adapters   OpenAI 适配器示例（把 SPI 接到具体模型 API）
+           Planner / MemoryStore / Evaluator / Guardrail / Sandbox / StateStore / Tracer / DeltaEmitter
+adapters   OpenAI / Anthropic / Gemini 适配器（把 SPI 接到具体模型 API；后两者为 Python 参考实现）
 protocol   帧编解码 + Envelope（与基座 transport 对齐）
 model      Message / Role / ToolSpec / ToolResult / CallContext / LlmRequest/Response
 ```

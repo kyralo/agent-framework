@@ -55,6 +55,7 @@ public final class PluginRuntime {
     private final com.agentkit.sdk.spi.Planner planner;
     private final com.agentkit.sdk.spi.Tracer tracer;
     private final com.agentkit.sdk.spi.Evaluator evaluator;
+    private final com.agentkit.sdk.spi.Guardrail guardrail;
     private final com.agentkit.sdk.spi.MemoryStore memory;
     private final com.agentkit.sdk.spi.Sandbox sandbox;
     private final com.agentkit.sdk.spi.StateStore stateStore;
@@ -87,6 +88,7 @@ public final class PluginRuntime {
         this.planner = b.planner;
         this.tracer = b.tracer;
         this.evaluator = b.evaluator;
+        this.guardrail = b.guardrail;
         this.memory = b.memory;
         this.sandbox = b.sandbox;
         this.stateStore = b.stateStore;
@@ -107,6 +109,7 @@ public final class PluginRuntime {
         private com.agentkit.sdk.spi.Planner planner;
         private com.agentkit.sdk.spi.Tracer tracer;
         private com.agentkit.sdk.spi.Evaluator evaluator;
+        private com.agentkit.sdk.spi.Guardrail guardrail;
         private com.agentkit.sdk.spi.MemoryStore memory;
         private com.agentkit.sdk.spi.Sandbox sandbox;
         private com.agentkit.sdk.spi.StateStore stateStore;
@@ -164,6 +167,12 @@ public final class PluginRuntime {
             return this;
         }
 
+        /** 内容策略（add 槽位；fail-closed、内核跨插件并行）。 */
+        public Builder guardrail(com.agentkit.sdk.spi.Guardrail guardrail) {
+            this.guardrail = guardrail;
+            return this;
+        }
+
         /** 替换记忆存储（replace 槽位；错误透传）。 */
         public Builder memory(com.agentkit.sdk.spi.MemoryStore memory) {
             this.memory = memory;
@@ -198,7 +207,7 @@ public final class PluginRuntime {
         }
 
         public PluginRuntime build() {
-            if (llm == null && tools.isEmpty() && permission == null && hooks.isEmpty() && context == null && planner == null && tracer == null && evaluator == null && memory == null && sandbox == null && stateStore == null) {
+            if (llm == null && tools.isEmpty() && permission == null && hooks.isEmpty() && context == null && planner == null && tracer == null && evaluator == null && guardrail == null && memory == null && sandbox == null && stateStore == null) {
                 throw new IllegalStateException("nothing to register: set llm(), tool(), permission(), hook() or any slot extension");
             }
             return new PluginRuntime(this);
@@ -288,6 +297,7 @@ public final class PluginRuntime {
         if (planner != null) implementsArr.add(slotNode(com.agentkit.sdk.spi.Planner.class));
         if (tracer != null) implementsArr.add(slotNode(com.agentkit.sdk.spi.Tracer.class));
         if (evaluator != null) implementsArr.add(slotNode(com.agentkit.sdk.spi.Evaluator.class));
+        if (guardrail != null) implementsArr.add(slotNode(com.agentkit.sdk.spi.Guardrail.class));
         if (memory != null) implementsArr.add(slotNode(com.agentkit.sdk.spi.MemoryStore.class));
         if (sandbox != null) implementsArr.add(slotNode(com.agentkit.sdk.spi.Sandbox.class));
         if (stateStore != null) implementsArr.add(slotNode(com.agentkit.sdk.spi.StateStore.class));
@@ -528,6 +538,18 @@ public final class PluginRuntime {
         if ("tracer".equals(req.slot()) && "span".equals(req.method())) {
             tracer.span(ctx, req.payload().path("name").asText(""), req.payload().path("detail").asText(""));
             return Envelope.response(req.id(), req.traceId(), Json.MAPPER.createObjectNode().put("ok", true));
+        }
+        if ("guardrails".equals(req.slot()) && "check".equals(req.method()) && guardrail != null) {
+            com.agentkit.sdk.spi.Guardrail.Verdict v = guardrail.check(ctx,
+                    req.payload().path("stage").asText(""), req.payload().path("payload"));
+            String verdict = v == null ? "" : v.verdict();
+            if (!"allow".equals(verdict) && !"block".equals(verdict)) {
+                return Envelope.failure(req.id(), req.traceId(), "bad_verdict",
+                        "guardrail must return allow|block");
+            }
+            ObjectNode out = Json.MAPPER.createObjectNode().put("verdict", verdict);
+            out.put("reason", v.reason() == null ? "" : v.reason());
+            return Envelope.response(req.id(), req.traceId(), out);
         }
         if ("evals".equals(req.slot()) && "evaluate".equals(req.method())) {
             com.agentkit.sdk.spi.Evaluator.Report r = evaluator.evaluate(

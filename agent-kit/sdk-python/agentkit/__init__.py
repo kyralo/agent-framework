@@ -12,13 +12,14 @@ from .models import (CallCancelled, CallContext, LlmRequest, LlmResponse, Messag
                      Role, ToolCall, ToolResult, ToolSpec)
 from .protocol import Envelope, ErrorBody, Kind
 from .runtime import PluginRuntime
-from .spi import DeltaEmitter, LlmProvider, Tool
-from .adapters import OpenAIAdapter
+from .spi import DeltaEmitter, Guardrail, LlmProvider, Tool
+from .adapters import AnthropicAdapter, GeminiAdapter, OpenAIAdapter
 
 __all__ = [
     "AgentException", "AgentKit", "ControlClient", "RunResult",
     "CallCancelled", "CallContext", "LlmRequest", "LlmResponse", "Message",
     "Role", "ToolCall", "ToolResult", "ToolSpec",
     "Envelope", "ErrorBody", "Kind",
-    "PluginRuntime", "DeltaEmitter", "LlmProvider", "Tool", "OpenAIAdapter",
+    "PluginRuntime", "DeltaEmitter", "Guardrail", "LlmProvider", "Tool",
+    "OpenAIAdapter", "AnthropicAdapter", "GeminiAdapter",
 ]

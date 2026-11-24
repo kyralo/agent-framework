@@ -72,7 +72,7 @@
    "id": "registry",
    "type": "backend",
    "label": "registry",
-   "sublabel": "manifest 校验 → 11 槽位装配",
+   "sublabel": "manifest 校验 → 12 槽位装配",
    "pos": [
     340,
     340

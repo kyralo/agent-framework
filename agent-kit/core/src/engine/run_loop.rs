@@ -927,6 +927,12 @@ pub(crate) fn start_with_run_id(rt: &Runtime, req: RunRequest, run_id: String) -
             roles: vec![],
         };
         hooks_before_run(rt, &pre_ctx, &req.input)?;
+        crate::engine::guardrails::check_all(
+            &rt.guardrails,
+            &pre_ctx,
+            GuardrailStage::Input,
+            &json!({ "input": req.input }),
+        )?;
     }
 
     // 主体角色 = 入口/父运行携带的身份 ∪ profile 指派（去重，保持顺序）。
@@ -1245,6 +1251,14 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                     }
                 };
                 rt.metrics.llm_calls_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Err(e) = crate::engine::guardrails::check_all(
+                    &rt.guardrails,
+                    &ctx,
+                    GuardrailStage::LlmOutput,
+                    &json!({ "text": msg.content, "tool_calls": msg.tool_calls }),
+                ) {
+                    return fail(rt, state, e);
+                }
                 hooks_after_llm(rt, &ctx, &req, &LlmResponse { message: msg.clone(), total_tokens: 0 });
                 rt.trace(&ctx, "llm", &format!("provider={} step={}", llm.name(), state.steps));
                 rt.bus.publish(Event::LlmResponded {
@@ -1507,6 +1521,14 @@ fn precheck(rt: &Runtime, state: &RunState, call: &ToolCall, ctx: &CallCtx) -> P
             "tool '{}' is not available in profile '{}'", call.name, state.profile
         )));
     }
+    if let Err(e) = crate::engine::guardrails::check_all(
+        &rt.guardrails,
+        ctx,
+        GuardrailStage::ToolArgs,
+        &json!({ "tool": call.name, "arguments": call.arguments }),
+    ) {
+        return Prepared::Ready(ToolResult::error(e.to_string()));
+    }
     if call.name == DELEGATE {
         return Prepared::Delegate;
     }
@@ -1538,7 +1560,15 @@ fn precheck(rt: &Runtime, state: &RunState, call: &ToolCall, ctx: &CallCtx) -> P
     Prepared::Run { tool }
 }
 
-fn finish_call(rt: &Runtime, ctx: &CallCtx, call: &ToolCall, result: &ToolResult) {
+fn finish_call(rt: &Runtime, ctx: &CallCtx, call: &ToolCall, result: &mut ToolResult) {
+    if let Err(e) = crate::engine::guardrails::check_all(
+        &rt.guardrails,
+        ctx,
+        GuardrailStage::ToolResult,
+        &json!({ "tool": call.name, "content": result.content, "is_error": result.is_error }),
+    ) {
+        *result = ToolResult::error(format!("blocked by guardrail: {e}"));
+    }
     rt.metrics.tool_calls_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if result.is_error {
         rt.metrics.tool_errors_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1566,8 +1596,8 @@ fn flush_parallel(
     };
     if batch.len() == 1 {
         let (call, ctx, exec) = batch.remove(0);
-        let result = execute(&call, &ctx, &exec);
-        finish_call(rt, &ctx, &call, &result);
+        let mut result = execute(&call, &ctx, &exec);
+        finish_call(rt, &ctx, &call, &mut result);
         results.push((call.id, result));
         return;
     }
@@ -1581,8 +1611,8 @@ fn flush_parallel(
             outs.push(h.join().unwrap_or_else(|_| ToolResult::error("tool panicked")));
         }
     });
-    for ((call, ctx, _), result) in batch.drain(..).zip(outs) {
-        finish_call(rt, &ctx, &call, &result);
+    for ((call, ctx, _), mut result) in batch.drain(..).zip(outs) {
+        finish_call(rt, &ctx, &call, &mut result);
         results.push((call.id, result));
     }
 }
@@ -1608,8 +1638,8 @@ fn run_tool_batch(rt: &Runtime, state: &RunState, budget: &Budget, start: usize)
                     batch.push((call, ctx, Exec::Delegate));
                 } else {
                     flush_parallel(rt, state, budget, &mut batch, &mut results);
-                    let result = delegate(rt, state, budget, &call);
-                    finish_call(rt, &ctx, &call, &result);
+                    let mut result = delegate(rt, state, budget, &call);
+                    finish_call(rt, &ctx, &call, &mut result);
                     results.push((call.id.clone(), result));
                 }
             }
@@ -1624,8 +1654,8 @@ fn run_tool_batch(rt: &Runtime, state: &RunState, budget: &Budget, start: usize)
                     batch.push((call, ctx, Exec::Tool(tool)));
                 } else {
                     flush_parallel(rt, state, budget, &mut batch, &mut results);
-                    let result = invoke_with_timeout(&tool, &ctx, &call.arguments);
-                    finish_call(rt, &ctx, &call, &result);
+                    let mut result = invoke_with_timeout(&tool, &ctx, &call.arguments);
+                    finish_call(rt, &ctx, &call, &mut result);
                     results.push((call.id.clone(), result));
                 }
             }

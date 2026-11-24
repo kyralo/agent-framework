@@ -440,8 +440,59 @@ impl Manifest {
                 if name == "tools" && cfg.builtin.as_deref() == Some("mcp") {
                     match &cfg.config {
                         Some(cfgv) => {
-                            if cfgv.get("command").and_then(serde_json::Value::as_str).filter(|c| !c.trim().is_empty()).is_none() {
-                                errs.push(format!("{layer}.{name}: builtin 'mcp' requires config.command (string)"));
+                            let command = cfgv.get("command").and_then(serde_json::Value::as_str).filter(|c| !c.trim().is_empty());
+                            let url = cfgv.get("url").and_then(serde_json::Value::as_str).filter(|u| !u.trim().is_empty());
+                            match (command.is_some(), url.is_some()) {
+                                (true, true) => errs.push(format!(
+                                    "{layer}.{name}: config.command (stdio) and config.url (HTTP) are mutually exclusive"
+                                )),
+                                (false, false) => errs.push(format!(
+                                    "{layer}.{name}: builtin 'mcp' requires config.command or config.url"
+                                )),
+                                _ => {}
+                            }
+                            if let Some(u) = url {
+                                match crate::engine::mcp_http::HttpEndpoint::parse(u) {
+                                    Err(e) => errs.push(format!("{layer}.{name}: {e}")),
+                                    Ok(ep) if !ep.is_loopback() => {
+                                        let has_auth = cfgv
+                                            .get("bearer_token_env")
+                                            .and_then(serde_json::Value::as_str)
+                                            .is_some_and(|s| !s.trim().is_empty())
+                                            || cfgv
+                                                .get("headers")
+                                                .and_then(serde_json::Value::as_object)
+                                                .is_some_and(|h| {
+                                                    h.iter().any(|(k, v)| {
+                                                        k.eq_ignore_ascii_case("authorization")
+                                                            && v.as_str().is_some_and(|s| !s.trim().is_empty())
+                                                    })
+                                                });
+                                        if !ep.tls {
+                                            errs.push(format!(
+                                                "{layer}.{name}: non-loopback MCP url requires https://"
+                                            ));
+                                        }
+                                        if !has_auth {
+                                            errs.push(format!(
+                                                "{layer}.{name}: non-loopback MCP url requires bearer_token_env or an Authorization header"
+                                            ));
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                }
+                            }
+                            if let Some(h) = cfgv.get("headers") {
+                                match h.as_object() {
+                                    None => errs.push(format!("{layer}.{name}: config.headers must be an object")),
+                                    Some(map) => {
+                                        for (k, v) in map {
+                                            if v.as_str().is_none() {
+                                                errs.push(format!("{layer}.{name}: config.headers.{k} must be a string"));
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             if let Some(args) = cfgv.get("args") {
                                 if !args.is_array() {
@@ -468,6 +519,13 @@ impl Manifest {
                             }
                         }
                         None => errs.push(format!("{layer}.{name}: builtin 'mcp' requires a config table")),
+                    }
+                }
+                if name == "guardrails" && cfg.builtin.as_deref().unwrap_or("rules") == "rules" {
+                    if let Some(cfgv) = &cfg.config {
+                        if let Err(e) = crate::defaults::RulesGuardrail::from_config(cfgv) {
+                            errs.push(format!("{layer}.{name}: {e}"));
+                        }
                     }
                 }
                 if name == "sandbox" {
@@ -627,6 +685,22 @@ mod tests {
         }}}}"#;
         let msg = with(bad).unwrap_err().to_string();
         assert!(msg.contains("side_effects.search must be read/write/dangerous"), "{msg}");
+    }
+
+    #[test]
+    fn guardrails_config_is_validated() {
+        let bad_stage = r#"{"policy":{"guardrails":{"config":{"stages":["nope"]}}}}"#;
+        let msg = with(bad_stage).unwrap_err().to_string();
+        assert!(msg.contains("unknown guardrail stage"), "{msg}");
+
+        let bad_limit = r#"{"policy":{"guardrails":{"config":{"max_input_chars":0}}}}"#;
+        let msg = with(bad_limit).unwrap_err().to_string();
+        assert!(msg.contains("must be > 0"), "{msg}");
+
+        let ok = r#"{"policy":{"guardrails":{"config":{"deny_substrings":["secret"],"max_input_chars":1000}}}}"#;
+        assert!(with(ok).is_ok());
+        let no_config = r#"{"policy":{"guardrails":{}}}"#;
+        assert!(with(no_config).is_ok(), "guardrails 可选且无配置时零开销");
     }
 
     #[test]

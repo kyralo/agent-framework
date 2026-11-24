@@ -37,6 +37,10 @@ TypeScript/Java 仅示例与测试依赖（见各自清单）。发布前请重�
 
 - dunce 1.0.5
 
+## CDLA-Permissive-2.0
+
+- webpki-roots 1.0.12
+
 ## ISC
 
 - rustls-webpki 0.103.17

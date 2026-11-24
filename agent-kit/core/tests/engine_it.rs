@@ -367,6 +367,8 @@ struct SlowTool {
     side_effect: SideEffect,
     ms: u64,
     log: Arc<std::sync::Mutex<Vec<String>>>,
+    /// (active, max_active)：并行度直接观测（替代墙钟阈值，避免 CI 负载假阳性）。
+    track: Option<Arc<(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize)>>,
 }
 
 impl Tool for SlowTool {
@@ -381,8 +383,16 @@ impl Tool for SlowTool {
     }
 
     fn invoke(&self, _ctx: &CallCtx, _args: &serde_json::Value) -> agent_kit::error::Result<ToolResult> {
+        use std::sync::atomic::Ordering;
+        if let Some(t) = &self.track {
+            let now = t.0.fetch_add(1, Ordering::SeqCst) + 1;
+            t.1.fetch_max(now, Ordering::SeqCst);
+        }
         std::thread::sleep(std::time::Duration::from_millis(self.ms));
         self.log.lock().unwrap().push(self.name.clone());
+        if let Some(t) = &self.track {
+            let _ = t.0.fetch_sub(1, Ordering::SeqCst);
+        }
         Ok(ToolResult::ok(format!("{} done", self.name)))
     }
 }
@@ -398,10 +408,11 @@ fn tool_order(st: &RunState) -> Vec<String> {
 #[test]
 fn read_only_tools_run_in_parallel_within_a_step() {
     let log = Arc::new(std::sync::Mutex::new(vec![]));
+    let track = Arc::new((std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)));
     let mut rt = builtin(r#""limits":{"parallel_tools":4}"#);
     for name in ["r1", "r2", "r3"] {
         rt.tools
-            .register(Arc::new(SlowTool { name: name.into(), side_effect: SideEffect::Read, ms: 150, log: log.clone() }))
+            .register(Arc::new(SlowTool { name: name.into(), side_effect: SideEffect::Read, ms: 150, log: log.clone(), track: Some(track.clone()) }))
             .unwrap();
     }
     rt.llm = Script::new(vec![
@@ -409,14 +420,13 @@ fn read_only_tools_run_in_parallel_within_a_step() {
         Message::assistant("done"),
     ]);
 
-    let started = std::time::Instant::now();
     let st = rt.run("go").unwrap();
-    let elapsed = started.elapsed();
     assert_eq!(st.answer.as_deref(), Some("done"));
     assert_eq!(tool_order(&st), vec!["t1", "t2", "t3"], "结果按调用顺序写回");
     assert!(
-        elapsed < std::time::Duration::from_millis(420),
-        "3 个 150ms 的只读工具应并行执行，而不是串行的 450ms；实际 {elapsed:?}"
+        track.1.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "3 个只读工具应同时在途（最大并发 {}）",
+        track.1.load(std::sync::atomic::Ordering::SeqCst)
     );
 }
 
@@ -426,7 +436,7 @@ fn write_tools_stay_serial_and_in_order() {
     let mut rt = with_approving_frontend("");
     for name in ["w1", "w2"] {
         rt.tools
-            .register(Arc::new(SlowTool { name: name.into(), side_effect: SideEffect::Write, ms: 100, log: log.clone() }))
+            .register(Arc::new(SlowTool { name: name.into(), side_effect: SideEffect::Write, ms: 100, log: log.clone(), track: None }))
             .unwrap();
     }
     rt.llm = Script::new(vec![
@@ -450,7 +460,7 @@ fn read_tools_after_a_write_tool_wait_for_it() {
     let mut rt = with_approving_frontend("");
     for (name, se) in [("w", SideEffect::Write), ("r", SideEffect::Read)] {
         rt.tools
-            .register(Arc::new(SlowTool { name: name.into(), side_effect: se, ms: 60, log: log.clone() }))
+            .register(Arc::new(SlowTool { name: name.into(), side_effect: se, ms: 60, log: log.clone(), track: None }))
             .unwrap();
     }
     rt.llm = Script::new(vec![
@@ -572,8 +582,10 @@ fn two_delegates_in_one_step_run_and_results_stay_ordered() {
 
 #[test]
 fn dropped_context_is_spilled_to_a_reference_note() {
+    let _state_serial = STATE_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let blob_dir = std::path::PathBuf::from(".agent-kit-state-blobs-test2");
     let _ = std::fs::remove_dir_all(&blob_dir);
+    let prev_state_dir = std::env::var("AGENT_KIT_STATE_DIR").ok();
     std::env::set_var("AGENT_KIT_STATE_DIR", ".agent-kit-state-blobs-test2");
     let mut rt = builtin(r#""limits":{"context_budget":300}"#);
     rt.tools.register(Arc::new(BigTool { name: "big".into(), content: "short result".into() })).unwrap();
@@ -590,6 +602,10 @@ fn dropped_context_is_spilled_to_a_reference_note() {
         st.notes
     );
     std::fs::remove_dir_all(&blob_dir).ok();
+    match prev_state_dir {
+        Some(v) => std::env::set_var("AGENT_KIT_STATE_DIR", v),
+        None => std::env::remove_var("AGENT_KIT_STATE_DIR"),
+    }
     agent_kit::engine::blobs::BlobStore::set_test_dir(std::path::PathBuf::from(format!("/tmp/ak-blobs-{}", std::process::id())));
 }
 
@@ -1717,6 +1733,9 @@ impl Tool for WaitForHandle {
 /// 两个异步 delegate 测试互斥：running_async_delegates() 是**进程级**计数,
 /// cargo 默认并行跑测试,一个测试的在途子运行会污染另一个的"归零"断言。
 static ASYNC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// `AGENT_KIT_STATE_DIR` 是进程级 env：改它的测试必须串行，否则并行跑会互相污染
+/// （曾导致 events_persist 在负载下随机失败）。
+static STATE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 等待进程级异步计数归零——finish() 写状态与线程退出时的 RAII 递减之间
 /// 有 µs 级窗口,父运行的最后一次轮询可能先看到 cancelled 而计数尚为 1。
@@ -2511,6 +2530,7 @@ fn mcp_manifest_rejects_non_string_args_elements() {
 
 #[test]
 fn events_persist_to_local_log_even_for_in_memory_backend() {
+    let _state_serial = STATE_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     // R16：事件日志全后端可用——in_memory 检查点后端也会在 AGENT_KIT_STATE_DIR
     // 建本地 sqlite（事件流 + run_index + blob journal）。持久化经异步队列落盘，
     // 所以这里轮询等待（秒级最终一致；文档已注明）。
@@ -2528,7 +2548,7 @@ fn events_persist_to_local_log_even_for_in_memory_backend() {
 
     let db = dir.join("agent-kit.db");
     let mut found = false;
-    for _ in 0..100 {
+    for _ in 0..500 {
         if db.exists() {
             let store = agent_kit::defaults::SqliteStateStore::new(&db).unwrap();
             if let Ok(events) = store.load_events(&st.run_id) {
@@ -2551,6 +2571,7 @@ fn events_persist_to_local_log_even_for_in_memory_backend() {
 
 #[test]
 fn restart_with_file_backend_keeps_spilled_references_readable_after_gc() {
+    let _state_serial = STATE_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     // 回归（数据丢失）：blob 引用日志（journal）曾只在内置 sqlite 后端接线——
     // file/in_memory/remote 后端下，重启后的装配 GC 引用集合为空，把全部溢盘
     // 文件当孤儿删除，read_reference 全部失效。修复后本地日志库全后端接线，
@@ -2780,6 +2801,7 @@ fn async_delegate_verify_uses_child_budget_for_verifier() {
 
 #[test]
 fn archived_rounds_digest_and_spill_note_preserve_context_thread() {
+    let _state_serial = STATE_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     // 层 4 归档式逐轮摘要：窗口丢弃的多轮历史提炼成 git-log 式"目标 → 结论"
     // 脉络行（留在 notes），原文仍溢盘为引用——脉络在上下文里，细节可取回。
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -2841,4 +2863,65 @@ fn archived_rounds_digest_and_spill_note_preserve_context_thread() {
         None => std::env::remove_var("AGENT_KIT_STATE_DIR"),
     }
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------------------------------------------------------------- guardrails
+
+#[test]
+fn guardrail_blocks_input_before_the_run_starts() {
+    let rt = builtin(r#""layers":{"policy":{"guardrails":{"config":{"deny_substrings":["blockme"]}}}}"#);
+    let err = rt.run("please blockme now").unwrap_err().to_string();
+    assert!(err.contains("guardrail") && err.contains("blocked input"), "{err}");
+    assert!(
+        !rt.bus.history().iter().any(|e| matches!(e, Event::RunStarted { .. })),
+        "输入被拒时不应启动运行"
+    );
+}
+
+#[test]
+fn guardrail_blocks_model_output_and_fails_the_run() {
+    let rt = builtin(r#""layers":{"policy":{"guardrails":{"config":{"deny_substrings":["secret leak"]}}}}"#);
+    // builtin() 返回的 Runtime.llm 是 echo；测试替换为脚本模型。
+    let rt = {
+        let mut rt = rt;
+        rt.llm = Script::new(vec![Message::assistant("secret leak: token")]);
+        rt
+    };
+    let err = rt.run("hello").unwrap_err().to_string();
+    assert!(err.contains("blocked llm_output"), "{err}");
+    let events = rt.bus.history();
+    assert!(
+        events.iter().any(|e| matches!(e, Event::RunFailed { reason, .. } if reason.contains("blocked llm_output"))),
+        "拒绝必须落成 RunFailed 事件"
+    );
+}
+
+#[test]
+fn guardrail_blocks_tool_arguments_but_run_continues() {
+    let rt = builtin(r#""layers":{"policy":{"guardrails":{"config":{"deny_tools":["clock"]}}}}"#);
+    let mut rt = rt;
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("c1", "clock", json!({}))]),
+        Message::assistant("done"),
+    ]);
+    let st = rt.run("what time").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+    let tool_msg = st.messages.iter().find(|m| m.role == Role::Tool).expect("工具结果写回历史");
+    assert!(tool_msg.content.contains("guardrail") && tool_msg.content.contains("denied"), "{}", tool_msg.content);
+}
+
+#[test]
+fn guardrail_blocks_tool_result_content_but_run_continues() {
+    let rt = builtin(
+        r#""layers":{"policy":{"guardrails":{"config":{"deny_substrings":["unix_time"],"stages":["tool_result"]}}}}"#,
+    );
+    let mut rt = rt;
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("c1", "clock", json!({}))]),
+        Message::assistant("done"),
+    ]);
+    let st = rt.run("what time").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+    let tool_msg = st.messages.iter().find(|m| m.role == Role::Tool).expect("工具结果写回历史");
+    assert!(tool_msg.content.contains("blocked by guardrail"), "{}", tool_msg.content);
 }

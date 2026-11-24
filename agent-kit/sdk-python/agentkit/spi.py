@@ -166,6 +166,18 @@ class Evaluator(ABC):
         ...
 
 
+class Guardrail(ABC):
+    """内容策略（add 槽位，经管线）：fail-closed——异常/未知 verdict 由内核按拒绝处理。
+
+    check 返回 {"verdict": "allow"} 或 {"verdict": "block", "reason": "..."}；
+    同一插件的多条策略可在实现内部自行聚合（内核负责跨插件并行）。
+    """
+
+    @abstractmethod
+    def check(self, ctx: "CallContext", stage: str, payload: dict) -> dict:
+        ...
+
+
 class MemoryStore(ABC):
     """长期记忆（replace 槽位，经管线）：错误透传——引擎自动记忆写入失败会使该 run Failed。"""
 

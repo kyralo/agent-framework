@@ -913,3 +913,52 @@ impl crate::contracts::StateStore for RemoteStateStore {
             .unwrap_or_default())
     }
 }
+
+/// Guardrail 代理（fail-closed）：插件超时/断路/返回未知 verdict 都按拒绝处理。
+pub struct RemoteGuardrail {
+    plugin: Arc<PluginConn>,
+    name: String,
+    breaker: crate::engine::circuit::CircuitBreaker,
+    timeout: Duration,
+}
+
+impl RemoteGuardrail {
+    pub fn new(plugin: Arc<PluginConn>) -> Self {
+        RemoteGuardrail {
+            name: plugin.name.clone(),
+            plugin,
+            breaker: slot_breaker("RemoteGuardrail"),
+            timeout: Duration::from_millis(2000),
+        }
+    }
+}
+
+impl crate::contracts::Guardrail for RemoteGuardrail {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn check(
+        &self,
+        ctx: &CallCtx,
+        stage: crate::contracts::GuardrailStage,
+        payload: &Value,
+    ) -> Result<crate::contracts::GuardrailVerdict> {
+        let body = json!({ "stage": stage, "payload": payload, "run_id": ctx.run_id });
+        let resp = guarded(&self.breaker, "guardrails", || {
+            self.plugin.call_timeout("guardrails", "check", &ctx.trace_id, body, self.timeout)
+        })
+        .map_err(|e| AgentError::Guardrail(format!("remote guardrail '{}' unavailable (fail-closed): {e}", self.name)))?;
+        match resp.get("verdict").and_then(Value::as_str) {
+            Some("allow") => Ok(crate::contracts::GuardrailVerdict::Allow),
+            Some("block") => {
+                let reason = resp.get("reason").and_then(Value::as_str).unwrap_or("blocked by remote guardrail");
+                Ok(crate::contracts::GuardrailVerdict::Block { reason: reason.to_string() })
+            }
+            other => Err(AgentError::Guardrail(format!(
+                "remote guardrail '{}' returned unknown verdict {other:?} (fail-closed)",
+                self.name
+            ))),
+        }
+    }
+}

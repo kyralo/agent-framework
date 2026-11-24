@@ -37,7 +37,7 @@
     <circle cx="270" cy="191" r="22" fill="#0d9488"></circle>
     <text x="270" y="198" text-anchor="middle" class="f-num">1</text>
     <text x="312" y="181" class="f-nt">能力清单 Manifest</text>
-    <text x="312" y="205" class="f-ns">profiles · limits · roles · 11 槽位 extensions · sandbox.workdir</text>
+    <text x="312" y="205" class="f-ns">profiles · limits · roles · 12 槽位 extensions · sandbox.workdir</text>
     <text x="312" y="223" class="f-ns2">模型路由（profile.llm）· 工具白名单 · fallback_to 降级链 · 状态后端</text>
   </g>
   <!-- 2 -->

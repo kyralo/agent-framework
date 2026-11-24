@@ -2,7 +2,7 @@
 //! 不依赖任何其他语言的 SDK。
 
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -288,8 +288,13 @@ fn concurrent_calls_are_multiplexed_when_both_sides_agree() {
     assert_eq!(ack["max_in_flight"], 16, "内核应回显协商出的并发上限");
     let cancelled = Arc::new(AtomicBool::new(false));
     let flag = cancelled.clone();
+    // 直接观测插件侧最大并发（墙钟阈值在 CI 负载下会假阳性；串行实现最大并发恒为 1）。
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let active_h = active.clone();
+    let max_h = max_active.clone();
     thread::spawn(move || {
-        serve_threaded(stream, flag, Arc::new(|req: &Envelope| {
+        serve_threaded(stream, flag, Arc::new(move |req: &Envelope| {
             match req.slot.as_str() {
                 "llm" => {
                     let last = req.payload["messages"].as_array().unwrap().last().unwrap().clone();
@@ -303,7 +308,10 @@ fn concurrent_calls_are_multiplexed_when_both_sides_agree() {
                     }
                 }
                 _ => {
+                    let now = active_h.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_h.fetch_max(now, Ordering::SeqCst);
                     thread::sleep(StdDuration::from_millis(200));
+                    active_h.fetch_sub(1, Ordering::SeqCst);
                     (vec![], json!({ "content": "napped", "is_error": false }))
                 }
             }
@@ -312,14 +320,13 @@ fn concurrent_calls_are_multiplexed_when_both_sides_agree() {
     server.wait_for(&["fake".to_string()], Duration::from_secs(2));
     let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
 
-    let started = Instant::now();
     let st = rt.run("go").unwrap();
-    let elapsed = started.elapsed();
     assert_eq!(st.answer.as_deref(), Some("fake saw: napped"));
     assert_eq!(st.messages.iter().filter(|m| m.role == Role::Tool).count(), 16);
     assert!(
-        elapsed < StdDuration::from_millis(1500),
-        "16 个 200ms 的调用应并发执行（接近 200ms），而不是串行的 3.2s；实际 {elapsed:?}"
+        max_active.load(Ordering::SeqCst) >= 8,
+        "16 个调用应并发到达插件（最大并发 {}），而非串行 1",
+        max_active.load(Ordering::SeqCst)
     );
 }
 
@@ -1267,4 +1274,46 @@ fn remote_state_store_rejects_oversized_checkpoints() {
     };
     let err = rt.state.save(&state).unwrap_err();
     assert!(err.to_string().contains("cap"), "{err}");
+}
+
+const GUARDRAIL_MANIFEST: &str = r#"{
+  "manifest_version": 1, "protocol_version": 1,
+  "layers": { "policy": {
+    "guardrails": { "extensions": [ { "plugin": "guard", "mode": "add", "required": true } ] }
+  } }
+}"#;
+
+#[test]
+fn remote_guardrail_blocks_input_and_allows_clean_runs() {
+    let manifest = Arc::new(Manifest::parse(GUARDRAIL_MANIFEST).unwrap());
+    let server = PipelineServer::start(manifest.clone(), "127.0.0.1:0").unwrap();
+    let hello = json!({ "protocol": 1, "plugin": "guard", "version": "0",
+        "capabilities": { "multiplex": true }, "max_in_flight": 8,
+        "implements": [ { "slot": "guardrails", "mode": "add" } ] });
+    let (mut stream, ack) = connect(server.local_addr(), hello);
+    assert_eq!(ack["accepted"][0]["slot"], "guardrails");
+    let server_thread = thread::spawn(move || {
+        while let Ok(Some(req)) = read_frame(&mut stream) {
+            if req.kind != Kind::Request { continue; }
+            if req.slot == "guardrails" && req.method == "check" {
+                let input = req.payload["payload"]["input"].as_str().unwrap_or("");
+                let verdict = if input.contains("block") {
+                    json!({ "verdict": "block", "reason": "remote policy" })
+                } else {
+                    json!({ "verdict": "allow" })
+                };
+                write_frame(&mut stream, &envelope(Kind::Response, &req.id, verdict)).unwrap();
+            }
+        }
+    });
+    server.wait_for(&["guard".to_string()], Duration::from_secs(2));
+    let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
+
+    assert_eq!(rt.run("hello").unwrap().answer.as_deref(), Some("echo: hello"));
+    let err = rt.run("please block this").unwrap_err().to_string();
+    assert!(err.contains("remote policy") && err.contains("blocked input"), "{err}");
+    drop(rt);
+    drop(server);
+    // 假插件线程阻塞在 read；连接生命周期由测试进程兜底（不 join，避免测试挂住）。
+    drop(server_thread);
 }

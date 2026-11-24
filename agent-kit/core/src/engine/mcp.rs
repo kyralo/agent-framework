@@ -18,12 +18,97 @@ use serde_json::{json, Value};
 use crate::contracts::{CallCtx, SideEffect, Tool, ToolResult, ToolSpec};
 use crate::error::{AgentError, Result};
 
-/// 一个 MCP server 连接（stdio 子进程）。
+/// 一个 MCP server 连接：stdio 子进程或 Streamable HTTP。
 ///
-/// 多路复用：专门的读线程按 JSON-RPC id 分发响应，`send` 只短暂持写锁并等待
-/// 自己的通道——多个工具调用可同时在途（旧实现 `Mutex<McpConnection>` 把整次
-/// 往返串行化，吞吐恒为 1）。服务端是否真正并发由其自身决定，但客户端不再成为瓶颈。
+/// 多路复用（stdio）：专门的读线程按 JSON-RPC id 分发响应，`send` 只短暂持写锁并等待
+/// 自己的通道——多个工具调用可同时在途。HTTP 传输天然并发（每请求一条连接）。
 pub struct McpConnection {
+    inner: Transport,
+}
+
+enum Transport {
+    Stdio(StdioConnection),
+    Http(crate::engine::mcp_http::HttpConn),
+}
+
+impl McpConnection {
+    /// 按 config 选择传输（`url` → HTTP，否则启动 `command` 子进程）并完成握手。
+    pub fn start(config: &McpConfig) -> Result<Self> {
+        let inner = if let Some(url) = &config.url {
+            Transport::Http(crate::engine::mcp_http::HttpConn::new(
+                url,
+                &config.headers,
+                config.bearer_token_env.as_deref(),
+                config.ca_pem.clone(),
+                Duration::from_millis(config.timeout_ms.max(1)),
+            )?)
+        } else {
+            Transport::Stdio(StdioConnection::start(config)?)
+        };
+        let conn = McpConnection { inner };
+        conn.handshake(config)?;
+        Ok(conn)
+    }
+
+    fn send_with_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        match &self.inner {
+            Transport::Stdio(c) => c.send_with_timeout(method, params, timeout),
+            Transport::Http(c) => c.send_with_timeout(method, params, timeout),
+        }
+    }
+
+    fn notify(&self, method: &str, params: Value) -> Result<()> {
+        match &self.inner {
+            Transport::Stdio(c) => {
+                c.write_raw(&json!({"jsonrpc":"2.0","method":method,"params":params}).to_string())
+            }
+            Transport::Http(c) => c.notify(method, params),
+        }
+    }
+
+    fn handshake(&self, config: &McpConfig) -> Result<()> {
+        self.send_with_timeout(
+            "initialize",
+            json!({
+                "protocolVersion": config.protocol_version(),
+                "capabilities": {},
+                "clientInfo": { "name": "agent-kit", "version": env!("CARGO_PKG_VERSION") }
+            }),
+            Duration::from_secs(30),
+        )?;
+        self.notify("notifications/initialized", json!({}))?;
+        Ok(())
+    }
+
+    /// 发现工具：返回 MCP server 提供的工具列表。
+    pub fn list_tools(&self) -> Result<Vec<Value>> {
+        let result = self.send_with_timeout("tools/list", json!({}), Duration::from_secs(30))?;
+        Ok(result
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// 调用工具。
+    pub fn call_tool(&self, name: &str, arguments: &Value, timeout_ms: u64) -> Result<Value> {
+        self.send_with_timeout(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+            Duration::from_millis(timeout_ms.max(1)),
+        )
+    }
+
+    /// stdio 模式：礼貌 shutdown 后强杀；HTTP 模式无持久连接可关。
+    pub fn shutdown(&self) {
+        if let Transport::Stdio(c) = &self.inner {
+            c.shutdown();
+        }
+    }
+}
+
+/// stdio 子进程传输。
+struct StdioConnection {
     child: Mutex<Child>,
     writer: Mutex<std::process::ChildStdin>,
     pending: PendingMap,
@@ -31,9 +116,8 @@ pub struct McpConnection {
     reader: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
-impl McpConnection {
-    /// 启动 MCP server 子进程并完成握手。
-    pub fn start(config: &McpConfig) -> Result<Self> {
+impl StdioConnection {
+    fn start(config: &McpConfig) -> Result<Self> {
         let command = &config.command;
         let args = &config.args;
         let mut child = Command::new(command)
@@ -103,15 +187,13 @@ impl McpConnection {
             }
         });
 
-        let conn = McpConnection {
+        Ok(StdioConnection {
             child: Mutex::new(child),
             writer: Mutex::new(writer),
             pending,
             seq: AtomicU64::new(0),
             reader: Mutex::new(Some(reader)),
-        };
-        conn.handshake()?;
-        Ok(conn)
+        })
     }
 
     fn write_raw(&self, line: &str) -> Result<()> {
@@ -120,10 +202,6 @@ impl McpConnection {
             .write_all(line.as_bytes())
             .and_then(|_| writer.write_all(b"\n"))
             .map_err(|e| AgentError::Pipeline(format!("MCP write failed: {e}")))
-    }
-
-    fn send(&self, method: &str, params: Value) -> Result<Value> {
-        self.send_with_timeout(method, params, Duration::from_secs(30))
     }
 
     fn send_with_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
@@ -153,36 +231,10 @@ impl McpConnection {
         }
     }
 
-    fn handshake(&self) -> Result<()> {
-        self.send("initialize", json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": { "name": "agent-kit", "version": env!("CARGO_PKG_VERSION") }
-        }))?;
-        self.write_raw(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string())?;
-        Ok(())
-    }
+}
 
-    /// 发现工具：返回 MCP server 提供的工具列表。
-    pub fn list_tools(&self) -> Result<Vec<Value>> {
-        let result = self.send("tools/list", json!({}))?;
-        Ok(result
-            .get("tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    /// 调用工具。
-    pub fn call_tool(&self, name: &str, arguments: &Value, timeout_ms: u64) -> Result<Value> {
-        self.send_with_timeout(
-            "tools/call",
-            json!({ "name": name, "arguments": arguments }),
-            Duration::from_millis(timeout_ms.max(1)),
-        )
-    }
-
-    pub fn shutdown(&self) {
+impl StdioConnection {
+    fn shutdown(&self) {
         let _ = self.write_raw(&json!({"jsonrpc":"2.0","method":"shutdown"}).to_string());
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
@@ -191,7 +243,7 @@ impl McpConnection {
     }
 }
 
-impl Drop for McpConnection {
+impl Drop for StdioConnection {
     fn drop(&mut self) {
         // 协议礼貌：先发 shutdown 请求（server 可清理副作用），再强杀兜底。
         let _ = self.write_raw(&json!({"jsonrpc":"2.0","method":"shutdown"}).to_string());
@@ -268,18 +320,60 @@ impl Tool for McpTool {
     }
 }
 
-/// 清单 `tools.buildin = "mcp"` 的 config 形状。
+/// 清单 `tools.builtin = "mcp"` 的 config 形状。
 pub struct McpConfig {
+    /// stdio 模式：server 命令（HTTP 模式下为空）。
     pub command: String,
     pub args: Vec<String>,
     /// 传给 MCP server 进程的环境变量（GitHub/Slack 等 server 靠 env 传 token）。
     pub env: std::collections::BTreeMap<String, String>,
+    /// HTTP 模式：MCP Streamable HTTP endpoint（与 command 二选一）。
+    pub url: Option<String>,
+    /// HTTP 自定义头（Authorization 等；禁止 CRLF/传输层保留头）。
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// 从该环境变量读取 Bearer token（推荐；避免把 token 写进清单）。
+    pub bearer_token_env: Option<String>,
+    /// 企业私有 CA / MITM 根证书（PEM 文本内容，不是路径）。
+    pub ca_pem: Option<String>,
+    /// 显式协议版本；缺省 stdio=2024-11-05，HTTP=2025-03-26。
+    pub protocol_version: Option<String>,
     /// 未在 `side_effects` 中列出的工具使用的副作用等级（默认 write——MCP server
     /// 可能修改外部状态，默认按写类走审批比默认放行安全）。
     pub default_side_effect: SideEffect,
     pub side_effects: std::collections::BTreeMap<String, SideEffect>,
     /// 工具调用超时（ToolSpec 与内核 invoke 包装共用）。
     pub timeout_ms: u64,
+}
+
+impl std::fmt::Debug for McpConfig {
+    /// 手写 Debug：headers/env 可能含 token，ca_pem 可能很长——日志只显示非敏感摘要。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpConfig")
+            .field("command", &self.command)
+            .field("url", &self.label())
+            .field("args", &self.args)
+            .field("default_side_effect", &self.default_side_effect)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl McpConfig {
+    pub fn protocol_version(&self) -> &str {
+        self.protocol_version.as_deref().unwrap_or(if self.url.is_some() {
+            "2025-03-26"
+        } else {
+            "2024-11-05"
+        })
+    }
+
+    pub fn label(&self) -> String {
+        // 日志只显示 origin+path，丢掉 query（可能含 token）。
+        self.url
+            .as_deref()
+            .map(|u| u.split('?').next().unwrap_or(u).to_string())
+            .unwrap_or_else(|| self.command.clone())
+    }
 }
 
 fn parse_side_effect(name: &str) -> Result<SideEffect> {
@@ -299,8 +393,21 @@ impl McpConfig {
             .get("command")
             .and_then(Value::as_str)
             .filter(|c| !c.trim().is_empty())
-            .ok_or_else(|| AgentError::Manifest("tools.mcp: config.command is required".to_string()))?
+            .unwrap_or("")
             .to_string();
+        let url = v
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|u| !u.trim().is_empty())
+            .map(str::to_string);
+        match (command.is_empty(), url.is_some()) {
+            (true, true) | (false, false) => {}
+            _ => {
+                return Err(AgentError::Manifest(
+                    "tools.mcp: exactly one of config.command (stdio) or config.url (HTTP) is required".to_string(),
+                ))
+            }
+        }
         let args = v
             .get("args")
             .and_then(Value::as_array)
@@ -328,8 +435,59 @@ impl McpConfig {
                 env.insert(k.clone(), val.to_string());
             }
         }
+        let mut headers = std::collections::BTreeMap::new();
+        if let Some(map) = v.get("headers").and_then(Value::as_object) {
+            for (k, val) in map {
+                let val = val
+                    .as_str()
+                    .ok_or_else(|| AgentError::Manifest(format!("tools.mcp: headers.{k} must be a string")))?;
+                headers.insert(k.clone(), val.to_string());
+            }
+        }
+        let bearer_token_env = v
+            .get("bearer_token_env")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let ca_pem = v.get("ca_pem").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string);
+        let protocol_version = v
+            .get("protocol_version")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
         let timeout_ms = v.get("timeout_ms").and_then(Value::as_u64).unwrap_or(30_000);
-        Ok(McpConfig { command, args, env, default_side_effect, side_effects, timeout_ms })
+        if let Some(u) = &url {
+            let ep = crate::engine::mcp_http::HttpEndpoint::parse(u).map_err(AgentError::Manifest)?;
+            if !ep.is_loopback() {
+                if !ep.tls {
+                    return Err(AgentError::Manifest(
+                        "tools.mcp: non-loopback MCP servers require https:// (tokens must not traverse plaintext)".to_string(),
+                    ));
+                }
+                let has_auth = bearer_token_env.is_some()
+                    || headers
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && !v.trim().is_empty());
+                if !has_auth {
+                    return Err(AgentError::Manifest(
+                        "tools.mcp: non-loopback MCP servers require bearer_token_env or an Authorization header".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(McpConfig {
+            command,
+            args,
+            env,
+            url,
+            headers,
+            bearer_token_env,
+            ca_pem,
+            protocol_version,
+            default_side_effect,
+            side_effects,
+            timeout_ms,
+        })
     }
 }
 
@@ -350,7 +508,7 @@ pub fn register_mcp_tools(
     }
     crate::elog!(
         "[mcp] registered {count} tool(s) from '{}' (default side_effect={:?})",
-        config.command, config.default_side_effect
+        config.label(), config.default_side_effect
     );
     Ok(count)
 }
@@ -410,5 +568,31 @@ mod config_tests {
         assert!(McpConfig::from_value(&json!({ "args": [] })).is_err());
         assert!(McpConfig::from_value(&json!({ "command": "x", "default_side_effect": "nope" })).is_err());
         assert!(McpConfig::from_value(&json!({ "command": "x", "side_effects": { "t": "nope" } })).is_err());
+        assert!(McpConfig::from_value(&json!({ "command": "x", "url": "https://example.com/mcp" })).is_err());
+    }
+
+    #[test]
+    fn http_config_enforces_tls_and_token_for_non_loopback() {
+        let insecure = McpConfig::from_value(&json!({
+            "url": "http://mcp.example.com/mcp", "bearer_token_env": "MCP_TOKEN"
+        })).unwrap_err().to_string();
+        assert!(insecure.contains("require https://"), "{insecure}");
+
+        let no_auth = McpConfig::from_value(&json!({
+            "url": "https://mcp.example.com/mcp"
+        })).unwrap_err().to_string();
+        assert!(no_auth.contains("bearer_token_env or an Authorization"), "{no_auth}");
+
+        let ok = McpConfig::from_value(&json!({
+            "url": "https://mcp.example.com/mcp", "bearer_token_env": "MCP_TOKEN"
+        })).unwrap();
+        assert_eq!(ok.protocol_version(), "2025-03-26");
+
+        let local = McpConfig::from_value(&json!({ "url": "http://127.0.0.1:3000/mcp" })).unwrap();
+        assert_eq!(local.protocol_version(), "2025-03-26");
+        assert_eq!(local.label(), "http://127.0.0.1:3000/mcp");
+
+        let stdio = McpConfig::from_value(&json!({ "command": "x" })).unwrap();
+        assert_eq!(stdio.protocol_version(), "2024-11-05");
     }
 }

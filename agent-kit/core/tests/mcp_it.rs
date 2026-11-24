@@ -165,3 +165,95 @@ fn concurrent_tool_calls_are_multiplexed() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// 最小 HTTP/1.1 假 MCP server：每个请求一条连接（与客户端一致）。
+fn serve_http_mcp(listener: std::net::TcpListener, requests: Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    for _ in 0..4 {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let (head, body) = loop {
+            let n = s.read(&mut chunk).unwrap();
+            assert!(n > 0, "client closed before request");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + len {
+                    break (head, String::from_utf8_lossy(&buf[pos + 4..pos + 4 + len]).to_string());
+                }
+            }
+        };
+        requests.lock().unwrap().push(format!("{head}\n{body}"));
+        let req: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let method = req["method"].as_str().unwrap_or("");
+        if method == "notifications/initialized" {
+            s.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            continue;
+        }
+        let id = req["id"].as_u64().unwrap();
+        let (result, session) = match method {
+            "initialize" => (
+                json!({"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"http-fake","version":"0"}}),
+                "Mcp-Session-Id: sess-http-1\r\n",
+            ),
+            "tools/list" => (
+                json!({"tools":[{"name":"http_search","description":"search","inputSchema":{"type":"object"}}]}),
+                "",
+            ),
+            "tools/call" => (
+                json!({"content":[{"type":"text","text":format!("http-called:{}", req["params"]["name"].as_str().unwrap_or(""))}],"isError":false}),
+                "",
+            ),
+            other => panic!("unexpected method {other}"),
+        };
+        let body = json!({"jsonrpc":"2.0","id":id,"result":result}).to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{session}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(resp.as_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn mcp_http_builtin_discovers_and_calls_tools_with_session() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = {
+        let requests = requests.clone();
+        std::thread::spawn(move || serve_http_mcp(listener, requests))
+    };
+
+    let manifest_json = json!({
+        "manifest_version": 1,
+        "protocol_version": 1,
+        "layers": { "capability": { "tools": {
+            "builtin": "mcp",
+            "config": { "url": format!("http://127.0.0.1:{port}/mcp") }
+        } } }
+    });
+    let manifest = Manifest::parse(&manifest_json.to_string()).unwrap();
+    manifest.validate().unwrap();
+    let rt = Runtime::build(&manifest, None, Arc::new(CliFrontend)).unwrap();
+
+    let tool = rt.tools.get("http_search").expect("HTTP MCP tool registered");
+    let ctx = CallCtx { session_id: "s".into(), run_id: "r".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
+    let out = tool.invoke(&ctx, &json!({})).unwrap();
+    assert!(out.content.contains("http-called:http_search"), "{}", out.content);
+    drop(rt);
+    server.join().unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 4, "initialize / initialized / tools.list / tools.call");
+    assert!(requests[0].contains("\"protocolVersion\":\"2025-03-26\""), "{}", requests[0]);
+    let list = requests.iter().find(|r| r.contains("tools/list")).expect("tools/list 请求");
+    assert!(list.contains("Mcp-Session-Id: sess-http-1"), "会话 id 必须回传: {list}");
+    assert!(list.contains("MCP-Protocol-Version: 2025-03-26"), "协商版本必须回传: {list}");
+}
