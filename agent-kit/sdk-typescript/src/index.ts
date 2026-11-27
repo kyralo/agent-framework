@@ -6,7 +6,8 @@ export {
   failureEnvelope, cancelEnvelope, eventEnvelope, VERSION, MAX_FRAME,
 } from "./protocol";
 export {
-  Role, SideEffect, ToolCall, Message, ToolSpec, ToolResult, LlmRequest, LlmResponse,
+  Role, SideEffect, ToolCall, ToolCallDelta, Message, ContentPart, ToolSpec, ToolResult, LlmRequest, LlmResponse,
+  ModelParams, ResponseFormat, Usage,
   CallContext, CallCancelledError,
   assistant, assistantToolCalls, toolResultMessage, parseMessage, parseLlmRequest,
   normalizeSpec, toolOk, toolError,

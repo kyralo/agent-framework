@@ -66,7 +66,7 @@
     <text x="80" y="454" class="f-ns">run · resume · status</text>
     <text x="80" y="474" class="f-ns">list_runs · scratch_*</text>
     <text x="80" y="494" class="f-ns">shutdown</text>
-    <text x="80" y="514" class="f-ns2">口令 + TLS · 串行受理</text>
+    <text x="80" y="514" class="f-ns2">口令 + TLS · 并发受理</text>
   </g>
   <text x="60" y="570" class="f-ns2">SDK 拉起基座 · 控制连接跟随入口生命周期</text>
 
@@ -156,9 +156,9 @@
   </g>
   <g filter="url(#fig-mod-shadow)">
     <rect x="1060" y="420" width="280" height="80" rx="10" fill="#f8fafc" stroke="#334155" stroke-width="1.8"></rect>
-    <text x="1080" y="448" class="f-nt">TLS 插件连接（串行）</text>
+    <text x="1080" y="448" class="f-nt">TLS 插件连接（多路复用）</text>
     <text x="1080" y="470" class="f-ns">无读端克隆 · multiplex 降级为 1</text>
-    <text x="1080" y="488" class="f-ns2">超时关闭连接 · 需重连</text>
+    <text x="1080" y="488" class="f-ns2">心跳保活 · 断线重连</text>
   </g>
   <text x="1060" y="540" class="f-ns2">12 槽位方法经插件管线调用</text>
 

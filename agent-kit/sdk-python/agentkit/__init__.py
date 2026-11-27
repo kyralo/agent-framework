@@ -8,8 +8,8 @@
 """
 
 from .entry import AgentException, AgentKit, ControlClient, RunResult
-from .models import (CallCancelled, CallContext, LlmRequest, LlmResponse, Message,
-                     Role, ToolCall, ToolResult, ToolSpec)
+from .models import (CallCancelled, CallContext, ContentPart, LlmRequest, LlmResponse, Message,
+                     ModelParams, ResponseFormat, Role, ToolCall, ToolCallDelta, ToolResult, ToolSpec, Usage)
 from .protocol import Envelope, ErrorBody, Kind
 from .runtime import PluginRuntime
 from .spi import DeltaEmitter, Guardrail, LlmProvider, Tool
@@ -17,8 +17,8 @@ from .adapters import AnthropicAdapter, GeminiAdapter, OpenAIAdapter
 
 __all__ = [
     "AgentException", "AgentKit", "ControlClient", "RunResult",
-    "CallCancelled", "CallContext", "LlmRequest", "LlmResponse", "Message",
-    "Role", "ToolCall", "ToolResult", "ToolSpec",
+    "CallCancelled", "CallContext", "ContentPart", "LlmRequest", "LlmResponse", "Message",
+    "ModelParams", "ResponseFormat", "Role", "ToolCall", "ToolCallDelta", "ToolResult", "ToolSpec", "Usage",
     "Envelope", "ErrorBody", "Kind",
     "PluginRuntime", "DeltaEmitter", "Guardrail", "LlmProvider", "Tool",
     "OpenAIAdapter", "AnthropicAdapter", "GeminiAdapter",

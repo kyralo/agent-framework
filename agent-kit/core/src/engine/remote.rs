@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::contracts::{CallCtx, LlmProvider, LlmRequest, LlmResponse, Message, Tool, ToolResult, ToolSpec};
+use crate::contracts::{CallCtx, LlmDelta, LlmProvider, LlmRequest, LlmResponse, Message, ModelParams, ResponseFormat, Tool, ToolCallDelta, ToolResult, ToolSpec};
 use crate::engine::transport::PluginConn;
 use crate::error::{AgentError, Result};
 
@@ -16,8 +16,8 @@ use crate::error::{AgentError, Result};
 /// 内核缓存上一次发出的消息快照，当前历史仍是它的追加式延伸时只发新增部分，
 /// 插件侧缓存重建全量；前缀不再匹配（上下文被压缩改写、换运行等）或插件
 /// 回 `history_miss` 时，回退为一次全量发送并开启新的基准线。
-/// 流式增量出口(可缺省):插件每发一个 llm.delta 就回调一次。
-type DeltaSink<'a> = Option<&'a mut dyn FnMut(&str) -> Result<()>>;
+/// 流式增量出口(可缺省):插件每发一个 llm.delta 就回调一次（文本/推理/工具调用分片）。
+type DeltaSink<'a> = Option<&'a mut dyn FnMut(LlmDelta) -> Result<()>>;
 
 pub struct RemoteLlm {
     plugin: Arc<PluginConn>,
@@ -146,7 +146,15 @@ impl RemoteLlm {
     /// 组装请求 payload。增量时 `messages` 只含新增后缀，并带 `history_base`；
     /// 定义性全量发送同样带 `history_base`（count == messages.len()），插件据此建缓存。
     fn build_payload(&self, run_id: &str, req: &LlmRequest) -> Value {
-        let mut payload = json!({ "messages": req.messages, "tools": req.tools });
+        let mut payload = json!({
+            "messages": req.messages,
+            "tools": req.tools,
+            // 状态栏是独立协议字段：不进 messages（不破坏增量前缀/KV Cache），
+            // 由插件侧决定放到 system 尾部还是独立块。
+            "status_bar": req.status_bar,
+            "params": req.params,
+            "response_format": req.response_format,
+        });
         if !self.plugin.capabilities.incremental_history {
             return payload;
         }
@@ -186,6 +194,21 @@ impl LlmProvider for RemoteLlm {
     }
 
     fn complete_stream(&self, ctx: &CallCtx, req: &LlmRequest, on_delta: &mut dyn FnMut(&str) -> Result<()>) -> Result<LlmResponse> {
+        let mut sink = |delta: LlmDelta| -> Result<()> {
+            if let LlmDelta::Text(text) = delta {
+                on_delta(&text)?;
+            }
+            Ok(())
+        };
+        self.call_remote(ctx, req, Some(&mut sink))
+    }
+
+    fn complete_stream_events(
+        &self,
+        ctx: &CallCtx,
+        req: &LlmRequest,
+        on_delta: &mut dyn FnMut(LlmDelta) -> Result<()>,
+    ) -> Result<LlmResponse> {
         self.call_remote(ctx, req, Some(on_delta))
     }
 }
@@ -211,7 +234,7 @@ impl RemoteLlm {
                         Ok(resp) => {
                             if let Some(sink) = &mut on_delta {
                                 if !resp.message.content.is_empty() {
-                                    sink(&resp.message.content)?;
+                                    sink(LlmDelta::Text(resp.message.content.clone()))?;
                                 }
                             }
                             return Ok(resp);
@@ -227,6 +250,9 @@ impl RemoteLlm {
                 let full = json!({
                     "messages": req.messages,
                     "tools": req.tools,
+                    "status_bar": req.status_bar,
+                    "params": req.params,
+                    "response_format": req.response_format,
                     "history_base": { "id": self.remember_full(&ctx.run_id, req), "count": req.messages.len(), "defining": true },
                 });
                 self.execute(ctx, req, full, &mut on_delta)?
@@ -259,8 +285,17 @@ impl RemoteLlm {
             let result = match on_delta {
                 Some(sink) => {
                     let mut on_payload = |v: &Value| -> Result<()> {
+                        if let Some(tc) = v.get("tool_call") {
+                            let delta: ToolCallDelta = serde_json::from_value(tc.clone())?;
+                            return sink(LlmDelta::ToolCall(delta));
+                        }
+                        if let Some(reasoning) = v.get("reasoning").and_then(Value::as_str) {
+                            if !reasoning.is_empty() {
+                                return sink(LlmDelta::Reasoning(reasoning.to_string()));
+                            }
+                        }
                         let text = v.get("text").and_then(Value::as_str).unwrap_or("");
-                        if !text.is_empty() { sink(text)?; }
+                        if !text.is_empty() { sink(LlmDelta::Text(text.to_string()))?; }
                         Ok(())
                     };
                     self.plugin.call_streaming("llm", "complete", &ctx.trace_id, p, self.timeout, &mut on_payload)
@@ -400,6 +435,16 @@ impl RemoteHook {
                 out.status_bar = parsed;
             }
         }
+        if let Some(params) = v.get("params") {
+            if let Ok(parsed) = serde_json::from_value::<Option<ModelParams>>(params.clone()) {
+                out.params = parsed;
+            }
+        }
+        if let Some(format) = v.get("response_format") {
+            if let Ok(parsed) = serde_json::from_value::<Option<ResponseFormat>>(format.clone()) {
+                out.response_format = parsed;
+            }
+        }
         out
     }
 }
@@ -433,14 +478,16 @@ impl crate::contracts::Hook for RemoteHook {
     fn before_llm(&self, ctx: &crate::contracts::CallCtx, req: &LlmRequest) -> Result<Option<LlmRequest>> {
         let payload = json!({ "event": "llm", "phase": "before",
             "run_id": ctx.run_id,
-            "messages": req.messages, "tools": req.tools });
+            "messages": req.messages, "tools": req.tools,
+            "params": req.params, "response_format": req.response_format });
         match guarded(&self.breaker, "hooks", || self.plugin.call_timeout("hooks", "on_llm", &ctx.trace_id, payload, self.timeout)) {
             Ok(v) => {
                 if v.get("intercept").is_some() {
                     return Err(AgentError::Tool(v.get("intercept").and_then(Value::as_str).unwrap_or("intercepted").to_string()));
                 }
                 // hook 可返回改写后的请求(任一请求字段即视为改写,按字段合并)
-                if v.get("messages").is_some() || v.get("tools").is_some() || v.get("status_bar").is_some() {
+                if v.get("messages").is_some() || v.get("tools").is_some() || v.get("status_bar").is_some()
+                    || v.get("params").is_some() || v.get("response_format").is_some() {
                     return Ok(Some(Self::merge_rewrite(&v, req)));
                 }
                 Ok(None)
@@ -497,6 +544,7 @@ impl crate::contracts::Hook for RemoteHook {
         let payload = json!({
             "event": "context", "phase": "before", "run_id": ctx.run_id,
             "messages": req.messages, "tools": req.tools, "status_bar": req.status_bar,
+            "params": req.params, "response_format": req.response_format,
         });
         match guarded(&self.breaker, "hooks", || self.plugin.call_timeout("hooks", "on_context", &ctx.trace_id, payload, self.timeout)) {
             Ok(v) => {
@@ -505,7 +553,8 @@ impl crate::contracts::Hook for RemoteHook {
                         v.get("intercept").and_then(Value::as_str).unwrap_or("intercepted by hook").to_string(),
                     ));
                 }
-                if v.get("messages").is_some() || v.get("tools").is_some() || v.get("status_bar").is_some() {
+                if v.get("messages").is_some() || v.get("tools").is_some() || v.get("status_bar").is_some()
+                    || v.get("params").is_some() || v.get("response_format").is_some() {
                     *req = Self::merge_rewrite(&v, req);
                 }
                 Ok(())

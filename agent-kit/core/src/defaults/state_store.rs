@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 
-use crate::contracts::{Message, RunState, StateStore};
+use crate::contracts::{Message, RunState, SessionSnapshot, StateStore};
 use crate::error::{AgentError, Result};
 
 /// 进程内，只保留每个运行的最新检查点。重启即丢失。
@@ -15,6 +15,7 @@ use crate::error::{AgentError, Result};
 pub struct InMemoryStateStore {
     runs: Mutex<BTreeMap<String, RunState>>,
     scratch: Mutex<BTreeMap<String, BTreeMap<String, Value>>>,
+    sessions: Mutex<BTreeMap<String, SessionSnapshot>>,
 }
 
 impl InMemoryStateStore {
@@ -27,7 +28,16 @@ fn poisoned() -> AgentError {
     AgentError::Storage("store poisoned".to_string())
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 impl StateStore for InMemoryStateStore {
+    fn supports_sessions(&self) -> bool { true }
+
     fn save_run(&self, state: &RunState) -> Result<()> {
         self.runs.lock().map_err(|_| poisoned())?.insert(state.run_id.clone(), state.clone());
         Ok(())
@@ -44,6 +54,20 @@ impl StateStore for InMemoryStateStore {
 
     fn load_scratch(&self, session_id: &str) -> Result<BTreeMap<String, Value>> {
         Ok(self.scratch.lock().map_err(|_| poisoned())?.get(session_id).cloned().unwrap_or_default())
+    }
+
+    fn load_session(&self, session_id: &str) -> Result<Option<SessionSnapshot>> {
+        Ok(self.sessions.lock().map_err(|_| poisoned())?.get(session_id).cloned())
+    }
+
+    fn save_session(&self, session: &SessionSnapshot) -> Result<()> {
+        let mut sessions = self.sessions.lock().map_err(|_| poisoned())?;
+        let version = sessions.get(&session.session_id).map(|s| s.version).unwrap_or(0) + 1;
+        let mut snap = session.clone();
+        snap.version = version;
+        snap.updated_at_ms = now_ms();
+        sessions.insert(session.session_id.clone(), snap);
+        Ok(())
     }
 }
 
@@ -132,6 +156,14 @@ impl FileStateStore {
             .collect();
         self.dir.join("scratch").join(format!("{safe}.json"))
     }
+
+    fn session_path(&self, session_id: &str) -> PathBuf {
+        let safe: String = session_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        self.dir.join("sessions").join(format!("{safe}.json"))
+    }
 }
 
 /// 状态行的线上形状：除消息外的全部字段 + 消息引用（`run_id#下标` 列表）。
@@ -148,6 +180,8 @@ fn message_id(run_id: &str, index: usize) -> String {
 }
 
 impl StateStore for FileStateStore {
+    fn supports_sessions(&self) -> bool { true }
+
     fn save_run(&self, state: &RunState) -> Result<()> {
         fs::create_dir_all(&self.dir).map_err(|e| AgentError::Storage(format!("cannot create {}: {e}", self.dir.display())))?;
 
@@ -309,6 +343,33 @@ impl StateStore for FileStateStore {
         };
         Ok(serde_json::from_str(&text)?)
     }
+
+    fn load_session(&self, session_id: &str) -> Result<Option<SessionSnapshot>> {
+        let path = self.session_path(session_id);
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_str(&text)?))
+    }
+
+    fn save_session(&self, session: &SessionSnapshot) -> Result<()> {
+        let path = self.session_path(&session.session_id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| AgentError::Storage(format!("cannot create {}: {e}", parent.display())))?;
+        }
+        let previous = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<SessionSnapshot>(&t).ok());
+        let mut snap = session.clone();
+        snap.version = previous.map(|p| p.version).unwrap_or(0) + 1;
+        snap.updated_at_ms = now_ms();
+        let text = serde_json::to_string(&snap)?;
+        // 临时文件 + rename：并发读不会读到半截 JSON。
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, text).map_err(|e| AgentError::Storage(format!("cannot write {}: {e}", tmp.display())))?;
+        fs::rename(&tmp, &path)
+            .map_err(|e| AgentError::Storage(format!("cannot rename {}: {e}", path.display())))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -337,7 +398,11 @@ mod tests {
             roles: vec![],
             todos: vec![],
             revisions: 0,
+            output_retries: 0,
+            used_tokens: 0,
+            used_cost_micros: 0,
             started_at_ms: 0,
+            continue_session: false,
             state_version: crate::contracts::RUN_STATE_VERSION,
             failure: None,
         }
@@ -349,6 +414,38 @@ mod tests {
         s.save_run(&state("r-1", 1)).unwrap();
         assert_eq!(s.load_run("r-1").unwrap().unwrap().steps, 1);
         assert!(s.load_run("r-2").unwrap().is_none());
+    }
+
+    #[test]
+    fn session_snapshot_roundtrips_with_version_increments() {
+        let snap = |msgs: Vec<Message>| SessionSnapshot {
+            session_id: "s-1".into(),
+            messages: msgs,
+            version: 0,
+            updated_at_ms: 0,
+        };
+        let s = InMemoryStateStore::new();
+        s.save_session(&snap(vec![Message::user("one")])).unwrap();
+        let first = s.load_session("s-1").unwrap().unwrap();
+        assert_eq!(first.version, 1);
+        assert_eq!(first.messages[0].content, "one");
+
+        s.save_session(&snap(vec![Message::user("one"), Message::assistant("two")])).unwrap();
+        let second = s.load_session("s-1").unwrap().unwrap();
+        assert_eq!(second.version, 2);
+        assert_eq!(second.messages.len(), 2);
+        assert!(second.updated_at_ms > 0);
+
+        // 文件后端重启后仍可读。
+        let dir = std::env::temp_dir().join(format!("agent-kit-test-session-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = FileStateStore::new(&dir);
+        file.save_session(&snap(vec![Message::user("persisted")])).unwrap();
+        let reopened = FileStateStore::new(&dir);
+        let loaded = reopened.load_session("s-1").unwrap().unwrap();
+        assert_eq!(loaded.messages[0].content, "persisted");
+        assert_eq!(loaded.version, 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

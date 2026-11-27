@@ -26,7 +26,7 @@
 | 独立 TLS I/O driver（非阻塞 rustls + 明文 channel） | 6 个并发 250ms 请求 **252ms** 完成（串行基线 1.5s） |
 | 复现 | `cargo test --all-features --features test-tls --test tls_multiplex_spike -- --nocapture` |
 
-仅证明“TLS 下拆出专用读/写驱动”方案可行；`PluginConn` 集成、跨平台 poll（mio/WSAPoll）、心跳/重连仍在路线图。当前生产 TLS 插件连接仍是串行。
+该 driver 已生产化接入 `PluginConn`（Unix）：TLS 插件连接可多路复用，`tls_it` 覆盖双在途重叠；跨平台 poll（mio/WSAPoll）仍是后续项，非 Unix TLS 退回串行；心跳/重连已落地（见协议参考 / `AGENT_KIT_HEARTBEAT_MS`）。
 
 ## 与同类框架量级对比
 

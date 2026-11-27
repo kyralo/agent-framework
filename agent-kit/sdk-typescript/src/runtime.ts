@@ -11,7 +11,7 @@ import * as tlsLib from "tls";
 import { CallContext, Message, parseLlmRequest } from "./model";
 import {
   Envelope, encodeFrame, eventEnvelope, failureEnvelope,
-  FrameReader, helloEnvelope, responseEnvelope,
+  FrameReader, helloEnvelope, pongEnvelope, responseEnvelope,
 } from "./protocol";
 import { completeWith, supportsStreaming, Tool, LlmProvider } from "./spi";
 
@@ -123,6 +123,10 @@ export class PluginRuntime {
   /** 唯一的数据入口：一个 reader 贯穿握手与服务，帧要么交给等待者要么进队列。 */
   private wireSocket(): void {
     const sock = this.sock!;
+    // 重连：丢弃上一条连接残留的半帧/队列与 closed 标记。
+    this.reader = new FrameReader();
+    this.incoming.length = 0;
+    this.closed = false;
     sock.on("data", (chunk: Buffer) => {
       let frames: Envelope[];
       try {
@@ -136,7 +140,7 @@ export class PluginRuntime {
         if (waiter) {
           waiter(env);
         } else if (this.serving) {
-          this.onFrame(env);
+          this.onFrame(env, sock);
         } else {
           this.incoming.push(env);
         }
@@ -168,8 +172,8 @@ export class PluginRuntime {
     });
   }
 
-  private write(env: Envelope): Promise<void> {
-    const sock = this.sock;
+  private write(env: Envelope, target?: net.Socket): Promise<void> {
+    const sock = target ?? this.sock;
     this.writeChain = this.writeChain.then(
       () =>
         new Promise<void>((resolve) => {
@@ -216,6 +220,7 @@ export class PluginRuntime {
         cancel: true,
         streaming: this.llm !== undefined && supportsStreaming(this.llm),
         incremental_history: true,
+        heartbeat: true,
       },
       max_in_flight: this.maxInFlight,
       implements: implementsArr,
@@ -261,27 +266,30 @@ export class PluginRuntime {
     });
   }
 
-  private onFrame(env: Envelope): void {
+  private onFrame(env: Envelope, sock?: net.Socket): void {
     if (env.kind === "request") {
-      void this.handle(env).catch(() => undefined);
+      // 请求与它所属的连接绑定：重连后旧请求的响应只写旧 socket（已销毁则丢弃）。
+      void this.handle(env, sock).catch(() => undefined);
     } else if (env.kind === "cancel") {
       this.active.get(env.id)?.markCancelled();
+    } else if (env.kind === "ping") {
+      void this.write(pongEnvelope(env.id), sock).catch(() => undefined);
     }
   }
 
-  private async handle(env: Envelope): Promise<void> {
+  private async handle(env: Envelope, sock?: net.Socket): Promise<void> {
     const payload = (env.payload ?? {}) as any;
     const ctx = new CallContext(env.trace_id, payload.run_id ?? "", payload.idempotency_key ?? "", payload.roles ?? []);
     this.active.set(env.id, ctx);
     let reply: Envelope;
     try {
-      reply = await this.dispatch(env, ctx);
+      reply = await this.dispatch(env, ctx, sock);
     } catch (e) {
       reply = failureEnvelope(env.id, env.trace_id, "plugin_error", String(e));
     } finally {
       this.active.delete(env.id);
     }
-    await this.write(reply);
+    await this.write(reply, sock);
   }
 
   /**
@@ -309,10 +317,17 @@ export class PluginRuntime {
     while (this.historyCache.size > 8) {
       this.historyCache.delete(this.historyCache.keys().next().value as string);
     }
-    return { messages: full, tools: sent.tools };
+    // status_bar/params/response_format 不进历史缓存：它们是每步独立字段，重建时原样带上。
+    return {
+      messages: full,
+      tools: sent.tools,
+      status_bar: sent.status_bar,
+      params: sent.params,
+      response_format: sent.response_format,
+    };
   }
 
-  private async dispatch(env: Envelope, ctx: CallContext): Promise<Envelope> {
+  private async dispatch(env: Envelope, ctx: CallContext, sock?: net.Socket): Promise<Envelope> {
     const payload = (env.payload ?? {}) as any;
     // 内核在请求帧上带绝对 deadline_ms：已过期直接拒绝，不开始工作。
     if (typeof env.deadline_ms === "number" && Date.now() > env.deadline_ms) {
@@ -322,16 +337,31 @@ export class PluginRuntime {
       const request = this.rebuildHistory(payload);
       if (supportsStreaming(this.llm)) {
         let seq = 0;
+        const send = (payload: any) => {
+          void this.write(eventEnvelope(env.id, "llm.delta", { seq: seq++, ...payload }), sock);
+        };
         const deltas = {
-          text: (delta: string) => {
-            void this.write(eventEnvelope(env.id, "llm.delta", { seq: seq++, text: delta }));
-          },
+          text: (delta: string) => send({ text: delta }),
+          reasoning: (delta: string) => send({ reasoning: delta }),
+          toolCall: (delta: unknown) => send({ tool_call: delta }),
         };
         const resp = await completeWith(this.llm, ctx, request, deltas);
-        return responseEnvelope(env.id, env.trace_id, { message: resp.message });
+        return responseEnvelope(env.id, env.trace_id, {
+          message: resp.message,
+          total_tokens: resp.total_tokens ?? 0,
+          usage: resp.usage ?? null,
+          finish_reason: resp.finish_reason ?? null,
+          structured: resp.structured ?? null,
+        });
       }
       const resp = await completeWith(this.llm, ctx, request);
-      return responseEnvelope(env.id, env.trace_id, { message: resp.message });
+      return responseEnvelope(env.id, env.trace_id, {
+        message: resp.message,
+        total_tokens: resp.total_tokens ?? 0,
+        usage: resp.usage ?? null,
+        finish_reason: resp.finish_reason ?? null,
+        structured: resp.structured ?? null,
+      });
     }
     if (env.slot === "tools" && env.method === "invoke") {
       const tool = this.tools.get(payload.name ?? "");
@@ -339,7 +369,11 @@ export class PluginRuntime {
         return failureEnvelope(env.id, env.trace_id, "unknown_tool", `no such tool: ${payload.name}`);
       }
       const result = await tool.invoke(ctx, payload.arguments);
-      return responseEnvelope(env.id, env.trace_id, { content: result.content, is_error: result.is_error });
+      return responseEnvelope(env.id, env.trace_id, {
+        content: result.content,
+        is_error: result.is_error,
+        ...(result.parts && result.parts.length ? { parts: result.parts } : {}),
+      });
     }
     if (env.slot === "context" && env.method === "assemble" && this.context) {
       const messages = this.context.assemble(

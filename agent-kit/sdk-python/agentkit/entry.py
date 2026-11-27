@@ -124,7 +124,8 @@ class ControlClient:
                 return resp
 
     def run(self, input_text: str, profile: Optional[str] = None,
-            session_id: Optional[str] = None, roles: Optional[List[str]] = None) -> RunResult:
+            session_id: Optional[str] = None, roles: Optional[List[str]] = None,
+            continue_session: bool = False) -> RunResult:
         payload: Dict[str, Any] = {"input": input_text}
         if profile is not None:
             payload["profile"] = profile
@@ -132,6 +133,8 @@ class ControlClient:
             payload["session_id"] = session_id
         if roles:
             payload["roles"] = list(roles)
+        if continue_session:
+            payload["continue_session"] = True
         return RunResult.from_dict(self._call("run", payload).payload or {})
 
     def resume(self, resume_token: str, approve: bool) -> RunResult:
@@ -145,6 +148,10 @@ class ControlClient:
 
     def list_runs(self):
         return self._call("list_runs", {}).payload or {}
+
+    def cancel(self, run_id: str) -> bool:
+        """取消一个活跃运行（协作式：下一步边界生效）。"""
+        return bool((self._call("cancel", {"run_id": run_id}).payload or {}).get("cancelled"))
 
     def status(self):
         return self._call("status", {}).payload or {}
@@ -181,6 +188,8 @@ class AgentKit:
         self.tls_insecure = tls_insecure
         self._proc: Optional[subprocess.Popen] = None
         self._control: Optional[ControlClient] = None
+        self._closing = False
+        self._plugin_conn: Optional[tuple] = None
 
     def start(self) -> "AgentKit":
         if not os.path.isfile(self.manifest_path):
@@ -206,6 +215,7 @@ class AgentKit:
             host, _, port = addr.rpartition(":")
             if self.plugin is not None:
                 self.plugin.connect(host, int(port), token, retry_for_s=5.0, tls=self.tls, tls_insecure=self.tls_insecure)
+                self._plugin_conn = (host, int(port), token)
                 t = threading.Thread(target=self._serve_quietly, daemon=True, name="agentkit-plugin")
                 t.start()
             self._control = ControlClient.connect(host, int(port), token, tls=self.tls, tls_insecure=self.tls_insecure)
@@ -215,10 +225,28 @@ class AgentKit:
             raise
 
     def _serve_quietly(self) -> None:
-        try:
-            self.plugin.serve()
-        except (OSError, ConnectionError):
-            pass  # 基座退出或连接关闭，属正常收尾
+        """服务循环：连接断开心跳超时/传输错误）后自动重连并重新握手，直到 close()。
+
+        基座进程已退出或用户调用 close() 时收尾；重连采用指数退避（100ms → 5s）。
+        """
+        backoff = 0.1
+        while not self._closing:
+            try:
+                self.plugin.serve()
+            except (OSError, ConnectionError):
+                pass  # 连接关闭，走重连
+            if self._closing or self._proc is None or self._plugin_conn is None:
+                return
+            if self._proc.poll() is not None:
+                return  # 基座已退出，没有可重连的目标
+            try:
+                host, port, token = self._plugin_conn
+                self.plugin.connect(host, port, token, retry_for_s=0.5,
+                                    tls=self.tls, tls_insecure=self.tls_insecure)
+                backoff = 0.1
+            except (OSError, ConnectionError):
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 5.0)
 
     def _await_ready(self, proc: subprocess.Popen) -> str:
         got: Dict[str, str] = {}
@@ -256,8 +284,9 @@ class AgentKit:
     # ---- 任务 API ----
 
     def run(self, input_text: str, profile: Optional[str] = None,
-            session_id: Optional[str] = None, roles: Optional[List[str]] = None) -> RunResult:
-        return self._control.run(input_text, profile, session_id, roles)
+            session_id: Optional[str] = None, roles: Optional[List[str]] = None,
+            continue_session: bool = False) -> RunResult:
+        return self._control.run(input_text, profile, session_id, roles, continue_session)
 
     def resume(self, resume_token: str, approve: bool) -> RunResult:
         return self._control.resume(resume_token, approve)
@@ -274,6 +303,10 @@ class AgentKit:
         返回 {"runs": [{run_id, profile, depth, parent_run_id, session_id, status, steps}]}。
         多 Agent 寻址入口：对目标 run_id 用 team_note_write to= 发消息（自动注入其上下文）。"""
         return self._control.list_runs()
+
+    def cancel(self, run_id: str) -> bool:
+        """取消一个活跃运行（协作式：下一步边界生效）。"""
+        return self._control.cancel(run_id)
 
     def status(self) -> Dict[str, Any]:
         """健康检查:返回基座状态(status/in_flight/events_total/uptime_secs/version)。"""
@@ -361,6 +394,8 @@ class AgentKit:
         }
 
     def close(self) -> None:
+        # 先停重连：插件的服务线程看到 _closing 后不再尝试连接。
+        self._closing = True
         if self._control is not None:
             self._control.shutdown()
             self._control.close()

@@ -10,6 +10,8 @@ pub enum AgentError {
     Tool(String),
     /// Guardrail 拒绝或检查失败（fail-closed）。
     Guardrail(String),
+    /// 结构化输出不符合 profile.output_schema（纠正轮后仍失败）。
+    Structured(String),
     Storage(String),
     Sandbox(String),
     Stopped(String),
@@ -28,6 +30,7 @@ impl fmt::Display for AgentError {
             AgentError::Llm(m) => write!(f, "llm error: {m}"),
             AgentError::Tool(m) => write!(f, "tool error: {m}"),
             AgentError::Guardrail(m) => write!(f, "guardrail: {m}"),
+            AgentError::Structured(m) => write!(f, "structured output: {m}"),
             AgentError::Storage(m) => write!(f, "storage error: {m}"),
             AgentError::Sandbox(m) => write!(f, "sandbox error: {m}"),
             AgentError::Stopped(m) => write!(f, "stopped: {m}"),

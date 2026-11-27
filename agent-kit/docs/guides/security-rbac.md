@@ -145,5 +145,5 @@ fn specs_for(rt, profile, ctx) -> Vec<ToolSpec> {
 
 - **沙箱覆盖 `run_command`(唯一的命令执行入口)**:`sandbox.builtin = "local"` 时注册内置 `run_command` 工具——命令经 `Sandbox::exec` 执行(超时强杀 `AGENT_KIT_SANDBOX_TIMEOUT_MS` + 输出上限 64KB,**非隔离**,仅限可信命令);`deny`(默认)**不注册**该工具,默认清单没有命令执行能力("看不见即不可用")。`run_command` side_effect=Dangerous:read_only 内置策略默认拒绝,RBAC 需显式 allow/ask。
 - 覆盖面边界:命令执行(`run_command` 与 git 三件套)经沙箱路由(沙箱在位时;`deny`/未配置时 git 直接执行,受 RBAC/审批管控);文件三件套与 code_search 是 fs/只读操作不经沙箱——工作区路径约束即边界。不可信命令只能经 `run_command`+权限审批进入,或接入沙箱扩展。
-- 传输:口令握手(`AGENT_KIT_TOKEN` 单令牌 / `AGENT_KIT_TOKENS` 多令牌集合,任一命中即可)防其他进程冒接入;TLS(`AGENT_KIT_TLS_CERT/KEY`,rustls)加密**全部连接**(控制 + 插件——TLS 下插件连接为串行,multiplex 降级为 1,见已知限制);SDK 三语言提供 tls/tlsInsecure 选项(控制与插件双端);证书配置无效时基座启动失败(fail-closed)。
+- 传输:口令握手(`AGENT_KIT_TOKEN` 单令牌 / `AGENT_KIT_TOKENS` 多令牌集合,任一命中即可)防其他进程冒接入;TLS(`AGENT_KIT_TLS_CERT/KEY`,rustls)加密**全部连接**(控制 + 插件——Unix 上插件连接经 split I/O driver 多路复用,非 Unix 退回串行,见已知限制);SDK 三语言提供 tls/tlsInsecure 选项(控制与插件双端);证书配置无效时基座启动失败(fail-closed)。插件连接支持心跳(ping/pong,`AGENT_KIT_HEARTBEAT_MS`)与断线重连。
 - 路径安全:文件三件套限定工作区根(manifest workdir > `AGENT_KIT_WORKDIR` > cwd),拒绝绝对路径与 `..`;目标路径 canonicalize + 规范化前缀断言防符号链接逃逸(悬空链接拒绝跟随)。

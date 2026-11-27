@@ -45,6 +45,11 @@ public record Envelope(
         return new Envelope(VERSION, id, Kind.CANCEL, "", "", "", null, null, null);
     }
 
+    /** 心跳应答：id 与对应 ping 相同。 */
+    public static Envelope pong(String id) {
+        return new Envelope(VERSION, id, Kind.PONG, "", "", "", null, null, null);
+    }
+
     /** 流式增量事件帧：id 是它所属的请求 id；调用仍以一个完整的 response 收尾。 */
     public static Envelope event(String id, String method, JsonNode payload) {
         return new Envelope(VERSION, id, Kind.EVENT, "", method, "", payload, null, null);

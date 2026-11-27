@@ -7,7 +7,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Any
 
-from .models import CallContext, LlmRequest, LlmResponse, ToolResult, ToolSpec
+from .models import CallContext, LlmRequest, LlmResponse, ToolCallDelta, ToolResult, ToolSpec
 
 
 class DeltaEmitter:
@@ -18,6 +18,14 @@ class DeltaEmitter:
 
     def text(self, delta: str) -> None:
         raise NotImplementedError
+
+    def reasoning(self, delta: str) -> None:
+        """推理/thinking 增量（v2；旧实现可忽略）。"""
+        return None
+
+    def tool_call(self, delta: "ToolCallDelta") -> None:
+        """工具调用分片（v2；旧实现可忽略）。"""
+        return None
 
 
 class LlmProvider(ABC):

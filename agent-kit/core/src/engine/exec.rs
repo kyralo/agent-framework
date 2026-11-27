@@ -71,6 +71,7 @@ impl Tool for RunCommandTool {
                     content: text.trim_end().to_string(),
                     is_error: out.exit_code != 0,
                     reference: None,
+                    parts: vec![],
                 })
             }
             Err(e) => Ok(ToolResult::error(e.to_string())),

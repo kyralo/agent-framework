@@ -37,9 +37,10 @@
 - **12 槽位全接通**：`llm` / `tools` / `context` / `memory` / `planner` / `permission` / `hooks` / `guardrails` / `tracer` / `evals` / `state_store` / `sandbox`，支持 `replace` / `add` / `intercept` 三种扩展语义。
 - **多 Agent 原语**：同步/异步 `delegate`、预算授予/回收、团队黑板 + 私有收件箱、typed channels、运行注册表、handle 级取消。
 - **工具与执行**：文件三件套、git 三件套 + `code_search`（`AGENT_KIT_CODING=on`）、RAG 检索、记忆、Skills、MCP stdio / Streamable HTTP。
-- **治理与可观测**：RBAC、guardrails、审计日志、Prometheus `/metrics`、`/healthz`、OTLP/HTTP 导出、事件回放与归因。
+- **治理与可观测**：RBAC、guardrails、审计日志、整棵运行树共享的步数/时限/token/成本预算、Prometheus `/metrics`、`/healthz`、OTLP/HTTP 导出、事件回放与归因。
 - **评测三层一语义**：运行门（`profile.eval`）、`agent-kit eval` CLI、三语言 SDK `evaluate()`；支持 `judge:` LLM-as-judge。
 - **三语言适配器**：OpenAI 兼容适配器三语言都有；Python 另有 Anthropic / Gemini 原生适配器（工具调用 + 流式）。示例与 demo 默认用确定性模型，真实模型经适配器或自写 `llm` 插件接入。
+- **模型面**：`profile.model_params` 采样参数、`profile.output_schema` 结构化输出（引擎校验 + 一次纠正）、`usage` 明细（prompt/completion/cached）与 `finish_reason`、多模态内容块（图片/文档）、推理块（thinking + signature）、工具调用流式分片；三语言 SDK 协议对等。
 
 ## 快速开始
 
@@ -62,13 +63,13 @@ SDK 入口示例与完整接入步骤见 [快速开始](agent-kit/docs/getting-s
 ## 测试与基准
 
 ```bash
-# Rust：313 个测试声明 / 308 实跑（5 个 bench ignored），双 feature 门禁
+# Rust：339 个测试声明 / 334 实跑（5 个 bench ignored），双 feature 门禁
 (cd agent-kit/core && cargo test --all-features)
 
 # 三语言 SDK
-(cd agent-kit/sdk-python && python3 -m unittest discover -s tests)   # 37（1 个可选 PG 跳过）
-(cd agent-kit/sdk-typescript && npm test)                            # 26
-(cd agent-kit/sdk-java && mvn test)                                  # 37
+(cd agent-kit/sdk-python && python3 -m unittest discover -s tests)   # 42（1 个可选 PG 跳过）
+(cd agent-kit/sdk-typescript && npm test)                            # 27
+(cd agent-kit/sdk-java && mvn test)                                  # 38
 
 # 端到端：13 个场景（Java/Python/TS 各自作为入口 + 审批 + 四范式流水线 + 无孤儿）
 ./agent-kit/scripts/e2e.sh
@@ -85,7 +86,7 @@ SDK 入口示例与完整接入步骤见 [快速开始](agent-kit/docs/getting-s
 
 - **TLS 下插件连接为串行**：TLS 流无法克隆专用读线程，`max_in_flight` 自动降级为 1；调用超时会关闭连接（插件需重连；当前 SDK 不做自动重连）。
 - **无心跳与断线重连**：控制连接断开基座即退出；跨机部署需要外部保活/重启策略。
-- **控制面单运行串行**：同一控制连接同时只有一个在途 `agent.run`，且不能中途取消单个运行（预算/关停兜底）。
+- **控制面并发仅限明文连接**：普通 TCP 控制连接支持并发 `agent.run` 与 `agent.cancel`；TLS 控制连接读端不可克隆，仍为串行。
 - **本地沙箱非隔离**：`sandbox.builtin = "local"` 只做超时/输出上限，不可信代码请接隔离沙箱扩展。
 - **多租户数据隔离不在内核**：TLS + 多令牌提供传输与认证防护；租户隔离与水平扩展是路线图项，不是现状。
 - **分发**：Python wheel 可内嵌基座；Maven/npm 包尚未发布；`release.yml` 已具备多平台二进制 + SBOM + cosign 签名，但尚未打 tag 实际发布。

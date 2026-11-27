@@ -41,7 +41,7 @@ agent-kit 是一个**生产导向的 Agent 基座（skeleton）**：Rust 内核�
 |---|---|---|---|
 | Rust 薄模式 | 批量任务、CI、只需内置工具 | `agent-kit run "<prompt>" --manifest manifest.minimal.json`，无插件进程 | 最低开销；只有内置实现，无业务模型/工具 |
 | SDK 入口 + 基座子进程（默认） | 业务应用、需要自定义模型/工具/策略 | Python/Java/TS 入口拉起 `agent-kit serve`，经控制连接下发 run、经插件管线回调扩展 | 每进程一次跨进程跳（实测微秒级）；崩溃隔离、语言无关 |
-| 长驻 `serve` + 控制客户端 | 多运行、容器化、指标/审计 | `agent-kit serve` + `AGENT_KIT_TOKEN`（网络部署加 TLS）；`/metrics`、`/healthz`、审计日志 | 控制面单运行串行（已知限制）；水平扩展需多实例 + 外部状态后端 |
+| 长驻 `serve` + 控制客户端 | 多运行、容器化、指标/审计 | `agent-kit serve` + `AGENT_KIT_TOKEN`（网络部署加 TLS）；`/metrics`、`/healthz`、审计日志 | 普通 TCP 与 Unix TLS 控制连接支持并发 run + cancel（无法拆分的流仍串行，已知限制）；水平扩展需多实例 + 外部状态后端 |
 | MCP HTTP 工具 | 接外部工具生态、不想写插件 | `tools.builtin = "mcp"` + `config.url`（Streamable HTTP） | 非回环强制 HTTPS + token；每请求一条连接 |
 
 **不做进程内 FFI 嵌入**：引擎是 Rust、扩展是三语言，进程内嵌入会破坏崩溃隔离与语言中立，也把 SDK 与引擎 ABI 绑死。延迟敏感且无需扩展的场景走 Rust 薄模式；需要扩展时接受一次本机回环跳（实测 p50 27–54 µs + 序列化，见 [benchmarks](../reference/benchmarks.md)）。发行物：Python wheel 内嵌基座二进制；Maven/npm 平台包仍在 roadmap。

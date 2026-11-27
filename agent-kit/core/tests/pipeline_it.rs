@@ -405,6 +405,43 @@ fn streaming_llm_deltas_arrive_before_the_response() {
     assert!(rt.bus.history().iter().any(|e| matches!(e, Event::LlmResponded { .. })));
 }
 
+#[test]
+fn tool_call_and_reasoning_delta_frames_reach_the_event_bus() {
+    let (manifest, server) = start();
+    let hello = json!({ "protocol": 1, "plugin": "fake", "version": "0",
+            "capabilities": { "multiplex": true, "streaming": true },
+            "implements": [ { "slot": "llm", "mode": "replace" } ] });
+    let (mut stream, _) = connect(server.local_addr(), hello);
+    thread::spawn(move || {
+        while let Ok(Some(req)) = read_frame(&mut stream) {
+            if req.slot != "llm" {
+                continue;
+            }
+            write_frame(&mut stream, &envelope(Kind::Event, &req.id,
+                json!({"seq": 0, "tool_call": {"index": 0, "id": "c1", "name": "clock",
+                                                "arguments_delta": "{\"a\":"}}))).unwrap();
+            write_frame(&mut stream, &envelope(Kind::Event, &req.id,
+                json!({"seq": 1, "reasoning": "thinking"}))).unwrap();
+            write_frame(&mut stream, &envelope(Kind::Response, &req.id,
+                json!({"message": {"role": "assistant", "content": "done"}}))).unwrap();
+        }
+    });
+    server.wait_for(&["fake".to_string()], Duration::from_secs(2));
+    let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
+
+    assert_eq!(rt.run("hello").unwrap().answer.as_deref(), Some("done"));
+    let events = rt.bus.history();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::LlmDelta { tool_call: Some(tc), .. }
+            if tc.name.as_deref() == Some("clock") && tc.arguments_delta == "{\"a\":"
+    )), "工具调用分片应进入事件: {events:?}");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::LlmDelta { reasoning: Some(r), .. } if r == "thinking"
+    )), "推理分片应进入事件: {events:?}");
+}
+
 // ---------------------------------------------------------------- 增量历史传输
 
 #[derive(Default)]
@@ -763,17 +800,74 @@ fn llm_fallback_chain_degrades_to_backup_plugin() {
 }
 
 #[test]
+fn llm_payload_carries_status_bar_and_usage_roundtrips() {
+    let m = r#"{"manifest_version":1,"protocol_version":1,
+        "profiles":{"default":{
+            "model_params":{"temperature":0.2,"max_tokens":64},
+            "output_schema":{"type":"object","properties":{
+                "name":{"type":"string"},"status":{"type":"string"}},"required":["name"]}}},
+        "layers":{"capability":{"llm":{"extensions":[{"plugin":"stat","mode":"replace","required":true}]}}}}"#;
+    let manifest = Arc::new(Manifest::parse(m).unwrap());
+    let server = PipelineServer::start(manifest.clone(), "127.0.0.1:0").unwrap();
+    let h = json!({ "protocol": 1, "plugin": "stat", "version": "0",
+        "capabilities": {"multiplex": true},
+        "implements": [ { "slot": "llm", "mode": "replace" } ] });
+    let (s, ack) = connect(server.local_addr(), h);
+    assert_eq!(ack["accepted"].as_array().unwrap().len(), 1);
+    let seen = Arc::new(Mutex::new(Value::Null));
+    let seen2 = seen.clone();
+    thread::spawn(move || {
+        let mut s = s;
+        while let Ok(Some(req)) = read_frame(&mut s) {
+            let payload = if req.slot == "llm" && req.method == "complete" {
+                *seen2.lock().unwrap() = req.payload.clone();
+                let status = req.payload["status_bar"].as_str().unwrap_or("").to_string();
+                let content = json!({"name": "ok", "status": status}).to_string();
+                json!({
+                    "message": { "role": "assistant", "content": content },
+                    "total_tokens": 42,
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 12,
+                              "total_tokens": 42, "cached_tokens": 7},
+                    "finish_reason": "stop"
+                })
+            } else {
+                json!({ "ok": true })
+            };
+            let _ = write_frame(&mut s, &envelope(Kind::Response, &req.id, payload));
+        }
+    });
+    server.wait_for(&["stat".to_string()], Duration::from_secs(2));
+
+    let rt = Runtime::build(&manifest, Some(&server), Arc::new(CliFrontend)).unwrap();
+    let st = rt.run("hello").unwrap();
+    assert!(st.answer.as_deref().unwrap().contains("<agent_status>"),
+        "模型应能看到状态栏: {:?}", st.answer);
+    let payload = seen.lock().unwrap();
+    assert!(payload["status_bar"].as_str().unwrap_or("").contains("<agent_status>"),
+        "LLM payload 的 status_bar 字段应非空: {payload}");
+    let temperature = payload["params"]["temperature"].as_f64().unwrap_or_default();
+    assert!((temperature - 0.2).abs() < 0.0001, "params 应透传: {payload}");
+    assert_eq!(payload["params"]["max_tokens"].as_u64(), Some(64));
+    assert_eq!(payload["response_format"]["name"].as_str(), Some("default_output"));
+    assert!(payload["response_format"]["schema"]["required"].is_array());
+    assert!(rt.bus.history().iter().any(|e| matches!(
+        e,
+        Event::LlmUsage { total_tokens: 42, prompt_tokens: 30, completion_tokens: 12, cached_tokens: 7, .. }
+    )), "插件回传的 usage 明细应进入 LlmUsage 事件");
+}
+
+#[test]
 fn head_skip_matching_allows_system_rewrite() {
     // 直接验证 prefix_match_skipping_head 的语义:system 变了、历史没变 → 仍视为追加式增长
     use agent_kit::contracts::{LlmRequest, Message, Role};
     let snap = vec![
-        Message { role: Role::System, content: "You are helpful.".into(), tool_calls: vec![], tool_call_id: None },
-        Message { role: Role::User, content: "hello".into(), tool_calls: vec![], tool_call_id: None },
-        Message { role: Role::Assistant, content: "hi".into(), tool_calls: vec![], tool_call_id: None },
+        Message { role: Role::System, content: "You are helpful.".into(), tool_calls: vec![], tool_call_id: None, parts: vec![] },
+        Message { role: Role::User, content: "hello".into(), tool_calls: vec![], tool_call_id: None, parts: vec![] },
+        Message { role: Role::Assistant, content: "hi".into(), tool_calls: vec![], tool_call_id: None, parts: vec![] },
     ];
     let mut req_msgs = snap.clone();
     req_msgs[0].content.push_str(" [INJ]");  // hook 注入
-    req_msgs.push(Message { role: Role::User, content: "next".into(), tool_calls: vec![], tool_call_id: None });
+    req_msgs.push(Message { role: Role::User, content: "next".into(), tool_calls: vec![], tool_call_id: None, parts: vec![] });
 
     // 公有入口是 base_of(需连接)——直接构造相同逻辑的对照:
     // head-skip 语义: req[1..snap.len()] == snap[1..] 且首条 role 相同
@@ -786,7 +880,7 @@ fn head_skip_matching_allows_system_rewrite() {
     broken[1].content.push_str("MUTATED");
     let tail_bad = broken[1..snap.len()] == snap[1..];
     assert!(!tail_bad, "历史中段被改 → 必须全量重发");
-    let _ = LlmRequest { messages: vec![], tools: vec![], status_bar: None };
+    let _ = LlmRequest { messages: vec![], tools: vec![], status_bar: None, params: None, response_format: None };
 }
 
 // ---------------------------------------------------------------- 六类挂点经管线
@@ -1270,7 +1364,7 @@ fn remote_state_store_rejects_oversized_checkpoints() {
         messages: vec![agent_kit::contracts::Message::user(big)], notes: vec![], steps: 1,
         cursor: agent_kit::contracts::Cursor::AwaitModel, status: agent_kit::contracts::RunStatus::Running,
         pending_calls: vec![], answer: None, suspended: None, approved_call: None,
-        roles: vec![], todos: vec![], revisions: 0, started_at_ms: 0, state_version: agent_kit::contracts::RUN_STATE_VERSION, failure: None,
+        roles: vec![], todos: vec![], revisions: 0, output_retries: 0, used_tokens: 0, used_cost_micros: 0, started_at_ms: 0, continue_session: false, state_version: agent_kit::contracts::RUN_STATE_VERSION, failure: None,
     };
     let err = rt.state.save(&state).unwrap_err();
     assert!(err.to_string().contains("cap"), "{err}");

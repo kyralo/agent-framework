@@ -143,6 +143,8 @@ fn verify(
             ))],
             tools: vec![],
             status_bar: None,
+            params: None,
+            response_format: None,
         };
         // judge 模型路由：--judge-profile 指定则用该 profile 的模型，否则全局主模型。
         let judge_llm = judge_profile
@@ -248,6 +250,7 @@ pub fn run(manifest_path: &str, task_set_path: &str, k: u32, opts: EvalOpts) -> 
                 session_id: None,
                 roles: vec![],
                 parent: None,
+                continue_session: false,
             };
             let state = match run_loop::start(&rt, req) {
                 Ok(s) => s,

@@ -30,7 +30,7 @@ impl LlmProvider for Script {
     fn complete(&self, _ctx: &CallCtx, req: &LlmRequest) -> Result<LlmResponse> {
         self.seen.lock().unwrap().push(req.clone());
         let message = self.queue.lock().unwrap().pop_front().unwrap_or_else(|| Message::assistant("script exhausted"));
-        Ok(LlmResponse { message, total_tokens: 0 })
+        Ok(LlmResponse::new(message))
     }
 }
 

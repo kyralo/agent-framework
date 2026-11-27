@@ -4,7 +4,8 @@ import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonValue;
 
 public enum Kind {
-    HELLO("hello"), HELLO_ACK("hello_ack"), REQUEST("request"), RESPONSE("response"), EVENT("event"), CANCEL("cancel");
+    HELLO("hello"), HELLO_ACK("hello_ack"), REQUEST("request"), RESPONSE("response"), EVENT("event"),
+    CANCEL("cancel"), PING("ping"), PONG("pong");
 
     private final String wire;
 

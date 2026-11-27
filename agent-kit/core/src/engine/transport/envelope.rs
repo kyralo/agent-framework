@@ -11,6 +11,10 @@ pub enum Kind {
     Event,
     /// 请求内核放弃某个在途请求：`id` 指明要取消的请求 id。
     Cancel,
+    /// 心跳探测（`id` 用于匹配 pong；payload 不承载语义）。
+    Ping,
+    /// 心跳应答（`id` 与对应 ping 相同）。
+    Pong,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,6 +69,22 @@ impl Envelope {
     pub fn cancel(id: &str) -> Self {
         Envelope {
             kind: Kind::Cancel,
+            ..Self::request(id, "", "", "", Value::Null)
+        }
+    }
+
+    /// 心跳探测帧：`id` 由探测方递增生成，pong 原样回填。
+    pub fn ping(id: &str) -> Self {
+        Envelope {
+            kind: Kind::Ping,
+            ..Self::request(id, "", "", "", Value::Null)
+        }
+    }
+
+    /// 心跳应答帧。
+    pub fn pong(id: &str) -> Self {
+        Envelope {
+            kind: Kind::Pong,
             ..Self::request(id, "", "", "", Value::Null)
         }
     }

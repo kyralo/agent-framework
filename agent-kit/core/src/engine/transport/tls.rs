@@ -112,6 +112,9 @@ pub fn acceptor_from_env() -> std::result::Result<Option<Arc<rustls::ServerConfi
 pub trait ReadWrite: std::io::Read + std::io::Write {}
 impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
 
+/// 拆分后的独立读端/写端。
+pub type SplitIo = (Box<dyn std::io::Read + Send>, Box<dyn std::io::Write + Send>);
+
 /// 连接抽象：普通 TCP 或 TLS 包装——上层协议（帧读写）统一经由 `Conn`。
 pub enum Conn {
     Plain(std::net::TcpStream),
@@ -137,15 +140,20 @@ impl Conn {
         }
     }
 
-    /// 克隆底层 socket 给专用读线程（普通 TCP 多路复用需要；TLS/Boxed 流无法克隆，
-    /// 连接因此降级为串行——见 [`PluginConn`](super::server::PluginConn) 的双驱动。
-    /// 注意这**不影响**控制连接的事件推送：控制连接把读写共享在 `Arc<Mutex<Conn>>` 里，
-    /// TLS 与明文行为一致（见 `supervisor::serve_control`）。
-    pub fn try_clone_raw(&self) -> Option<std::net::TcpStream> {
+    /// 拆出独立读端/写端：普通 TCP 克隆 socket；TLS 启动拆分 I/O driver；
+    /// 无法拆分（Boxed/非 Unix TLS）时把原 `Conn` 原样返回，由调用方退回串行。
+    pub fn split_io(self) -> std::result::Result<SplitIo, Conn> {
         match self {
-            Conn::Plain(s) => s.try_clone().ok(),
-            Conn::Boxed(_) => None,
-            Conn::Tls(_) => None,
+            Conn::Plain(s) => match s.try_clone() {
+                Ok(reader) => Ok((Box::new(reader), Box::new(s))),
+                Err(_) => Err(Conn::Plain(s)),
+            },
+            #[cfg(unix)]
+            Conn::Tls(boxed) => match crate::engine::transport::tls_split::split_owned(*boxed) {
+                Ok((writer, reader)) => Ok((Box::new(reader), Box::new(writer))),
+                Err(owned) => Err(Conn::Tls(owned)),
+            },
+            other => Err(other),
         }
     }
 }

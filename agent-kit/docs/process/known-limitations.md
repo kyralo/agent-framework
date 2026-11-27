@@ -8,12 +8,24 @@
 | 限制 | 影响 | 缓解 | 去向 |
 |---|---|---|---|
 | 取消是协作式 | 已开始的工具调用不中断 | 本地工具有硬超时；远端有 deadline | 永久边界（文档语义） |
+| 启用 guardrails 或结构化输出时流式输出被缓冲 | `llm_delta` 在 `llm_output` 检查/JSON Schema 校验通过后才放行——首 token 延迟从"模型首 token"变为"完整响应 + 检查"；这是为了避免被拦截或无效内容先泄露到前端 | 低延迟场景可只启用 input/tool 阶段 guardrail，或不设 `output_schema`，或改用扩展实现的增量检查 | 安全/正确性优先的显式取舍；后续可加 `guardrails.streaming = incremental` |
 | 单基座进程 | 无多机编排/水平扩展 | — | roadmap P3：跨进程 agent |
 | 不提供进程内 FFI 嵌入 | 不能把 Rust 引擎作为库链进 Python/Java/TS 进程 | Rust 薄模式（`agent-kit run`）覆盖无需扩展的场景；需要扩展时走本机回环 | 永久边界（崩溃隔离/语言中立/ABI 稳定） |
-| TLS 下插件连接为串行 | TLS 插件连接无法克隆专用读线程——同一连接同时一个在途请求，multiplex 能力自动降级为 1；**调用超时会关闭连接，且 SDK 当前不自动重连**：超时后该插件在基座 registry 中保持死连接，后续调用全部失败，直到重启基座/插件。这是可用性缺陷，不只是吞吐降级 | 多路复用场景让插件走明文连接，或接受串行吞吐；生产部署需外部守护进程/重启策略 | 需求触发：TLS 下读端共享化 + 插件心跳/重连（见 TODO_PLAN） |
-| 控制面无单运行取消 | `agent.run` 串行占用控制连接，无法中途停止单个运行 | 预算/步数上限兜底；SIGTERM draining 整体停止 | 需求触发：控制连接并发/取消协议（先设计 spike） |
-| 无心跳与断线重连 | 控制连接断开（含空闲异常）基座即退出；SDK 不自动重连 | 入口进程与基座同生命周期（本机部署语义） | 跨机部署需求触发 |
+| TLS 插件多路复用仅 Unix | Unix 上 TLS 连接由 split I/O driver（非阻塞 socket + `poll` + rustls 读写分端）支撑 `max_in_flight > 1`；非 Unix（Windows）没有该 driver，TLS 插件连接退回串行（multiplex 降级为 1） | Linux/macOS 生产走多路复用；Windows 走明文连接或接受串行吞吐 | 后续：跨平台 poll（mio/WSAPoll） |
+| 控制面并发在无法拆分的流上仍为串行 | 普通 TCP 与 Unix TLS 控制连接支持并发 `agent.run`/`agent.resume` 与 `agent.cancel`；Boxed/非 Unix TLS 读端不可拆分，run 仍在控制循环内同步执行 | 需要并发时用普通 TCP 或 Unix TLS；预算/步数上限兜底 | 后续：跨平台 poll（mio/WSAPoll） |
+| 心跳/重连只覆盖插件连接 | 控制连接断开（含空闲异常）基座仍退出；自动重连只针对同一基座地址，基座进程重启需入口重建；槽位/能力声明以首次握手为准，变更需重启基座 | 入口进程与基座同生命周期（本机部署语义）；插件进程重启由外部守护进程拉起 | 跨机部署/热升级需求触发 |
 | 委派恢复/收件箱跨重启依赖持久化 state_store | `in_memory` 后端重启即失（委派条目、草稿区、run_index） | 清单选 file/sqlite/远端后端 | 随跨进程 agent 再评估 |
+| 会话快照 v1 是整体覆盖写 | 每轮成功结束把完整 messages 写回（O(历史) 写放大）；同一 session 并发 `continue_session` run 无锁，后写者覆盖；无 fork/time travel | 长会话后续做消息级增量与会话锁；并发场景由应用串行化 | 后续版本（v2）；自定义 state_store 需实现 `load_session/save_session`，否则 `continue_session` fail-closed |
+| 会话历史与检查点同体 | `RunState.messages` 包含加载的完整会话历史——长会话的每个检查点都会变大（上下文压缩只作用于发给模型的视图，不缩减落盘状态） | 短/中会话可接受；长会话等待消息级检查点增量或会话游标 | 设计取舍；与 v2 会话增量一起解决 |
+| 结构化输出是"校验 + 一次纠正"，不是 provider 级约束 | OpenAI 适配器映射 `json_schema`（strict）；Anthropic 走 schema 指令、Gemini 走 `responseSchema`——最终仍由引擎校验，超预算即失败 | 对强约束场景优先用 OpenAI 兼容端点；或把 `output_schema` 做得更宽 | 设计取舍：跨 provider 统一语义；后续可加更多 provider 原生能力 |
+| 输出 schema 校验是 JSON Schema 子集 | 支持 type/required/properties/enum/const/items/min/max/anyOf/oneOf/allOf/additionalProperties；`$ref`/`pattern`/`format` 等未实现，按"不约束"处理 | 复杂 schema 用工具参数或自定义 evaluator 兜底 | 后续按需扩展；宁可放行交给业务校验，也不误拒 |
+| token/成本预算是"事后扣减、步边界停止" | 单次调用可能把预算打到负数（饱和为 0）；若该次调用直接产出最终答案，run 会在超预算的情况下成功结束（无法在调用前预知用量） | 把 `max_tokens_per_run` 留出单次调用余量；或按步数/时限兜底 | 永久边界（LLM 用量不可预知）；如需硬截断接 provider max_tokens |
+| 成本预算需要 `profile.pricing` | 未配置计价表时成本按 0 计，`max_cost_usd_per_run` 实际不生效 | 为每个 profile 配置 input/output/cached 单价；成本以微美元避免浮点累计误差 | 设计取舍（不同模型/合同价差异大） |
+| 多模态内容块按 base64 内联进消息/检查点 | 大图片/文档会放大检查点、会话快照和管线帧；上下文预算按固定字符估算（图片 4000、文档 8000），不是真实 token | 控制单块大小；大文件先落盘/经工具按需读取；生产长会话等待内容块外置为 blob 引用 | 后续版本：parts 外置 + 引用 |
+| 多模态 provider 覆盖不均 | OpenAI 兼容适配器支持图片输入；Anthropic 支持 image/document/thinking；Gemini 支持 inlineData/thought，但 tool result 内嵌图片等能力因 provider 而异，不保证所有组合可用 | 以目标 provider 文档为准；跨 provider 场景用文本摘要兜底 | 永久边界（provider 能力差异） |
+| 上下文压缩可能丢弃媒体 | 超预算时旧工具结果被截断并清空 parts；滚动窗口丢弃整条消息（含媒体） | 需要保留的图片/文档用工具按需重新读取；或提高 `context_budget` | 设计取舍（媒体按固定权重参与预算） |
+| 异步子运行不能追加 token/成本预算 | `budget_grant` 只授予步数；token/成本是整棵树共享的硬顶，只能消耗不能转授 | 父运行在委派前预留足够 token/成本预算 | 需求触发：若需要子预算再协商，扩展 `budget_grant` |
+| 模型采样参数按 provider 尽力映射 | 不支持的字段被 adapter 忽略（如 Anthropic 无 `parallel_tool_calls`）；不同 provider 的 `max_tokens` 语义不完全一致 | 以各 adapter 文档为准；关键参数在评测中锁定 | 永久边界（provider 差异） |
 | 事件持久化是有界异步队列 | run 结束后立即 `inspect` 可能暂缺尾部事件（秒级最终一致）；队列满（4096）丢弃新事件；基座被强杀最多丢失队列尾部——回放/归因尽力而为 | 队列满/写线程退出有一次告警；run_index 由检查点同步维护，不受影响 | 设计取舍：发布线程零磁盘 IO（同步 fsync 曾拖慢运行延迟） |
 | 审计日志同步写 | 开启 `AGENT_KIT_AUDIT_LOG` 后，事件发布线程在热路径执行文件追加（无 fsync）；高频工具事件会放大写延迟 | 审计按大小滚动；生产高吞吐建议外置采集/异步 | 需求触发：审计写异步化 |
 | OTLP 导出仅 HTTP/JSON | 内建 `otlp` 不直接支持 HTTPS/gRPC；队列满或 collector 不可用时 span 丢弃（只告警一次） | 本地/同 Pod OTel Collector 接收后走 TLS/gRPC 到后端（sidecar 模式）；高可靠链路由 collector 负责重试 | 永久边界：引擎不做网络重试队列 |

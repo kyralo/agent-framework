@@ -7,6 +7,41 @@ All notable changes to agent-kit are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Transport hardening: TLS plugin connections on Unix run through a split I/O
+  driver (non-blocking socket + `poll` + rustls read/write halves), enabling
+  `max_in_flight > 1` instead of forced serial mode; `ping`/`pong` heartbeat
+  (opt-in via `capabilities.heartbeat`, interval `AGENT_KIT_HEARTBEAT_MS`) closes
+  half-open plugin links after two silent intervals; Python/TS/Java SDK entries
+  reconnect with exponential backoff while the engine rebinds the same stable
+  plugin handle in place (slot `Arc`s keep working across reconnects).
+  Non-Unix TLS still falls back to serial.
+- Control-plane concurrency on plaintext TCP: `agent.run`/`agent.resume` execute
+  in independent threads while the control connection keeps reading, and
+  `agent.cancel { run_id }` cooperatively stops a run at the next step boundary
+  (SDKs expose `cancel()`). After the split I/O work, Unix TLS control
+  connections get the same concurrency; only non-splittable streams stay serial.
+- Model protocol v2b: `Message.parts` / `ToolResult.parts` content blocks (text,
+  image, document, audio, reasoning+signature), `LlmDelta` streaming for text /
+  reasoning / tool-call fragments, and `ToolCallDelta` in `llm.delta` events.
+  OpenAI/Anthropic/Gemini adapters map images/documents/thinking and emit tool
+  call deltas; Python/TS/Java SDK models and `DeltaEmitter` extended.
+- Token/cost budgets: `limits.max_tokens_per_run` and `limits.max_cost_usd_per_run`
+  are shared atomically across the whole run tree (async delegates included);
+  cost is computed from `profile.pricing` (input/output/cached per 1k) and emitted
+  as `llm_usage.cost_micros`; `RunState.used_tokens/used_cost_micros` make resume
+  recompute the remaining budget.
+- Model protocol v2a: `profile.model_params` (temperature/top_p/max_tokens/stop/
+  tool_choice/reasoning_effort/parallel_tool_calls), `profile.output_schema`
+  (JSON Schema validation with one correction turn), `Usage` breakdown and
+  `finish_reason`/`structured` on `LlmResponse`, and `llm_usage` event fields
+  `prompt_tokens`/`completion_tokens`/`cached_tokens`. OpenAI/Anthropic/Gemini
+  adapters map params and usage; Python/TS/Java SDK models updated.
+- Cross-run session history (`continue_session` + `SessionSnapshot`): the engine
+  loads prior messages at start and writes the full turn back on success.
+  Built-in `in_memory`/`file`/`sqlite` stores implement it; Python/TS/Java SDKs
+  pass it through the control protocol. v1 is a full snapshot (no session lock /
+  fork yet). Rust struct literals for `RunState`/`RunRequest` need the new field;
+  serialized checkpoints and control payloads remain backward compatible.
 - OpenTelemetry OTLP/HTTP JSON tracer (`tracer.builtin = "otlp"`; GenAI
   semantic-convention attributes; non-blocking background batching).
 - MCP Streamable HTTP transport (`tools.builtin = "mcp"` + `config.url`):
@@ -46,6 +81,24 @@ All notable changes to agent-kit are documented here. The format follows
 - Test suite flake fixes: process-level `AGENT_KIT_STATE_DIR` mutations are
   serialized; parallel-tool/multiplex assertions use observed concurrency instead
   of wall-clock thresholds.
+
+### Fixed
+- `status_bar` is now actually delivered to the `llm.complete` payload (and to
+  Python/TS/Java `LlmRequest`); previously it was only visible to `on_context`
+  hooks. Adapters append it to the system prompt without polluting message history.
+- Provider `total_tokens` now round-trips from all three SDKs/adapters into
+  `LlmUsage`; the event is emitted even when usage is 0 so `duration_ms` is
+  observable (was hard-coded to 0 on the main path).
+- `ToolStarted`/`ToolFinished` carry `call_id`, `args_preview`, `result_preview`
+  and `duration_ms`; denied/invalid/unknown tool calls now emit paired events and
+  count toward tool metrics (previously they skipped `finish_call`).
+- Tool arguments are validated against the tool's JSON Schema subset before
+  `invoke`; malformed arguments become a model-readable error instead of reaching
+  the implementation.
+- With guardrails enabled, `llm_delta` is buffered until the `llm_output` check
+  passes, so blocked content no longer streams to the frontend first.
+- Documentation/test-count drift corrected (Rust 344 declarations / 339 run,
+  Python 43, TS 28, Java 39; code-size claims calibrated).
 
 ## [0.1.0] - 2025-10-24
 

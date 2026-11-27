@@ -119,7 +119,8 @@ cd sdk-java && mvn test
 - **管线能力**：插件握手声明 `capabilities.multiplex` / `max_in_flight` / `cancel` / `streaming` / `incremental_history`；未声明的旧插件自动退回旧语义。
 - **多 Agent**：同步/异步 `delegate`、预算 `budget_grant` / `budget_reclaim`、团队黑板 + 私有收件箱、`channel_write/read`、运行注册表、handle 级取消、异步委派重启恢复。
 - **工具与执行**：文件三件套、git 三件套 + `code_search`（`AGENT_KIT_CODING=on`）、RAG 检索、记忆、Skills、MCP stdio / Streamable HTTP。
-- **上下文与成本**：大结果溢盘 + `read_reference`、预算两级压缩 + 可选 LLM 摘要器、增量历史、按 profile 模型路由。
+- **上下文与成本**：大结果溢盘 + `read_reference`、预算两级压缩 + 可选 LLM 摘要器、增量历史、按 profile 模型路由、整棵运行树共享的步数/时限/token/成本预算（成本按 `profile.pricing` 计算）。
+- **模型面**：`profile.model_params` 采样参数、`profile.output_schema` 结构化输出（校验 + 一次纠正轮）、`usage` 明细（prompt/completion/cached）与 `finish_reason`、多模态内容块、推理块（signature 回传）、工具调用流式分片。
 - **治理**：RBAC、guardrails、审计日志、`/metrics` + `/healthz`、OTLP/HTTP、优雅关停、备份/恢复。
 - **评测**：运行门、`agent-kit eval`（Pass@k / Pass^k）、三语言 SDK `evaluate()`、`judge:` LLM-as-judge。
 
@@ -129,9 +130,9 @@ cd sdk-java && mvn test
 
 完整诚实清单见 [known-limitations](docs/process/known-limitations.md)。部署前最需要知道：
 
-- **TLS 下插件连接为串行**：TLS 流不可克隆专用读线程，`max_in_flight` 自动降级为 1；调用超时会关闭连接，SDK 当前不自动重连。
-- **无心跳与断线重连**：控制连接断开基座即退出；跨机部署需外部保活/重启策略。
-- **控制面单运行串行**：同一控制连接同时只有一个在途 `agent.run`，不能中途取消单个运行。
+- **TLS 插件多路复用仅 Unix**：Unix 上由 split I/O driver 支撑 `max_in_flight > 1`；非 Unix TLS 退回串行。插件连接有心跳（ping/pong）与 SDK 自动重连（内核原地 rebind 稳定句柄）。
+- **控制连接无心跳/重连**：控制连接断开基座即退出；跨机部署需外部保活/重启策略。
+- **控制面并发在无法拆分的流上仍串行**：普通 TCP 与 Unix TLS 控制连接支持并发 `agent.run` 与 `agent.cancel`；Boxed/非 Unix TLS 退回串行。
 - **本地沙箱非隔离**：`sandbox.builtin = "local"` 只做超时/输出上限；不可信代码接隔离沙箱扩展。
 - **多租户隔离不在内核**：TLS + 多令牌提供传输与认证防护；租户隔离与水平扩展是路线图项。
 - **分发**：Python wheel 可内嵌基座；Maven/npm 包尚未发布；`release.yml` 具备多平台二进制 + SBOM + cosign，但尚未打 tag 实际发布。
@@ -141,10 +142,10 @@ cd sdk-java && mvn test
 
 | 层 | 数量 | 命令 |
 |---|---|---|
-| Rust | 313 声明 / 308 实跑（5 个 bench ignored） | `cd core && cargo test --all-features --features test-tls` |
-| Python SDK | 37（1 个可选 PG 测试跳过） | `cd sdk-python && python3 -m unittest discover -s tests` |
-| TypeScript SDK | 26 | `cd sdk-typescript && npm test` |
-| Java SDK | 37 | `cd sdk-java && mvn test` |
+| Rust | 344 声明 / 339 实跑（5 个 bench ignored） | `cd core && cargo test --all-features --features test-tls` |
+| Python SDK | 43（1 个可选 PG 测试跳过） | `cd sdk-python && python3 -m unittest discover -s tests` |
+| TypeScript SDK | 28 | `cd sdk-typescript && npm test` |
+| Java SDK | 39 | `cd sdk-java && mvn test` |
 | 端到端 | 13 个场景 | `./scripts/e2e.sh` |
 
 CI：Rust 双 feature（test + clippy 各两次）+ 三语言 SDK + PostgreSQL 集成 + Docker 冒烟 + `cargo audit` / `npm audit`，见 [ci-cd](docs/engineering/ci-cd.md)。

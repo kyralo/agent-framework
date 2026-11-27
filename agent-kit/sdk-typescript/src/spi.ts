@@ -1,11 +1,15 @@
 /** 对外扩展层的抽象接口（SPI）。与 Rust `contracts`、Java/Python 的 SPI 一一对应。
  * 当前管线已接通的槽位：llm（replace）与 tools（add）。 */
 
-import { CallContext, LlmRequest, LlmResponse, ToolResult, ToolSpec } from "./model";
+import { CallContext, LlmRequest, LlmResponse, ToolCallDelta, ToolResult, ToolSpec } from "./model";
 
-/** 流式输出的出口：模型层把文本增量经它发给基座（llm.delta 事件）。 */
+/** 流式输出的出口：模型层把文本/推理/工具调用分片经它发给基座（llm.delta 事件）。 */
 export interface DeltaEmitter {
   text(delta: string): void;
+  /** 推理/thinking 增量（v2；旧实现可忽略）。 */
+  reasoning?(delta: string): void;
+  /** 工具调用分片（v2；旧实现可忽略）。 */
+  toolCall?(delta: ToolCallDelta): void;
 }
 
 export interface LlmProvider {

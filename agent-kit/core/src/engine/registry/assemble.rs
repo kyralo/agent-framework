@@ -687,7 +687,7 @@ impl Runtime {
 
     /// 便捷入口：指定 profile 跑一个新会话。
     pub fn run_with_profile(&self, input: &str, profile: &str) -> Result<RunState> {
-        run_loop::start(self, RunRequest { input: input.to_string(), profile: Some(profile.to_string()), session_id: None, roles: vec![], parent: None })
+        run_loop::start(self, RunRequest { input: input.to_string(), profile: Some(profile.to_string()), session_id: None, roles: vec![], parent: None, continue_session: false })
     }
 }
 

@@ -30,6 +30,7 @@ pub mod metrics;
 pub mod remote;
 pub mod retrieval;
 pub mod run_loop;
+pub mod schema;
 pub mod skills;
 pub mod state;
 pub mod team_notes;

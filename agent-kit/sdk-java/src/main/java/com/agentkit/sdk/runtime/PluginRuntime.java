@@ -4,6 +4,7 @@ import com.agentkit.sdk.model.CallContext;
 import com.agentkit.sdk.model.LlmRequest;
 import com.agentkit.sdk.model.Message;
 import com.agentkit.sdk.model.LlmResponse;
+import com.agentkit.sdk.model.ToolCallDelta;
 import com.agentkit.sdk.model.ToolResult;
 import com.agentkit.sdk.model.ToolSpec;
 import com.agentkit.sdk.protocol.Envelope;
@@ -281,6 +282,7 @@ public final class PluginRuntime {
         caps.put("cancel", true);
         caps.put("streaming", llm != null && llm.streaming());
         caps.put("incremental_history", true);
+        caps.put("heartbeat", true);
         hello.put("max_in_flight", maxInFlight);
         ArrayNode implementsArr = hello.putArray("implements");
 
@@ -341,7 +343,7 @@ public final class PluginRuntime {
 
     /**
      * 处理内核发来的请求，直到连接关闭。读循环只收帧：
-     * request 交给线程池并发执行，cancel 标记对应的调用上下文。
+     * request 交给线程池并发执行，cancel 标记对应的调用上下文，ping 立即回 pong。
      */
     public void serve() throws IOException {
         executor = Executors.newCachedThreadPool(r -> {
@@ -353,12 +355,23 @@ public final class PluginRuntime {
             Envelope frame;
             while ((frame = FrameCodec.read(in)) != null) {
                 final Envelope f = frame;
+                // 请求与它所属的连接绑定：重连后旧请求的响应只写旧流（已关闭则丢弃），
+                // 不能插进新连接的握手帧流。
+                final java.io.OutputStream connOut = out;
                 if (f.kind() == Kind.REQUEST) {
-                    executor.execute(() -> handle(f));
+                    executor.execute(() -> handle(f, connOut));
                 } else if (f.kind() == Kind.CANCEL) {
                     CallContext ctx = active.get(f.id());
                     if (ctx != null) {
                         ctx.markCancelled();
+                    }
+                } else if (f.kind() == Kind.PING) {
+                    synchronized (connOut) {
+                        try {
+                            FrameCodec.write(connOut, Envelope.pong(f.id()));
+                        } catch (IOException ignored) {
+                            // 连接已关闭
+                        }
                     }
                 }
             }
@@ -368,7 +381,7 @@ public final class PluginRuntime {
     }
 
     /** 单个请求的完整处理：注册上下文（供取消）-> 分发 -> 统一加锁写出响应。 */
-    private void handle(Envelope req) {
+    private void handle(Envelope req, java.io.OutputStream connOut) {
         java.util.List<String> roles = new java.util.ArrayList<>();
         for (JsonNode r : req.payload().path("roles")) {
             roles.add(r.asText());
@@ -379,14 +392,14 @@ public final class PluginRuntime {
                 roles);
         active.put(req.id(), ctx);
         try {
-            Envelope reply = dispatch(req, ctx);
-            synchronized (out) {
-                FrameCodec.write(out, reply);
+            Envelope reply = dispatch(req, ctx, connOut);
+            synchronized (connOut) {
+                FrameCodec.write(connOut, reply);
             }
         } catch (Exception e) {
-            synchronized (out) {
+            synchronized (connOut) {
                 try {
-                    FrameCodec.write(out, Envelope.failure(req.id(), req.traceId(), "plugin_error", String.valueOf(e)));
+                    FrameCodec.write(connOut, Envelope.failure(req.id(), req.traceId(), "plugin_error", String.valueOf(e)));
                 } catch (IOException ignored) {
                     // 连接已关闭
                 }
@@ -422,11 +435,12 @@ public final class PluginRuntime {
                 throw new AgentException("history_miss", "unknown history base " + id);
             }
             historyCache.put(id, full);
-            return new LlmRequest(full, sent.tools());
+            // status_bar/params/response_format 不进历史缓存：它们是每步独立字段，重建时原样带上。
+            return new LlmRequest(full, sent.tools(), sent.statusBar(), sent.params(), sent.responseFormat());
         }
     }
 
-    private Envelope dispatch(Envelope req, CallContext ctx) throws Exception {
+    private Envelope dispatch(Envelope req, CallContext ctx, java.io.OutputStream connOut) throws Exception {
         if (req.deadlineMs() != null && System.currentTimeMillis() > req.deadlineMs()) {
             return Envelope.failure(req.id(), req.traceId(), "deadline_exceeded",
                     "request deadline passed before dispatch");
@@ -436,12 +450,21 @@ public final class PluginRuntime {
             if (llm.streaming()) {
                 // 增量在生成的同时直接写出（同一工作线程，顺序天然保持），最终响应最后写出。
                 AtomicInteger seq = new AtomicInteger();
-                DeltaEmitter live = text -> {
-                    ObjectNode payload = Json.MAPPER.createObjectNode();
-                    payload.put("seq", seq.getAndIncrement());
-                    payload.put("text", text);
-                    synchronized (out) {
-                        FrameCodec.write(out, Envelope.event(req.id(), "llm.delta", payload));
+                DeltaEmitter live = new DeltaEmitter() {
+                    private void send(ObjectNode payload) throws IOException {
+                        payload.put("seq", seq.getAndIncrement());
+                        synchronized (connOut) {
+                            FrameCodec.write(connOut, Envelope.event(req.id(), "llm.delta", payload));
+                        }
+                    }
+                    @Override public void text(String text) throws IOException {
+                        send(Json.MAPPER.createObjectNode().put("text", text));
+                    }
+                    @Override public void reasoning(String delta) throws IOException {
+                        send(Json.MAPPER.createObjectNode().put("reasoning", delta));
+                    }
+                    @Override public void toolCall(ToolCallDelta delta) throws IOException {
+                        send(Json.MAPPER.createObjectNode().set("tool_call", Json.MAPPER.valueToTree(delta)));
                     }
                 };
                 LlmResponse resp = llm.complete(ctx, request, live);

@@ -1,6 +1,6 @@
 //! guard：把"规则必须生效"这件事做在引擎里。规则的内容来自清单（profile、limits）或扩展（权限策略）。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,16 +17,27 @@ use crate::engine::registry::manifest::Profile;
 #[derive(Clone, Debug)]
 pub struct Budget {
     remaining_steps: Arc<AtomicU32>,
+    /// 整棵运行树共享的 token 预算；u64::MAX 表示不限。
+    remaining_tokens: Arc<AtomicU64>,
+    /// 整棵运行树共享的成本预算（微美元）；u64::MAX 表示不限。
+    remaining_cost_micros: Arc<AtomicU64>,
     deadline: Option<Instant>,
     /// 组合取消标记：Arc<Mutex> 使 &self 可叠加，且 clone 共享同一集合（与 remaining_steps 同语义）。
     cancels: std::sync::Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>>,
 }
 
 impl Budget {
-    /// `timeout_ms == 0` 表示不限时。
+    /// `timeout_ms == 0` 表示不限时；token/成本不限。
     pub fn new(total_steps: u32, timeout_ms: u64) -> Self {
+        Self::with_limits(total_steps, timeout_ms, u64::MAX, u64::MAX)
+    }
+
+    /// 完整预算：步数 + 时限 + token + 成本（微美元）。`u64::MAX` 表示该维度不限。
+    pub fn with_limits(total_steps: u32, timeout_ms: u64, total_tokens: u64, total_cost_micros: u64) -> Self {
         Budget {
             remaining_steps: Arc::new(AtomicU32::new(total_steps)),
+            remaining_tokens: Arc::new(AtomicU64::new(total_tokens)),
+            remaining_cost_micros: Arc::new(AtomicU64::new(total_cost_micros)),
             deadline: (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms)),
             cancels: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
@@ -52,6 +63,9 @@ impl Budget {
         let deadline = self.deadline;
         Budget {
             remaining_steps: Arc::new(AtomicU32::new(steps)),
+            // token/成本是整棵运行树共享的硬顶——异步子运行也扣同一份。
+            remaining_tokens: self.remaining_tokens.clone(),
+            remaining_cost_micros: self.remaining_cost_micros.clone(),
             deadline,
             cancels: std::sync::Arc::new(std::sync::Mutex::new(self.cancels.lock().expect("budget poisoned").clone())),
         }
@@ -66,15 +80,39 @@ impl Budget {
     pub fn spend_step_n(&self, n: u32) {
         let _ = self
             .remaining_steps
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| Some(cur.saturating_sub(n)));
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                Some(cur.saturating_sub(n))
+            });
     }
 
     pub fn spend_step(&self) {
-        let _ = self.remaining_steps.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(1)));
+        let _ = self
+            .remaining_steps
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            });
     }
 
     pub fn remaining_steps(&self) -> u32 {
         self.remaining_steps.load(Ordering::SeqCst)
+    }
+
+    /// 扣减一次 LLM 调用的 token 与成本（微美元）。运行树共享，原子饱和。
+    pub fn spend_usage(&self, tokens: u64, cost_micros: u64) {
+        let _ = self.remaining_tokens.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            Some(n.saturating_sub(tokens))
+        });
+        let _ = self.remaining_cost_micros.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            Some(n.saturating_sub(cost_micros))
+        });
+    }
+
+    pub fn remaining_tokens(&self) -> u64 {
+        self.remaining_tokens.load(Ordering::SeqCst)
+    }
+
+    pub fn remaining_cost_micros(&self) -> u64 {
+        self.remaining_cost_micros.load(Ordering::SeqCst)
     }
 
     fn exhausted(&self) -> Option<String> {
@@ -89,6 +127,12 @@ impl Budget {
         }
         if self.remaining_steps() == 0 {
             return Some("run tree step budget exhausted".to_string());
+        }
+        if self.remaining_tokens() == 0 {
+            return Some("run tree token budget exhausted".to_string());
+        }
+        if self.remaining_cost_micros() == 0 {
+            return Some("run tree cost budget exhausted".to_string());
         }
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
             return Some("run deadline exceeded".to_string());
@@ -140,6 +184,27 @@ mod tests {
         b.spend_step();
         assert_eq!(b.remaining_steps(), 0);
         assert!(child.exhausted().is_some());
+    }
+
+    #[test]
+    fn token_and_cost_budgets_are_shared_and_exhausted() {
+        let b = Budget::with_limits(2, 0, 100, 1_000_000);
+        let child = b.clone();
+        child.spend_usage(60, 600_000);
+        b.spend_usage(40, 400_000);
+        assert_eq!(b.remaining_tokens(), 0);
+        assert_eq!(b.remaining_cost_micros(), 0);
+        let reason = b.exhausted().expect("budget should be exhausted");
+        assert!(reason.contains("token") || reason.contains("cost"), "{reason}");
+    }
+
+    #[test]
+    fn detached_async_budget_shares_token_and_cost_caps() {
+        let parent = Budget::with_limits(4, 0, 50, 500_000);
+        let child = parent.fork_detached(2);
+        child.spend_usage(30, 200_000);
+        assert_eq!(parent.remaining_tokens(), 20);
+        assert_eq!(parent.remaining_cost_micros(), 300_000);
     }
 
     #[test]

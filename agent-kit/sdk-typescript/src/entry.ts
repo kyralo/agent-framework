@@ -41,6 +41,8 @@ export interface RunOptions {
   sessionId?: string;
   /** 主体角色（RBAC），进入 run 请求并与 profile 指派取并集。 */
   roles?: string[];
+  /** 跨 run 续接会话历史（需 state_store 支持 session；默认 false）。 */
+  continueSession?: boolean;
 }
 
 /** 控制连接：应用入口经它向基座下发任务。请求串行（同一时刻一个在途任务）。
@@ -166,6 +168,9 @@ export class ControlClient {
     if (options?.roles && options.roles.length > 0) {
       payload.roles = options.roles;
     }
+    if (options?.continueSession) {
+      payload.continue_session = true;
+    }
     this.seq += 1;
     const resp = await this.call(requestEnvelope(`r${this.seq}`, "agent", "run", "", payload));
     return new RunResult(resp.payload);
@@ -206,6 +211,13 @@ export class ControlClient {
     return resp.payload;
   }
 
+  /** 取消一个活跃运行（协作式：下一步边界生效）。 */
+  async cancel(runId: string): Promise<boolean> {
+    this.seq += 1;
+    const resp = await this.call(requestEnvelope(`r${this.seq}`, "agent", "cancel", "", { run_id: runId }));
+    return Boolean((resp.payload as any)?.cancelled);
+  }
+
   async shutdown(): Promise<void> {
     try {
       this.seq += 1;
@@ -237,6 +249,9 @@ export class AgentKit {
 
   private constructor(private readonly plugin?: PluginRuntime) {}
 
+  /** close() 后停止插件重连循环。 */
+  private closing = false;
+
   static async start(opts: AgentKitOptions): Promise<AgentKit> {
     const base = opts.base ?? process.env.AGENT_KIT_BASE;
     if (!base) {
@@ -260,6 +275,7 @@ export class AgentKit {
       if (opts.plugin) {
         await opts.plugin.connect(host, port, token, 5000, opts.tls === true, opts.tlsInsecure === true);
         opts.plugin.serve();
+        void kit.maintainPlugin(opts.plugin, host, port, token, opts);
       }
       kit.control = await ControlClient.connect(host, port, token, opts.tls === true, opts.tlsInsecure === true);
       return kit;
@@ -377,6 +393,11 @@ export class AgentKit {
     return this.control!.listRuns();
   }
 
+  /** 取消一个活跃运行（协作式：下一步边界生效）。 */
+  async cancel(runId: string): Promise<boolean> {
+    return this.control!.cancel(runId);
+  }
+
   async status(): Promise<any> {
     return this.control!.status();
   }
@@ -386,7 +407,31 @@ export class AgentKit {
     return this.child!.pid!;
   }
 
+  /** 插件连接断了就指数退避重连并重新握手；close() 或基座退出时结束。 */
+  private async maintainPlugin(plugin: PluginRuntime, host: string, port: number, token: string,
+                               opts: AgentKitOptions): Promise<void> {
+    let backoffMs = 100;
+    while (!this.closing) {
+      await plugin.untilClosed();
+      if (this.closing || (this.child && this.child.exitCode !== null)) {
+        return;
+      }
+      await new Promise((r) => setTimeout(r, backoffMs));
+      if (this.closing) {
+        return;
+      }
+      try {
+        await plugin.connect(host, port, token, 500, opts.tls === true, opts.tlsInsecure === true);
+        plugin.serve();
+        backoffMs = 100;
+      } catch {
+        backoffMs = Math.min(backoffMs * 2, 5000);
+      }
+    }
+  }
+
   async close(): Promise<void> {
+    this.closing = true;
     await this.control?.shutdown();
     this.control?.close();
     this.plugin?.close();

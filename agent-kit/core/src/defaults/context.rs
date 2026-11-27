@@ -50,9 +50,11 @@ impl ContextAssembler for BudgetAssembler {
         let mut trimmed = 0;
         let mut i = 0;
         while i < msgs.len() && over {
-            if msgs[i].role == Role::Tool && msgs[i].content.len() > TRIM_MIN {
+            if msgs[i].role == Role::Tool && (msgs[i].content.len() > TRIM_MIN || !msgs[i].parts.is_empty()) {
                 let n = msgs[i].content.len();
                 msgs[i].content = format!("[tool result trimmed: {n} chars]");
+                // 媒体块也一起丢：只截文本会让图片/文档继续占上下文。
+                msgs[i].parts.clear();
                 trimmed += 1;
                 over = used(&msgs) > budget;
             }
@@ -97,7 +99,13 @@ fn system_head(system: &str, memory_notes: &[String]) -> Message {
 }
 
 fn used(msgs: &[Message]) -> usize {
-    msgs.iter().map(|m| m.content.len() + MSG_OVERHEAD).sum()
+    msgs.iter()
+        .map(|m| {
+            m.content.chars().count()
+                + m.parts.iter().map(|p| p.weight_chars()).sum::<usize>()
+                + MSG_OVERHEAD
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -226,17 +234,24 @@ impl crate::contracts::Summarizer for LlmSummarizer {
             ))],
             tools: vec![],
             status_bar: None,
+            params: None,
+            response_format: None,
         };
         let started = std::time::Instant::now();
         let resp = self.llm.complete(&ctx, &req)?;
         self.metrics.llm_calls_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if resp.total_tokens > 0 {
-            self.metrics.llm_tokens_total.fetch_add(resp.total_tokens, std::sync::atomic::Ordering::Relaxed);
+        let total_tokens = resp.usage.as_ref().map(|u| u.total_tokens).filter(|t| *t > 0).unwrap_or(resp.total_tokens);
+        if total_tokens > 0 {
+            self.metrics.llm_tokens_total.fetch_add(total_tokens, std::sync::atomic::Ordering::Relaxed);
             self.bus.publish(crate::contracts::Event::LlmUsage {
                 run_id: String::new(),
                 step: 0,
-                total_tokens: resp.total_tokens,
+                total_tokens,
                 duration_ms: started.elapsed().as_millis() as u64,
+                prompt_tokens: resp.usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0),
+                completion_tokens: resp.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0),
+                cached_tokens: resp.usage.as_ref().map(|u| u.cached_tokens).unwrap_or(0),
+                cost_micros: 0,
             });
         }
         let mut out = resp.message.content;
@@ -311,14 +326,14 @@ impl LayeredAssembler {
         let cutoff = msgs.len().saturating_sub(4);
         let old: Vec<&Message> = msgs[..cutoff]
             .iter()
-            .filter(|m| !m.content.contains(COMPRESSED_MARK) && !m.content.is_empty())
+            .filter(|m| !m.content.contains(COMPRESSED_MARK) && (!m.content.is_empty() || !m.parts.is_empty()))
             .collect();
         if old.len() < 2 {
             return None; // 太少不值得摘要
         }
         let content = old
             .iter()
-            .map(|m| m.content.as_str())
+            .map(|m| m.text_projection())
             .collect::<Vec<_>>()
             .join("\n---\n");
         // 上下文感知提示（§2.7.4 策略四）：纳入查询意图
@@ -362,6 +377,7 @@ impl crate::contracts::TaskAwareAssembler for LayeredAssembler {
             for m in msgs.iter_mut() {
                 if m.role == Role::Tool && Self::is_noise(&m.content) && !m.content.contains(COMPRESSED_MARK) {
                     m.content = format!("{} [noise removed]", COMPRESSED_MARK);
+                    m.parts.clear();
                     pruned += 1;
                 }
             }
@@ -371,9 +387,13 @@ impl crate::contracts::TaskAwareAssembler for LayeredAssembler {
             let mut trimmed = 0;
             let mut i = 0;
             while i < msgs.len() && over1 {
-                if msgs[i].role == Role::Tool && msgs[i].content.len() > TRIM_MIN && !msgs[i].content.contains(COMPRESSED_MARK) {
+                if msgs[i].role == Role::Tool
+                    && (msgs[i].content.len() > TRIM_MIN || !msgs[i].parts.is_empty())
+                    && !msgs[i].content.contains(COMPRESSED_MARK)
+                {
                     let n = msgs[i].content.len();
                     msgs[i].content = format!("[tool result trimmed: {n} chars]");
+                    msgs[i].parts.clear();
                     trimmed += 1;
                     over1 = used(&msgs) > budget;
                 }

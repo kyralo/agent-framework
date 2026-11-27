@@ -9,6 +9,7 @@
 //! | `agent` | `resume` | `{ resume_token, approve }` | 运行结果 |
 //! | `agent` | `scratch_put` | `{ session_id, namespace, value }` | `{}` |
 //! | `agent` | `scratch_get` | `{ session_id, namespace }` | `{ value }`，不存在为 null |
+//! | `agent` | `cancel` | `{ run_id }` | `{ cancelled: bool, run_id }`（协作式：步骤边界生效） |
 //! | `agent` | `shutdown` | 无 | `{}`，随后基座退出 |
 //!
 //! 控制连接断开即视为入口进程已不在，基座随之退出。
@@ -29,19 +30,47 @@ use crate::engine::transport::{Envelope, Kind, PipelineServer};
 use crate::error::{AgentError, Result};
 
 /// 控制连接的共享写端：请求响应与实时事件帧都经它写出，锁保证帧不交错。
-/// 控制连接的读写共享句柄：读/写经同一把锁互斥——TLS 连接无法克隆原始 socket，
-/// 统一经共享 `Conn` 读写；run 处理期间读不持锁，事件推送仍可实时写帧。
-type SharedConn = Arc<Mutex<crate::engine::transport::tls::Conn>>;
+/// 拆分成功（普通 TCP / Unix TLS）时只用写端，读端给控制循环——run 线程
+/// 并发写回不必与读循环抢锁；无法拆分（Boxed/非 Unix TLS）时退回共享 `Conn`。
+#[derive(Clone)]
+enum SharedWriter {
+    Conn(Arc<Mutex<crate::engine::transport::tls::Conn>>),
+    Split(Arc<Mutex<Box<dyn std::io::Write + Send>>>),
+}
+
+impl SharedWriter {
+    fn split(writer: Box<dyn std::io::Write + Send>) -> Self {
+        SharedWriter::Split(Arc::new(Mutex::new(writer)))
+    }
+
+    fn send(&self, env: &Envelope) -> Result<()> {
+        match self {
+            SharedWriter::Conn(conn) => {
+                let mut w = conn.lock().map_err(|_| AgentError::Pipeline("writer poisoned".to_string()))?;
+                write_frame(&mut *w, env)
+            }
+            SharedWriter::Split(writer) => {
+                let mut w = writer.lock().map_err(|_| AgentError::Pipeline("writer poisoned".to_string()))?;
+                write_frame(&mut **w, env)
+            }
+        }
+    }
+}
 
 /// 控制连接上的前端：无法当场审批，遇到"询问"就让运行挂起，等入口用恢复令牌回复。
 /// 事件实时推送：订阅事件总线，把每个事件作为 `event` 帧写到控制连接——
 /// 入口在等待 run 响应期间就能看到 llm_delta 等增量，而不是等任务结束。
 pub struct ControlFrontend {
-    writer: SharedConn,
+    writer: SharedWriter,
 }
 
 impl ControlFrontend {
-    pub fn new(writer: SharedConn) -> Self {
+    /// 测试/嵌入用：以共享 `Conn` 作为写端。
+    pub fn new(writer: Arc<Mutex<crate::engine::transport::tls::Conn>>) -> Self {
+        ControlFrontend { writer: SharedWriter::Conn(writer) }
+    }
+
+    fn from_writer(writer: SharedWriter) -> Self {
         ControlFrontend { writer }
     }
 }
@@ -56,9 +85,7 @@ impl Frontend for ControlFrontend {
         source.subscribe(Box::new(move |e| {
             let payload = serde_json::to_value(e).unwrap_or(Value::Null);
             // 事件帧的 id 为空、payload 即事件本身；旧入口按 id 匹配响应时会跳过它们。
-            if let Ok(mut w) = writer.lock() {
-                let _ = write_frame(&mut *w, &Envelope::event("", "", payload));
-            }
+            let _ = writer.send(&Envelope::event("", "", payload));
         }));
     }
 
@@ -193,31 +220,35 @@ pub fn serve_base(manifest_path: &str, listen: Option<&str>, exit_on_stdin_eof: 
 
 /// 处理一条控制连接（由 transport 在握手后交过来）。
 pub fn serve_control(stream: crate::engine::transport::tls::Conn, hello: &Envelope, manifest: &Arc<Manifest>, server: &PipelineServer, shutdown: &Arc<ShutdownState>) -> Result<()> {
-    // 读/写共享同一 `Conn`（互斥锁保证帧不交错）：run 处理期间读不持锁，
-    // 事件推送线程（ControlFrontend）可实时写帧——普通与 TLS 连接行为一致。
-    let writer: SharedConn = Arc::new(Mutex::new(stream));
+    // 拆分读/写端：普通 TCP 克隆 socket，Unix TLS 走 split I/O driver；拆分后
+    // 读循环不再持写锁，run 线程可并发写回响应/事件（TLS 控制面也并发）。
+    // 无法拆分的流退回共享 `Conn` 串行模式（run 在控制循环内同步执行）。
+    let (read_conn, writer) = match stream.split_io() {
+        Ok((reader, writer)) => (Some(reader), SharedWriter::split(writer)),
+        Err(conn) => (None, SharedWriter::Conn(Arc::new(Mutex::new(conn)))),
+    };
     // 清单里声明的插件先到齐，再装配运行时。
     let names: Vec<String> = manifest.declared_plugins().keys().cloned().collect();
     for m in server.wait_for(&names, Duration::from_millis(manifest.pipeline.connect_timeout_ms)) {
         eprintln!("[control] plugin '{m}' did not connect in time");
     }
 
-    let rt = match Runtime::build(manifest.as_ref(), Some(server), Arc::new(ControlFrontend::new(writer.clone()))) {
+    let rt = match Runtime::build(manifest.as_ref(), Some(server), Arc::new(ControlFrontend::from_writer(writer.clone()))) {
         Ok(rt) => rt,
         Err(e) => {
             let payload = json!({ "accepted": [], "rejected": [], "error": e.to_string() });
-            write_frame(&mut *writer.lock().map_err(|_| AgentError::Pipeline("writer poisoned".to_string()))?, &Envelope::hello_ack(&hello.id, payload))?;
+            writer.send(&Envelope::hello_ack(&hello.id, payload))?;
             server.request_shutdown();
             return Err(e);
         }
     };
-    write_frame(&mut *writer.lock().map_err(|_| AgentError::Pipeline("writer poisoned".to_string()))?, &Envelope::hello_ack(&hello.id, json!({ "accepted": [], "rejected": [], "role": "control" })))?;
+    writer.send(&Envelope::hello_ack(&hello.id, json!({ "accepted": [], "rejected": [], "role": "control" })))?;
     eprintln!("[control] entry connected");
 
     // 重启恢复：把上次中断的异步子运行转为挂起（可经 agent.resume 续跑）。
     crate::engine::run_loop::recover_interrupted_delegates(&rt);
 
-    let result = request_loop(&writer, &rt, server, &writer, shutdown);
+    let result = request_loop(&writer, read_conn, &rt, server, shutdown);
     match &result {
         Ok(()) => eprintln!("[control] entry disconnected (clean eof)"),
         Err(e) => eprintln!("[control] read failed, dropping entry: {e}"),
@@ -227,22 +258,71 @@ pub fn serve_control(stream: crate::engine::transport::tls::Conn, hello: &Envelo
     result
 }
 
-fn request_loop(stream: &SharedConn, rt: &Runtime, server: &PipelineServer, writer: &SharedConn, shutdown: &Arc<ShutdownState>) -> Result<()> {
+fn request_loop(
+    writer: &SharedWriter,
+    mut read_conn: Option<Box<dyn std::io::Read + Send>>,
+    rt: &Runtime,
+    server: &PipelineServer,
+    shutdown: &Arc<ShutdownState>,
+) -> Result<()> {
+    let concurrent = read_conn.is_some();
     loop {
-        let maybe_req = {
-            let mut g = stream.lock().map_err(|_| AgentError::Pipeline("writer poisoned".to_string()))?;
-            read_frame(&mut *g)?
+        let maybe_req = match &mut read_conn {
+            Some(reader) => read_frame(reader)?,
+            None => match writer {
+                SharedWriter::Conn(conn) => {
+                    let mut g = conn.lock().map_err(|_| AgentError::Pipeline("writer poisoned".to_string()))?;
+                    read_frame(&mut *g)?
+                }
+                // 拆分模式必有独立读端；构造路径保证不会走到这里。
+                SharedWriter::Split(_) => {
+                    return Err(AgentError::Pipeline("control connection has no reader".to_string()))
+                }
+            },
         };
         let Some(req) = maybe_req else { return Ok(()) };
         if req.kind != Kind::Request {
             continue;
         }
         let before = rt.bus.mark();
+        // 拆分连接：run/resume 在独立线程执行，控制连接继续读帧，支持并发 run
+        // 与 `agent.cancel`；串行连接保持同步执行，避免读写锁互等。
+        if matches!((req.slot.as_str(), req.method.as_str()), ("agent", "run") | ("agent", "resume")) {
+            if concurrent {
+                let rt = rt.clone();
+                let req = req.clone();
+                let writer = writer.clone();
+                let shutdown = shutdown.clone();
+                std::thread::spawn(move || {
+                    let reply = if req.method == "run" {
+                        handle_run(&rt, &req, before, &shutdown)
+                    } else {
+                        handle_resume(&rt, &req, before, &shutdown)
+                    };
+                    if rt.bus.truncated_since(before) {
+                        eprintln!("[control] event log wrapped past seq {before}: response events are incomplete");
+                    }
+                    if let Err(e) = writer.send(&reply) {
+                        eprintln!("[control] response write failed for {}: {e}", req.id);
+                    }
+                });
+            } else {
+                let reply = if req.method == "run" {
+                    handle_run(rt, &req, before, shutdown)
+                } else {
+                    handle_resume(rt, &req, before, shutdown)
+                };
+                if rt.bus.truncated_since(before) {
+                    eprintln!("[control] event log wrapped past seq {before}: response events are incomplete");
+                }
+                writer.send(&reply)?;
+            }
+            continue;
+        }
         let (reply, stop) = match (req.slot.as_str(), req.method.as_str()) {
-            ("agent", "run") => (handle_run(rt, &req, before, shutdown), false),
-            ("agent", "resume") => (handle_resume(rt, &req, before, shutdown), false),
             ("agent", "status") => (handle_status(&req, rt, shutdown), false),
             ("agent", "list_runs") => (handle_list_runs(rt, &req), false),
+            ("agent", "cancel") => (handle_cancel(rt, &req), false),
             ("agent", "scratch_put") => (handle_scratch_put(rt, &req), false),
             ("agent", "scratch_get") => (handle_scratch_get(rt, &req), false),
             ("agent", "shutdown") => (Envelope::response(&req.id, json!({})), true),
@@ -250,10 +330,7 @@ fn request_loop(stream: &SharedConn, rt: &Runtime, server: &PipelineServer, writ
         };
         // run/resume 期间产生的事件已作为 event 帧实时推送；响应里再带一份完整集合，
         // 兼容只看响应的旧入口（新入口按 id 匹配响应、跳过事件帧即可）。
-        if rt.bus.truncated_since(before) {
-            eprintln!("[control] event log wrapped past seq {before}: response events are incomplete");
-        }
-        write_frame(&mut *writer.lock().map_err(|_| AgentError::Pipeline("writer poisoned".to_string()))?, &reply)?;
+        writer.send(&reply)?;
         if stop {
             server.request_shutdown();
             break;
@@ -319,6 +396,7 @@ fn handle_run_inner(rt: &Runtime, req: &Envelope, before: u64, input: &str) -> E
         session_id: str_field(req, "session_id").map(String::from),
         roles,
         parent: None,
+        continue_session: req.payload.get("continue_session").and_then(Value::as_bool).unwrap_or(false),
     };
     match run_loop::start(rt, request) {
         Ok(state) => run_response(&req.id, &state, rt.bus.since(before)),
@@ -378,6 +456,14 @@ fn handle_list_runs(rt: &Runtime, req: &Envelope) -> Envelope {
         })
         .collect();
     Envelope::response(&req.id, json!({ "runs": runs }))
+}
+
+fn handle_cancel(rt: &Runtime, req: &Envelope) -> Envelope {
+    let Some(run_id) = str_field(req, "run_id") else {
+        return bad_request(req, "payload.run_id (string) is required");
+    };
+    let cancelled = rt.run_registry.cancel(run_id);
+    Envelope::response(&req.id, json!({ "cancelled": cancelled, "run_id": run_id }))
 }
 
 fn handle_scratch_put(rt: &Runtime, req: &Envelope) -> Envelope {

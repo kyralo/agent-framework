@@ -16,8 +16,15 @@
 | 预算回收（父回收子未使用余额，与授予对称） | ✅ | 内置工具 `budget_reclaim {handle,steps}` | [协作设计](../engineering/design/collaboration.md) |
 | 挂起/恢复（人工审批，resume_token） | ✅ | SDK `resume(token, approve)` / 控制协议 `agent.resume` | [run-loop 设计](../engineering/design/run-loop.md) |
 | 检查点版本化（高于引擎版本的检查点明确拒绝） | ✅ | 自动（`state_version`） | [run-loop 设计](../engineering/design/run-loop.md) |
+| 跨 run 会话历史（加载/写回 SessionSnapshot） | ✅ | SDK `continue_session` / 控制协议同名字段；需 state_store 支持 | [协议参考](../reference/protocol.md) |
+| 控制面并发 + 单 run 取消（TCP / Unix TLS） | ✅ | 并发 `agent.run` + `agent.cancel {run_id}`；无法拆分的流仍串行 | [协议参考](../reference/protocol.md) |
 | 反思评审门（critic profile 审查 + 修订循环） | ✅ | `profile.review` | [run-loop 设计](../engineering/design/run-loop.md) |
 | 流式输出（llm_delta 事件，前端订阅） | ✅ | Frontend 契约 | [协议参考](../reference/protocol.md) |
+| 模型采样参数（temperature/top_p/max_tokens/...） | ✅ | `profile.model_params` | [配置参考](../reference/configuration.md) |
+| 结构化输出（JSON Schema + 一次纠正轮） | ✅ | `profile.output_schema` | [协议参考](../reference/protocol.md) |
+| 多模态内容块（图片/文档/音频） | ✅ | `Message.parts` / `ToolResult.parts` | [协议参考](../reference/protocol.md) |
+| 推理块（thinking + signature 回传） | ✅ | `ContentPart::Reasoning` | [协议参考](../reference/protocol.md) |
+| 工具调用流式分片（id/name/arguments_delta） | ✅ | `llm.delta` 的 `tool_call` 字段 | [协议参考](../reference/protocol.md) |
 
 ## 2. 协作与共享状态
 
@@ -30,7 +37,9 @@
 | 预算再协商（父向异步子转入步数，总上限不破） | ✅ | 内置工具 `budget_grant {handle, steps}` | [协作设计](../engineering/design/collaboration.md) |
 | typed channels（schema 校验 + replace/append/merge） | ✅ | 内置工具 `channel_write/read` | [typed channels](../engineering/design/typed-channels.md) |
 | 异步委派重启恢复（中断子运行转挂起可续跑） | ✅ | `agent.resume` / `delegate_result`（interrupted 视图） | [协作设计](../engineering/design/collaboration.md) |
-| TLS（rustls，控制 + 插件连接；插件串行） | ✅ | `AGENT_KIT_TLS_CERT/KEY`；SDK `tls/tlsInsecure` 选项（控制与插件双端） | [安全指南](../guides/security-rbac.md) |
+| TLS（rustls，控制 + 插件连接；Unix 插件多路复用） | ✅ | `AGENT_KIT_TLS_CERT/KEY`；SDK `tls/tlsInsecure` 选项（控制与插件双端）；非 Unix TLS 插件退回串行 | [安全指南](../guides/security-rbac.md) |
+| 插件心跳（ping/pong，半开检测） | ✅ | 握手 `capabilities.heartbeat`；`AGENT_KIT_HEARTBEAT_MS`（缺省 30s） | [协议参考](../reference/protocol.md) |
+| 插件断线重连（指数退避 + 稳定句柄 rebind） | ✅ | SDK 入口自动重连；内核按插件名原地替换连接 | [协议参考](../reference/protocol.md) |
 | 多令牌认证（AGENT_KIT_TOKENS 集合） | ✅ | env | [安全指南](../guides/security-rbac.md) |
 | 待办板（planner 结果种子化 + 模型重规划） | ✅ | 内置工具 `todo_write` | [engine-internals](../architecture/engine-internals.md) |
 | 会话草稿区（外循环编排状态，随检查点落盘） | ✅ | SDK `scratchPut/scratchGet` | [协议参考](../reference/protocol.md) |
@@ -71,7 +80,7 @@
 | RBAC 角色 + 工具白名单 | ✅ | manifest `permission.builtin = "rbac"` | [security-rbac](../guides/security-rbac.md) |
 | Hook 六类挂点（run/llm/tool/context/memory/suspend） | ✅ | hooks 槽位扩展 | [hooks-guide](../guides/hooks-guide.md) |
 | 内容策略 guardrails（input/llm_output/tool_args/tool_result，fail-closed、并行） | ✅ | `guardrails` 槽位（内置 `rules` 或扩展） | [configuration](../reference/configuration.md) |
-| 预算树（步数+时限，子运行共享扣减） | ✅ | manifest `limits` | [run-loop 设计](../engineering/design/run-loop.md) |
+| 预算树（步数+时限+token+成本，子运行共享扣减） | ✅ | manifest `limits` + `profile.pricing` | [run-loop 设计](../engineering/design/run-loop.md) |
 | handle 级取消（组合标记沿树传播，嵌套异步全停） | ✅ | `delegate_result {cancel:true}` | [协作设计](../engineering/design/collaboration.md) |
 | 优雅关停（SIGTERM draining，等异步子运行） | ✅ | `agent-kit serve` | [runbook](../operations/runbook.md) |
 | Prometheus 指标（/metrics，仅本机 GET） | ✅ | `AGENT_KIT_METRICS_PORT=9090 agent-kit serve ...` | [runbook](../operations/runbook.md) |
@@ -87,6 +96,7 @@
 | eval CLI（Pass@k / Pass^k / 步数 / tokens） | ✅ | `agent-kit eval --task-set ...` | [评测设计](../engineering/design/eval-system.md) |
 | SDK evaluate（三语言，judge 回调） | ✅ | `AgentKit.evaluate(...)` | [评测设计](../engineering/design/eval-system.md) |
 | LLM-as-judge（`judge:<标准>` 前缀） | ✅ | expect 前缀 | [评测设计](../engineering/design/eval-system.md) |
+| LLM usage 明细（prompt/completion/cached + finish_reason） | ✅ | `llm_usage` 事件 / `LlmResponse.usage` | [协议参考](../reference/protocol.md) |
 | 会话回放 / 运行归因（事件日志全后端可用；异步落盘，运行刚结束可能秒级滞后） | ✅ | `agent-kit inspect` / `attribute` | [runbook](../operations/runbook.md) |
 
 ## 8. 扩展与集成

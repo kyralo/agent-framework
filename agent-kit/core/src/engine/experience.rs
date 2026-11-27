@@ -94,7 +94,11 @@ mod tests {
             roles: vec![],
             todos: vec![],
             revisions: 0,
+            output_retries: 0,
+            used_tokens: 0,
+            used_cost_micros: 0,
             started_at_ms: 0,
+            continue_session: false,
             state_version: crate::contracts::RUN_STATE_VERSION,
             failure: None,
         }

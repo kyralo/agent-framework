@@ -282,7 +282,7 @@ impl LlmProvider for Script {
     fn complete(&self, _ctx: &CallCtx, req: &LlmRequest) -> agent_kit::error::Result<LlmResponse> {
         self.seen.0.lock().unwrap().push(req.clone());
         let msg = self.queue.lock().unwrap().pop_front().unwrap_or(Message::assistant("exhausted"));
-        Ok(LlmResponse { message: msg, total_tokens: 0 })
+        Ok(LlmResponse::new(msg))
     }
 }
 
@@ -500,7 +500,7 @@ fn bench_checkpoint() -> Value {
             messages: (0..msgs).map(|i| Message::user(format!("message {i} with some content {}", "x".repeat(50)))).collect(),
             notes: vec![], steps: step, cursor: Cursor::AwaitModel, status: RunStatus::Running,
             pending_calls: vec![], answer: None, suspended: None, approved_call: None,
-            roles: vec![], todos: vec![], revisions: 0, started_at_ms: 0,
+            roles: vec![], todos: vec![], revisions: 0, output_retries: 0, used_tokens: 0, used_cost_micros: 0, started_at_ms: 0, continue_session: false,
             state_version: agent_kit::contracts::RUN_STATE_VERSION, failure: None,
         }
     }

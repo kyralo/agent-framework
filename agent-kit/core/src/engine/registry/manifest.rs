@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::contracts::RoleTable;
+use crate::contracts::{ModelParams, RoleTable};
 use crate::error::{AgentError, Result};
 use super::slots::{self, Cardinality};
 
@@ -135,6 +135,24 @@ pub struct Limits {
     /// 工具结果超过这么多字节即溢盘为引用，历史只留摘要；0 表示关闭。
     #[serde(default = "default_result_ref_bytes")]
     pub result_ref_bytes: u64,
+    /// 整棵运行树最多消耗的 token 数（provider 上报口径）；0 表示不限。
+    #[serde(default)]
+    pub max_tokens_per_run: u64,
+    /// 整棵运行树最多消耗的成本（美元）；0 表示不限。需 profile.pricing 才能计算。
+    #[serde(default)]
+    pub max_cost_usd_per_run: f64,
+}
+
+/// 每 1000 token 的价格（美元），按 profile 配置；用于成本预算与事件。
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPricing {
+    #[serde(default)]
+    pub input_per_1k: f64,
+    #[serde(default)]
+    pub output_per_1k: f64,
+    #[serde(default)]
+    pub cached_input_per_1k: f64,
 }
 
 fn default_total_steps() -> u32 {
@@ -167,6 +185,8 @@ impl Default for Limits {
             llm_retries: 0,
             context_budget: 24_000,
             result_ref_bytes: 65_536,
+            max_tokens_per_run: 0,
+            max_cost_usd_per_run: 0.0,
         }
     }
 }
@@ -200,6 +220,15 @@ pub struct Profile {
     /// 未声明时用全局主模型。
     #[serde(default)]
     pub llm: Option<String>,
+    /// 单次模型调用的采样参数（temperature/top_p/max_tokens/stop/tool_choice/...）。
+    #[serde(default)]
+    pub model_params: Option<ModelParams>,
+    /// 结构化输出 JSON Schema：引擎在最终答案上校验，失败触发一次纠正轮。
+    #[serde(default)]
+    pub output_schema: Option<serde_json::Value>,
+    /// 成本预算的计价表（每 1000 token 美元）；未配置时成本按 0 计。
+    #[serde(default)]
+    pub pricing: Option<ModelPricing>,
 }
 
 /// profile 级自动评测配置。
@@ -244,7 +273,19 @@ fn default_profile_steps() -> u32 {
 
 impl Default for Profile {
     fn default() -> Self {
-        Profile { system_prompt: None, tools: None, max_steps: 8, roles: vec![], review: None, compression: None, eval: None, llm: None }
+        Profile {
+            system_prompt: None,
+            tools: None,
+            max_steps: 8,
+            roles: vec![],
+            review: None,
+            compression: None,
+            eval: None,
+            llm: None,
+            model_params: None,
+            output_schema: None,
+            pricing: None,
+        }
     }
 }
 
@@ -373,12 +414,32 @@ impl Manifest {
         if self.limits.parallel_tools == 0 {
             errs.push("limits.parallel_tools must be at least 1".to_string());
         }
+        if self.limits.max_cost_usd_per_run < 0.0 {
+            errs.push("limits.max_cost_usd_per_run must not be negative".to_string());
+        }
         for (name, p) in &self.profiles {
             if name.trim().is_empty() {
                 errs.push("profile name must not be empty".to_string());
             }
             if p.max_steps == 0 {
                 errs.push(format!("profiles.{name}.max_steps must be at least 1"));
+            }
+            if let Some(schema) = &p.output_schema {
+                if !schema.is_object() {
+                    errs.push(format!("profiles.{name}.output_schema must be a JSON object"));
+                }
+            }
+            if let Some(mp) = &p.model_params {
+                if let Some(top_p) = mp.top_p {
+                    if !(0.0..=1.0).contains(&top_p) {
+                        errs.push(format!("profiles.{name}.model_params.top_p must be between 0 and 1"));
+                    }
+                }
+            }
+            if let Some(pricing) = &p.pricing {
+                if pricing.input_per_1k < 0.0 || pricing.output_per_1k < 0.0 || pricing.cached_input_per_1k < 0.0 {
+                    errs.push(format!("profiles.{name}.pricing values must not be negative"));
+                }
             }
             for r in &p.roles {
                 if !self.roles.contains_key(r) {

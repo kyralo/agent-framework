@@ -21,6 +21,8 @@ class Kind(Enum):
     RESPONSE = "response"
     EVENT = "event"
     CANCEL = "cancel"
+    PING = "ping"
+    PONG = "pong"
 
 
 @dataclass
@@ -104,6 +106,11 @@ class Envelope:
     def event(id_: str, method: str, payload: Any) -> "Envelope":
         """流式增量事件帧：id 是它所属的请求 id。"""
         return Envelope(id=id_, kind=Kind.EVENT, method=method, payload=payload)
+
+    @staticmethod
+    def pong(id_: str) -> "Envelope":
+        """心跳应答：id 与对应 ping 相同。"""
+        return Envelope(id=id_, kind=Kind.PONG)
 
 
 def encode_frame(env: Envelope) -> bytes:

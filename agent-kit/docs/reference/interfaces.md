@@ -33,19 +33,24 @@
 | 类型 | 字段 | 说明 |
 | --- | --- | --- |
 | `Role` | `system` / `user` / `assistant` / `tool` | 消息角色 |
-| `Message` | `role, content, tool_calls[], tool_call_id?` | 一条消息；assistant 消息可带工具调用，tool 消息带对应调用 id |
+| `Message` | `role, content, tool_calls[], tool_call_id?, parts[]?` | 一条消息；assistant 消息可带工具调用，tool 消息带对应调用 id；`parts` 为多模态/推理内容块（空表示纯文本，`content` 是文本投影） |
 | `ToolCall` | `id, name, arguments` | 一次工具调用；`id` 与 `run_id` 组成幂等键 |
+| `ToolCallDelta` | `index, id?, name?, arguments_delta` | 工具调用流式分片；id/name 可能只在首片出现 |
+| `ContentPart` | `type` + `text/mime/data/detail/name/signature` | `text/image/document/audio/reasoning`；reasoning 的 signature 需在工具循环中原样回传 |
 | `ToolSpec` | `name, description, parameters, side_effect, timeout_ms` | 工具自描述；`side_effect ∈ read/write/dangerous` 决定权限走向；`timeout_ms` 由引擎强制执行 |
-| `ToolResult` | `content, is_error` | 错误也以模型可读的文本回传，让模型自我修正 |
-| `LlmRequest` | `messages[], tools[], status_bar?` | 一次模型调用：组装后的上下文 + 可见工具；状态栏为独立字段（不进历史，改写不破坏增量与缓存） |
-| `LlmResponse` | `message` | 模型返回的一条 assistant 消息 |
+| `ToolResult` | `content, is_error, parts[]?` | 错误也以模型可读的文本回传，让模型自我修正；`parts` 支持截图/文档等多模态结果 |
+| `LlmRequest` | `messages[], tools[], status_bar?, params?, response_format?` | 一次模型调用：组装后的上下文 + 可见工具；状态栏为独立字段（不进历史，改写不破坏增量与缓存）；`params` 为采样参数，`response_format` 为结构化输出要求 |
+| `LlmResponse` | `message, total_tokens?, usage?, finish_reason?, structured?` | 模型返回的一条 assistant 消息；`usage` 为 token 明细（引擎优先使用），`structured` 为 adapter 已解析的结构化输出（引擎也会从 content 解析） |
+| `ModelParams` | `temperature?, top_p?, max_tokens?, stop[], tool_choice?, reasoning_effort?, parallel_tool_calls?` | 单次调用的采样参数；缺省用 provider 默认值 |
+| `ResponseFormat` | `name, schema, strict?` | 结构化输出 JSON Schema；引擎在最终答案上校验，失败触发一次纠正轮 |
+| `Usage` | `prompt_tokens, completion_tokens, total_tokens, cached_tokens` | provider 上报的 token 明细；旧事件日志缺省 0 |
 | `CallCtx` | `session_id, run_id, call_id, trace_id, roles` | 贯穿每次调用的上下文；`idempotency_key() = run_id:call_id`；`roles` 为主体的 RBAC 角色 |
-| `ToolResult` | `content, is_error, reference?` | `reference`（id/size/checksum/kind）在结果超过 `limits.result_ref_bytes` 溢盘时由内核填写，历史留摘要，模型用内置 `read_reference` 工具按需读取 |
+| `ToolResult` | `content, is_error, reference?, parts[]?` | `reference`（id/size/checksum/kind）在结果超过 `limits.result_ref_bytes` 溢盘时由内核填写，历史留摘要，模型用内置 `read_reference` 工具按需读取；`parts` 原样保留多模态结果 |
 | `RunState` | 见下 | 一次运行的完整状态，同时是检查点内容 |
 | `Cursor` | `await_model / run_tools{next} / done` | 内循环状态机游标，每次迁移存一次检查点 |
 | `Suspension` | `reason, call_id, tool, nonce` | 挂起信息；`run_id:nonce` 组成一次性恢复令牌 |
 
-`RunState`：`run_id, parent_run_id, session_id, profile, depth, input, messages, notes, steps, cursor, status, pending_calls, answer, suspended, approved_call, roles, todos, revisions, started_at_ms, failure`（`roles/todos/revisions/started_at_ms` 带缺省值，旧检查点兼容）。
+`RunState`：`run_id, parent_run_id, session_id, profile, depth, input, messages, notes, steps, cursor, status, pending_calls, answer, suspended, approved_call, roles, todos, revisions, output_retries, used_tokens, used_cost_micros, started_at_ms, continue_session, failure`（`roles/todos/revisions/output_retries/used_tokens/used_cost_micros/started_at_ms/continue_session` 带缺省值，旧检查点兼容）。
 
 ## capability.llm — `LlmProvider`
 
@@ -62,6 +67,9 @@ pub trait LlmProvider: Send + Sync {
 ```
 
 - **语义**：输入组装好的消息与可见工具，返回一条 assistant 消息（纯文本或工具调用）。失败返回 `Err`，引擎按清单 fallback 处理。
+- **采样参数**：`req.params` 来自 `profile.model_params`；adapter 映射到 provider 字段，不支持时忽略。
+- **结构化输出**：`req.response_format` 来自 `profile.output_schema`；引擎在最终答案上按 schema 校验，失败给模型一次纠正轮，再失败 `AgentError::Structured`。
+- **用量**：`resp.usage` 优先于 `resp.total_tokens`；`finish_reason`/`structured` 可选，引擎透传给 hooks 与事件。
 - **内置 `echo`**：确定性回显——最后一条是工具结果则复述；输入含 "time" 且有 `clock` 工具则调它；否则回显。用于测试与降级。
 - **降级**：插件实现超时/失败且 `fallback: builtin` 时回退到 `echo`；`fallback: fail` 直接报错。
 - **Java**：`spi/LlmProvider`（`complete` 两个重载 + `streaming()`，流式经 `DeltaEmitter`）。
@@ -197,13 +205,16 @@ pub trait StateStore: Send + Sync {
     fn load_run(&self, run_id: &str) -> Result<Option<RunState>>;
     fn save_scratch(&self, session_id: &str, scratch: &BTreeMap<String, Value>) -> Result<()>;
     fn load_scratch(&self, session_id: &str) -> Result<BTreeMap<String, Value>>;
+    // 跨 run 会话历史；默认不支持（save 返回明确错误，continue_session 请求 fail-closed）
+    fn load_session(&self, session_id: &str) -> Result<Option<SessionSnapshot>> { Ok(None) }
+    fn save_session(&self, session: &SessionSnapshot) -> Result<()> { /* unsupported */ }
 }
 ```
 
-- **语义**：状态归引擎，这里只管存取。草稿区受引擎限制（每命名空间 64 KiB、每会话 32 个）。
-- **内置 `in_memory`**：进程内，只保留每个运行的最新检查点；重启即丢失（默认）。
-- **内置 `file`**：**消息级增量追加**——消息按 (run, 下标) 在 `messages.jsonl` 只写一次，每次迁移在 `runs.jsonl` 追加一条轻量状态行（引用消息而非内联），每步写入量 O(新增消息) 而非 O(全部历史)；加载时重放日志重建。草稿区每会话一个 JSON 文件；基座重启后仍能 load/resume。
-- **内置 `sqlite`**：SQLite（WAL + 事务）持久化；事件总线逐事件落盘（`attribute`/`inspect` 的数据源）、blob GC 扫活跃引用；装配时保留直引供后端特定能力使用。
+- **语义**：状态归引擎，这里只管存取。草稿区受引擎限制（每命名空间 64 KiB、每会话 32 个）。`SessionSnapshot` 是跨 run 的完整消息历史，由 `continue_session=true` 的根 run 加载并在成功结束后整体写回；版本号用于后续乐观并发/分叉。
+- **内置 `in_memory`**：进程内，只保留每个运行的最新检查点；重启即丢失（默认）。同时支持进程内会话快照。
+- **内置 `file`**：**消息级增量追加**——消息按 (run, 下标) 在 `messages.jsonl` 只写一次，每次迁移在 `runs.jsonl` 追加一条轻量状态行（引用消息而非内联），每步写入量 O(新增消息) 而非 O(全部历史)；加载时重放日志重建。草稿区每会话一个 JSON 文件；会话快照在 `sessions/<id>.json`（临时文件 + rename）；基座重启后仍能 load/resume。
+- **内置 `sqlite`**：SQLite（WAL + 事务）持久化；事件总线逐事件落盘（`attribute`/`inspect` 的数据源）、blob GC 扫活跃引用、会话快照存 `sessions` 表；装配时保留直引供后端特定能力使用。
 - **扩展示例 `PostgreSQL`**：JSONB 整值覆盖写（检查点/草稿区），见 [pg-state-store 指南](../guides/pg-state-store.md)——内核零改动零依赖，事件日志/run_index 仍在内核侧本地 sqlite。
 
 ## foundation.sandbox — `Sandbox`

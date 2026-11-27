@@ -11,7 +11,8 @@ spi        契约接口：Tool / LlmProvider / Hook(六类) / PermissionPolicy /
            Planner / MemoryStore / Evaluator / Guardrail / Sandbox / StateStore / Tracer / DeltaEmitter
 adapters   OpenAI / Anthropic / Gemini 适配器（把 SPI 接到具体模型 API；后两者为 Python 参考实现）
 protocol   帧编解码 + Envelope（与基座 transport 对齐）
-model      Message / Role / ToolSpec / ToolResult / CallContext / LlmRequest/Response
+model      Message / Role / ToolSpec / ToolResult / CallContext / LlmRequest/Response /
+           ModelParams / ResponseFormat / Usage
 ```
 
 ## 入口（AgentKit）

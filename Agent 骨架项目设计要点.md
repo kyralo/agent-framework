@@ -438,7 +438,7 @@ capability-pack/
 | --- | --- | --- |
 | 编排开销 | 微秒级（实测） | 毫秒级：一份第三方 RAG 基准测得 LangChain 约 10 ms、LangGraph 约 14 ms，排除了 LLM 与外部调用（来源：AIMultiple，2026 年 1 月更新；工作负载不同，仅作量级参考） |
 | 扩展调用成本 | 每次跨进程一跳，约 14 到 35 µs 加序列化，语言无关 | 进程内函数调用，限 Python/JS |
-| 并发 | 同步加线程；普通连接多路复用，TLS 插件串行，控制连接串行 | 异步原生 |
+| 并发 | 同步加线程；普通连接与 Unix TLS 插件连接多路复用（split I/O driver），非 Unix TLS 退回串行；控制连接明文并发、TLS 串行 | 异步原生 |
 | 流式、并行工具 | 有（llm.delta 流式事件；只读工具/delegate 按 parallel_tools 并行，写类串行） | 有 |
 | 状态与检查点 | 内存/file/sqlite/远端后端；检查点版本化与恢复 | 可接持久化后端 |
 | 生态 | 内置 echo + 多类工具；SDK 提供 OpenAI 兼容适配器（Anthropic 等原生适配待补） | 大量模型与工具集成 |
@@ -543,7 +543,7 @@ ReAct 可以写成一张图：两个节点（模型、工具）加一条条件�
 
 ## 十、实现状态
 
-Rust 基座已按第九节的划分重构，并实现了阶段 0 与阶段 1。编译无警告，Rust 311 个测试声明 / 306 个实跑（`--all-features --features test-tls`，含 5 个 ignored bench）；三语言对外扩展层各有单元测试：Java 37 个（JUnit/Maven）、Python 37 个（仅标准库 unittest）、TypeScript 26 个（tsc + node:test）；RBAC 的指派、继承、隐藏、审批与 miss 回退均有行为测试；端到端脚本 12 个场景通过（三种语言各自作为入口拉起基座 + 三语言四范式流水线：一条 ParadigmLlm 按消息内容路由 writer/checker/critic 三种角色，流水线 Plan → fetch_data → delegate(checker) → 写 v1 → critic 打回 → 写 v2 → PASS，演示范式按场景组合而非并列使用）。
+Rust 基座已按第九节的划分重构，并实现了阶段 0 与阶段 1。编译无警告，Rust 339 个测试声明 / 334 个实跑（`--all-features --features test-tls`，含 5 个 ignored bench）；三语言对外扩展层各有单元测试：Java 38 个（JUnit/Maven）、Python 42 个（仅标准库 unittest）、TypeScript 27 个（tsc + node:test）；RBAC 的指派、继承、隐藏、审批与 miss 回退均有行为测试；端到端脚本 13 个场景通过（三种语言各自作为入口拉起基座 + 三语言四范式流水线：一条 ParadigmLlm 按消息内容路由 writer/checker/critic 三种角色，流水线 Plan → fetch_data → delegate(checker) → 写 v1 → critic 打回 → 写 v2 → PASS，演示范式按场景组合而非并列使用）。
 
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
@@ -571,8 +571,8 @@ Rust 基座已按第九节的划分重构，并实现了阶段 0 与阶段 1。�
 - 恢复后的预算按”总步数减去已用步数”重新计算，不随检查点保存。
 - 子运行不能挂起：子运行里需要审批的调用直接按拒绝处理。
 - 检查点默认在内存；清单选 state_store: file 后追加写落盘、基座重启可恢复（仍是整状态，不是增量快照）。
-- 没有心跳与断线重连；大结果仍走 JSON 文本帧（传引用未做，见第八节第 5、6 项）。
-- 控制连接上同一时刻只有一个在途任务，事件在调用结束时一次性返回（llm.delta 已进事件流，但仍非实时推送）。
+- 插件连接有心跳（ping/pong，`AGENT_KIT_HEARTBEAT_MS`）与断线重连（SDK 指数退避，内核原地 rebind）；控制连接没有心跳/重连，断开设定基座退出。大结果仍走 JSON 文本帧（超限传引用已做；二进制编码未做）。
+- 控制连接：普通 TCP 与 Unix TLS 支持并发 `agent.run` 与 `agent.cancel`；无法拆分的流仍串行。事件在调用结束时一次性返回（llm.delta 已进事件流，但仍非实时推送）。
 
 ## 十一、下一步
 

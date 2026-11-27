@@ -89,6 +89,7 @@ public final class ControlClient implements AutoCloseable {
             com.fasterxml.jackson.databind.node.ArrayNode arr = payload.putArray("roles");
             options.roles().forEach(arr::add);
         }
+        if (options.continueSession()) payload.put("continue_session", true);
         return Json.MAPPER.treeToValue(call("run", payload).payload(), RunResult.class);
     }
 
@@ -116,6 +117,12 @@ public final class ControlClient implements AutoCloseable {
     /** 列举基座内全部活跃运行（running/suspended）。 */
     public synchronized JsonNode listRuns() throws IOException {
         return call("list_runs", Json.MAPPER.createObjectNode()).payload();
+    }
+
+    /** 取消一个活跃运行（协作式：下一步边界生效）。 */
+    public synchronized boolean cancel(String runId) throws IOException {
+        var payload = Json.MAPPER.createObjectNode().put("run_id", runId);
+        return call("cancel", payload).payload().path("cancelled").asBoolean(false);
     }
 
     public synchronized JsonNode status() throws IOException {

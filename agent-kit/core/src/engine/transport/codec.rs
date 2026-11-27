@@ -5,7 +5,7 @@ use crate::error::{AgentError, Result};
 
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
-pub fn write_frame<W: Write>(w: &mut W, env: &Envelope) -> Result<()> {
+pub fn write_frame<W: Write + ?Sized>(w: &mut W, env: &Envelope) -> Result<()> {
     let body = serde_json::to_vec(env)?;
     if body.len() > MAX_FRAME {
         return Err(AgentError::Pipeline(format!("frame too large: {} bytes", body.len())));

@@ -17,6 +17,7 @@ pub struct Metrics {
     pub runs_suspended: AtomicU64,
     pub llm_calls_total: AtomicU64,
     pub llm_tokens_total: AtomicU64,
+    pub llm_cost_micros_total: AtomicU64,
     pub tool_calls_total: AtomicU64,
     pub tool_errors_total: AtomicU64,
     pub pipeline_messages_total: AtomicU64,
@@ -52,6 +53,7 @@ impl Metrics {
         m("agent_kit_runs_suspended_total", "Total suspended runs", "counter", self.runs_suspended.load(Ordering::Relaxed));
         m("agent_kit_llm_calls_total", "Total LLM calls", "counter", self.llm_calls_total.load(Ordering::Relaxed));
         m("agent_kit_llm_tokens_total", "Total tokens consumed", "counter", self.llm_tokens_total.load(Ordering::Relaxed));
+        m("agent_kit_llm_cost_micros_total", "Total LLM cost in micro-USD (requires profile.pricing)", "counter", self.llm_cost_micros_total.load(Ordering::Relaxed));
         m("agent_kit_tool_calls_total", "Total tool calls", "counter", self.tool_calls_total.load(Ordering::Relaxed));
         m("agent_kit_tool_errors_total", "Total tool errors", "counter", self.tool_errors_total.load(Ordering::Relaxed));
         m("agent_kit_pipeline_messages_total", "Total pipeline messages", "counter", self.pipeline_messages_total.load(Ordering::Relaxed));

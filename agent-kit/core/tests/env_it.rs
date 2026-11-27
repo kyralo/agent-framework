@@ -159,7 +159,7 @@ fn async_delegate_persists_and_recovers_after_restart() {
             } else {
                 q.front().cloned().expect("script 队列为空")
             };
-            Ok(agent_kit::contracts::LlmResponse { message: msg, total_tokens: 0 })
+            Ok(agent_kit::contracts::LlmResponse::new(msg))
         }
     }
     rt1.llm = Arc::new(SeqScript {
@@ -182,12 +182,11 @@ fn async_delegate_persists_and_recovers_after_restart() {
     impl agent_kit::contracts::LlmProvider for SubScript {
         fn name(&self) -> &str { "sub" }
         fn complete(&self, _c: &agent_kit::contracts::CallCtx, _r: &agent_kit::contracts::LlmRequest) -> agent_kit::error::Result<agent_kit::contracts::LlmResponse> {
-            Ok(agent_kit::contracts::LlmResponse {
-                message: agent_kit::contracts::Message::assistant_tool_calls(vec![agent_kit::contracts::ToolCall {
+            Ok(agent_kit::contracts::LlmResponse::new(
+                agent_kit::contracts::Message::assistant_tool_calls(vec![agent_kit::contracts::ToolCall {
                     id: "s1".into(), name: "latch_wait".into(), arguments: json!({}),
                 }]),
-                total_tokens: 0,
-            })
+            ))
         }
     }
     rt1.llm_models.insert("sub".into(), Arc::new(SubScript));
@@ -200,6 +199,7 @@ fn async_delegate_persists_and_recovers_after_restart() {
             session_id: Some("s-recover".into()),
             roles: vec![],
             parent: None,
+            continue_session: false,
         }).unwrap()
     });
     // 等父运行登记并委派（轮询注册表直到出现 child）

@@ -20,6 +20,84 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
+/// 工具调用流式增量：id/name 可能只在首个分片出现，arguments_delta 是 JSON 片段。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallDelta {
+    pub index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub arguments_delta: String,
+}
+
+/// 流式增量事件：文本 / 推理 / 工具调用分片。
+#[derive(Debug, Clone, PartialEq)]
+pub enum LlmDelta {
+    Text(String),
+    Reasoning(String),
+    ToolCall(ToolCallDelta),
+}
+
+/// 多模态内容块。`Message.content` 始终是文本投影（日志/压缩/旧插件用），
+/// `parts` 非空时由 v2 适配器优先使用；旧插件忽略 `parts` 仍能拿到文本。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text { text: String },
+    /// base64 编码的图片；`detail` 透传 provider（如 low/high/auto）。
+    Image {
+        mime: String,
+        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// base64 编码的文档（PDF/text 等）。
+    Document {
+        mime: String,
+        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    Audio { mime: String, data: String },
+    /// 推理块：`signature` 需在工具循环中原样回传（Anthropic thinking 等）。
+    Reasoning {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+}
+
+impl ContentPart {
+    pub fn text_text(text: impl Into<String>) -> Self {
+        ContentPart::Text { text: text.into() }
+    }
+
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            ContentPart::Text { text } => Some(text),
+            ContentPart::Reasoning { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    pub fn is_media(&self) -> bool {
+        matches!(self, ContentPart::Image { .. } | ContentPart::Document { .. } | ContentPart::Audio { .. })
+    }
+
+    /// 上下文预算的字符折算：文本按实际长度；媒体按固定估算；推理含签名开销。
+    pub fn weight_chars(&self) -> usize {
+        match self {
+            ContentPart::Text { text } => text.chars().count(),
+            ContentPart::Reasoning { text, signature } => text.chars().count() + signature.as_ref().map(|s| s.len()).unwrap_or(0) + 16,
+            ContentPart::Image { .. } => 4_000,
+            ContentPart::Document { .. } => 8_000,
+            ContentPart::Audio { .. } => 4_000,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
@@ -29,11 +107,14 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// 多模态/推理内容块；空表示纯文本（`content` 即全部内容）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<ContentPart>,
 }
 
 impl Message {
     fn plain(role: Role, content: impl Into<String>) -> Self {
-        Message { role, content: content.into(), tool_calls: vec![], tool_call_id: None }
+        Message { role, content: content.into(), tool_calls: vec![], tool_call_id: None, parts: vec![] }
     }
     pub fn system(content: impl Into<String>) -> Self {
         Self::plain(Role::System, content)
@@ -45,10 +126,31 @@ impl Message {
         Self::plain(Role::Assistant, content)
     }
     pub fn assistant_tool_calls(calls: Vec<ToolCall>) -> Self {
-        Message { role: Role::Assistant, content: String::new(), tool_calls: calls, tool_call_id: None }
+        Message { role: Role::Assistant, content: String::new(), tool_calls: calls, tool_call_id: None, parts: vec![] }
+    }
+    pub fn assistant_tool_calls_with_parts(calls: Vec<ToolCall>, parts: Vec<ContentPart>) -> Self {
+        Message { role: Role::Assistant, content: String::new(), tool_calls: calls, tool_call_id: None, parts }
     }
     pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
-        Message { role: Role::Tool, content: content.into(), tool_calls: vec![], tool_call_id: Some(call_id.into()) }
+        Message { role: Role::Tool, content: content.into(), tool_calls: vec![], tool_call_id: Some(call_id.into()), parts: vec![] }
+    }
+
+    /// 带内容块的消息：`content` 由文本/推理块投影，保证旧插件与日志仍可读。
+    pub fn with_parts(role: Role, content: impl Into<String>, parts: Vec<ContentPart>) -> Self {
+        Message { role, content: content.into(), tool_calls: vec![], tool_call_id: None, parts }
+    }
+
+    pub fn tool_result_parts(call_id: impl Into<String>, content: impl Into<String>, parts: Vec<ContentPart>) -> Self {
+        Message { role: Role::Tool, content: content.into(), tool_calls: vec![], tool_call_id: Some(call_id.into()), parts }
+    }
+
+    /// 文本投影：parts 非空时拼接 text/reasoning；否则返回 content。
+    pub fn text_projection(&self) -> String {
+        if self.parts.is_empty() {
+            self.content.clone()
+        } else {
+            self.parts.iter().filter_map(|p| p.as_text()).collect::<Vec<_>>().join("\n")
+        }
     }
 }
 
@@ -128,16 +230,67 @@ pub struct ToolResult {
     /// 超过阈值时引擎把内容溢盘，这里只留引用（历史里是摘要文本）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<ResultRef>,
+    /// 多模态工具结果（如截图/文档）；空表示纯文本。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<ContentPart>,
 }
 
 impl ToolResult {
     pub fn ok(content: impl Into<String>) -> Self {
-        ToolResult { content: content.into(), is_error: false, reference: None }
+        ToolResult { content: content.into(), is_error: false, reference: None, parts: vec![] }
     }
     /// 错误以模型可读的文本回传，让模型有机会自我修正。
     pub fn error(content: impl Into<String>) -> Self {
-        ToolResult { content: content.into(), is_error: true, reference: None }
+        ToolResult { content: content.into(), is_error: true, reference: None, parts: vec![] }
     }
+    pub fn ok_with_parts(content: impl Into<String>, parts: Vec<ContentPart>) -> Self {
+        ToolResult { content: content.into(), is_error: false, reference: None, parts }
+    }
+}
+
+/// 单次模型调用的采样参数。字段为 None/空时由 adapter 使用 provider 默认值。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelParams {
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub top_p: Option<f64>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub stop: Vec<String>,
+    /// "auto" / "none" / "required" 或具体工具名（provider 支持时映射）。
+    #[serde(default)]
+    pub tool_choice: Option<String>,
+    /// 推理模型强度提示（OpenAI reasoning_effort 等）。
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
+}
+
+/// 结构化输出要求：引擎在模型返回后按 `schema` 校验，失败可触发一次纠正轮。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseFormat {
+    pub name: String,
+    pub schema: Value,
+    #[serde(default)]
+    pub strict: bool,
+}
+
+/// provider 上报的 token 用量明细（total_tokens 为 0 时引擎回退到 LlmResponse.total_tokens）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +302,12 @@ pub struct LlmRequest {
     /// 独立于对话历史——每步变化不破坏增量传输的前缀匹配与 KV Cache。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_bar: Option<String>,
+    /// 本次调用的采样参数（profile.model_params）；None 用 provider 默认。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<ModelParams>,
+    /// 结构化输出 schema；引擎在最终答案上校验。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormat>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,11 +316,25 @@ pub struct LlmResponse {
     /// 本次调用的 token 用量（provider 填写；0 表示未报告）。
     #[serde(default)]
     pub total_tokens: u64,
+    /// 明细用量；存在时引擎优先使用它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    /// provider 的结束原因（stop/length/tool_calls/...）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    /// adapter 已解析的结构化输出（可选；引擎也会从 content 解析）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured: Option<Value>,
 }
 
 impl LlmResponse {
     pub fn new(message: Message) -> Self {
-        LlmResponse { message, total_tokens: 0 }
+        LlmResponse { message, total_tokens: 0, usage: None, finish_reason: None, structured: None }
+    }
+
+    /// 便捷构造：只上报总量（无明细 usage）。
+    pub fn with_tokens(message: Message, total_tokens: u64) -> Self {
+        LlmResponse { message, total_tokens, usage: None, finish_reason: None, structured: None }
     }
 }
 
@@ -271,10 +444,22 @@ pub struct RunState {
     /// 评审门已消耗的修订次数，随检查点保存。
     #[serde(default)]
     pub revisions: u32,
+    /// 结构化输出校验失败后的纠正轮次数（硬顶 1），随检查点保存。
+    #[serde(default)]
+    pub output_retries: u32,
+    /// 本 run 已消耗的 token / 成本（微美元）；恢复时据此重建剩余预算。
+    #[serde(default)]
+    pub used_tokens: u64,
+    #[serde(default)]
+    pub used_cost_micros: u64,
     /// 运行开始的 Unix 毫秒时间戳，随检查点保存：恢复后据此计算 `run_timeout_ms`
     /// 的剩余时限，而不是把整个时限重新送给一次恢复的运行。旧检查点缺省 0（视为不限时）。
     #[serde(default)]
     pub started_at_ms: u64,
+    /// 本次运行是否参与会话历史：true 时启动加载 `SessionSnapshot`、成功结束写回。
+    /// 旧检查点缺省 false（保持"每个 run 独立"的旧行为）。
+    #[serde(default)]
+    pub continue_session: bool,
     /// 检查点格式版本。旧检查点（无此字段）按当前版本对待——迄今为止的格式变更
     /// 都是"新增带缺省值的字段"，向后兼容；高于引擎支持版本的检查点拒绝加载。
     #[serde(default = "default_run_state_version")]
@@ -286,4 +471,21 @@ impl RunState {
     pub fn resume_token(&self) -> Option<String> {
         self.suspended.as_ref().map(|s| format!("{}:{}", self.run_id, s.nonce))
     }
+}
+
+/// 会话快照：跨 run 的完整消息历史。引擎只负责读写与拼装，不解释业务含义。
+///
+/// v1 每次成功 run 整体覆盖保存（简单、后端无关）；消息级增量留到后续版本，
+/// 与 `RunState` 的检查点增量策略解耦。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub session_id: String,
+    #[serde(default)]
+    pub messages: Vec<Message>,
+    /// 快照版本（每次保存 +1），供后续乐观并发/分叉使用。
+    #[serde(default)]
+    pub version: u64,
+    /// 最后写入的 Unix 毫秒时间戳。
+    #[serde(default)]
+    pub updated_at_ms: u64,
 }

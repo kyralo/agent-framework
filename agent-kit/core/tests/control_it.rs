@@ -4,6 +4,7 @@
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::thread;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agent_kit::manifest::Manifest;
@@ -313,4 +314,94 @@ fn unknown_profile_over_control_is_a_run_failure() {
     write_frame(&mut c, &request("a", "run", json!({ "input": "x", "profile": "ghost" }))).unwrap();
     let r = read_response(&mut c, "a").0;
     assert_eq!(r.error.unwrap().code, "run_failed");
+}
+
+#[test]
+fn control_runs_concurrently() {
+    let server = start_server(Some("secret"));
+    let (plugin, ack) = hello(
+        server.local_addr(),
+        json!({ "protocol": 1, "plugin": "fake", "token": "secret",
+                "capabilities": { "multiplex": true }, "max_in_flight": 2,
+                "implements": [ { "slot": "llm", "mode": "replace" } ] }),
+    );
+    assert_eq!(ack.payload["accepted"].as_array().unwrap().len(), 1);
+    let mut reader = plugin.try_clone().unwrap();
+    let writer = Arc::new(std::sync::Mutex::new(plugin));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let peak2 = peak.clone();
+    thread::spawn(move || {
+        while let Ok(Some(req)) = read_frame(&mut reader) {
+            let writer = writer.clone();
+            let in_flight = in_flight.clone();
+            let peak = peak2.clone();
+            thread::spawn(move || {
+                if req.slot == "llm" {
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(300));
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                }
+                let payload = json!({ "message": { "role": "assistant", "content": "done" } });
+                if let Ok(mut w) = writer.lock() {
+                    let _ = write_frame(&mut *w, &env(Kind::Response, &req.id, payload));
+                }
+            });
+        }
+    });
+    let (mut c, _) = hello(server.local_addr(), json!({ "protocol": 1, "role": "control", "token": "secret" }));
+
+    write_frame(&mut c, &request("r1", "run", json!({ "input": "one" }))).unwrap();
+    write_frame(&mut c, &request("r2", "run", json!({ "input": "two" }))).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    while seen.len() < 2 {
+        let frame = read_frame(&mut c).unwrap().unwrap();
+        if frame.kind == Kind::Event {
+            continue;
+        }
+        if frame.kind == Kind::Response {
+            assert!(frame.error.is_none(), "{:?}", frame.error);
+            seen.insert(frame.id.clone());
+        }
+    }
+    assert!(peak.load(Ordering::SeqCst) >= 2, "两个 run 应同时在途模型调用");
+}
+
+#[test]
+fn control_continue_session_loads_prior_messages() {
+    let server = start_server(Some("secret"));
+    // 插件把收到的全部消息拼进回答：第二轮能看到第一轮的 user/assistant 才说明历史被加载。
+    let (mut plugin, ack) = hello(
+        server.local_addr(),
+        json!({ "protocol": 1, "plugin": "fake", "token": "secret",
+                "implements": [ { "slot": "llm", "mode": "replace" } ] }),
+    );
+    assert_eq!(ack.payload["accepted"].as_array().unwrap().len(), 1);
+    thread::spawn(move || {
+        while let Ok(Some(req)) = read_frame(&mut plugin) {
+            let msgs = req.payload["messages"].as_array().unwrap();
+            let joined = msgs.iter()
+                .map(|m| m["content"].as_str().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("|");
+            let payload = json!({ "message": { "role": "assistant", "content": format!("history:{joined}") } });
+            write_frame(&mut plugin, &env(Kind::Response, &req.id, payload)).unwrap();
+        }
+    });
+
+    let (mut c, _) = hello(server.local_addr(), json!({ "protocol": 1, "role": "control", "token": "secret" }));
+    write_frame(&mut c, &request("s1", "run", json!({
+        "input": "first", "session_id": "s-continue", "continue_session": true
+    }))).unwrap();
+    let (first, _) = read_response(&mut c, "s1");
+    assert!(first.payload["answer"].as_str().unwrap().contains("first"));
+
+    write_frame(&mut c, &request("s2", "run", json!({
+        "input": "second", "session_id": "s-continue", "continue_session": true
+    }))).unwrap();
+    let (second, _) = read_response(&mut c, "s2");
+    let answer = second.payload["answer"].as_str().unwrap();
+    assert!(answer.contains("first"), "第二轮应加载第一轮历史: {answer}");
+    assert!(answer.contains("second"));
 }

@@ -4,9 +4,10 @@
 #![cfg(feature = "test-tls")]
 
 use std::net::TcpStream;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_kit::manifest::Manifest;
 use agent_kit::pipeline::codec::{read_frame, write_frame};
@@ -122,6 +123,186 @@ fn multi_token_auth_accepts_any_listed_token() {
         let ok = ack.payload.get("error").is_none();
         assert_eq!(ok, expect_ok, "{id}: {token:?} -> {ack:?}");
     }
+}
+
+#[test]
+fn tls_plugin_multiplex_overlaps_requests() {
+    let (cert, key) = generate_certs();
+    let dir = std::env::temp_dir().join(format!("akit-tls-mux-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, cert.pem().into_bytes()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem().into_bytes()).unwrap();
+
+    let manifest = Arc::new(Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,"layers":{"capability":{"llm":{"extensions":[{"plugin":"tlsmux","mode":"replace","required":true}]}}}}"#,
+    ).unwrap());
+    let acceptor = TlsConfig { cert_path, key_path }.server_acceptor().unwrap();
+    let server = PipelineServer::start_with_tls(manifest, "127.0.0.1:0", None, Some(acceptor)).unwrap();
+
+    let tcp = TcpStream::connect(server.local_addr()).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let conn = Conn::Boxed(Box::new(rustls::StreamOwned::new(tls_client(&cert), tcp))
+        as Box<dyn agent_kit::engine::transport::tls::ReadWrite + Send>);
+    let shared = Arc::new(Mutex::new(conn));
+    {
+        let mut g = shared.lock().unwrap();
+        let hello = json!({ "protocol": 1, "role": "plugin", "plugin": "tlsmux", "version": "0.1.0",
+            "capabilities": { "multiplex": true }, "max_in_flight": 4,
+            "implements": [ { "slot": "llm", "mode": "replace" } ] });
+        write_frame(&mut *g, &Envelope { v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload: hello, error: None, deadline_ms: None }).unwrap();
+        let ack = read_frame(&mut *g).unwrap().unwrap();
+        assert_eq!(ack.kind, Kind::HelloAck);
+        assert!(ack.payload.get("error").is_none(), "{:?}", ack.payload);
+    }
+    for _ in 0..100 {
+        if server.plugin("tlsmux").is_some() { break; }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let plugin = server.plugin("tlsmux").expect("TLS multiplex plugin registered");
+
+    // 插件侧：同一 TLS 连接上读请求、按请求起线程延迟响应（写端加锁）。
+    // 在途计数与历史峰值必须分开：同一个原子先 add 再 fetch_max(now) 等于没记峰值。
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let in_flight2 = in_flight.clone();
+    let peak2 = peak.clone();
+    let reader = shared.clone();
+    let responder = shared.clone();
+    thread::spawn(move || {
+        // 只读本轮两个请求：读循环退出后响应线程才能拿到同一 TLS 连接的写锁
+        // （客户端 rustls 流不可拆分；这里刻意只验证服务端 TLS split driver）。
+        let mut handled = 0;
+        while handled < 2 {
+            let env = {
+                let mut g = reader.lock().unwrap();
+                match read_frame(&mut *g) {
+                    Ok(Some(e)) => e,
+                    _ => break,
+                }
+            };
+            if env.kind != Kind::Request { continue; }
+            handled += 1;
+            let writer = responder.clone();
+            let in_flight = in_flight2.clone();
+            let peak = peak2.clone();
+            thread::spawn(move || {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(300));
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                let payload = json!({ "message": { "role": "assistant", "content": "ok" } });
+                let mut g = writer.lock().unwrap();
+                let _ = write_frame(&mut *g, &Envelope::response(&env.id, payload));
+            });
+        }
+    });
+
+    let started = Instant::now();
+    let p1 = plugin.clone();
+    let h1 = thread::spawn(move || p1.call_timeout("llm", "complete", "t1", json!({"messages": [{"role":"user","content":"a"}], "tools": []}), Duration::from_secs(5)).unwrap());
+    let p2 = plugin.clone();
+    let h2 = thread::spawn(move || p2.call_timeout("llm", "complete", "t2", json!({"messages": [{"role":"user","content":"b"}], "tools": []}), Duration::from_secs(5)).unwrap());
+    h1.join().unwrap();
+    h2.join().unwrap();
+    assert!(peak.load(Ordering::SeqCst) >= 2, "TLS 插件连接应有两个在途请求");
+    assert!(started.elapsed() < Duration::from_millis(550), "TLS 多路复用未重叠: {:?}", started.elapsed());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// TLS 控制连接也走 split I/O：同一连接上两个 run 必须并发执行，
+/// 而不是旧实现的"控制循环内同步执行"。
+#[test]
+fn tls_control_connection_runs_requests_concurrently() {
+    let (cert, key) = generate_certs();
+    let dir = std::env::temp_dir().join(format!("akit-tls-ctrl-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, cert.pem().into_bytes()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem().into_bytes()).unwrap();
+
+    let manifest = Arc::new(Manifest::parse(
+        r#"{"manifest_version":1,"protocol_version":1,"layers":{"capability":{"llm":{"extensions":[{"plugin":"tlsrun","mode":"replace","required":true}]}}}}"#,
+    ).unwrap());
+    let acceptor = TlsConfig { cert_path, key_path }.server_acceptor().unwrap();
+    let server = PipelineServer::start_with_tls(manifest, "127.0.0.1:0", None, Some(acceptor)).unwrap();
+
+    // 插件：TLS 连接，每个 llm 请求延迟 300ms；两个 run 并发时总耗时 ≈300ms。
+    let tcp = TcpStream::connect(server.local_addr()).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let plugin_conn = Conn::Boxed(Box::new(rustls::StreamOwned::new(tls_client(&cert), tcp))
+        as Box<dyn agent_kit::engine::transport::tls::ReadWrite + Send>);
+    let plugin_shared = Arc::new(Mutex::new(plugin_conn));
+    {
+        let mut g = plugin_shared.lock().unwrap();
+        let hello = json!({ "protocol": 1, "role": "plugin", "plugin": "tlsrun", "version": "0.1.0",
+            "capabilities": { "multiplex": true }, "max_in_flight": 4,
+            "implements": [ { "slot": "llm", "mode": "replace" } ] });
+        write_frame(&mut *g, &Envelope { v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload: hello, error: None, deadline_ms: None }).unwrap();
+        let ack = read_frame(&mut *g).unwrap().unwrap();
+        assert_eq!(ack.kind, Kind::HelloAck);
+        assert!(ack.payload.get("error").is_none(), "{:?}", ack.payload);
+    }
+    server.wait_for(&["tlsrun".to_string()], Duration::from_secs(2));
+    assert!(server.plugin("tlsrun").is_some(), "TLS 插件必须注册成功");
+
+    let reader = plugin_shared.clone();
+    let responder = plugin_shared.clone();
+    thread::spawn(move || {
+        let mut handled = 0;
+        while handled < 2 {
+            let env = {
+                let mut g = reader.lock().unwrap();
+                match read_frame(&mut *g) {
+                    Ok(Some(e)) => e,
+                    _ => break,
+                }
+            };
+            if env.kind != Kind::Request {
+                continue;
+            }
+            handled += 1;
+            let writer = responder.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(300));
+                let payload = json!({ "message": { "role": "assistant", "content": "ok" } });
+                let mut g = writer.lock().unwrap();
+                let _ = write_frame(&mut *g, &Envelope::response(&env.id, payload));
+            });
+        }
+    });
+
+    // 控制连接（同一个 TLS 监听）：连发两个 run，再收两个响应。
+    let raw = TcpStream::connect(server.local_addr()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut c = Conn::Boxed(Box::new(rustls::StreamOwned::new(tls_client(&cert), raw))
+        as Box<dyn agent_kit::engine::transport::tls::ReadWrite + Send>);
+    write_frame(&mut c, &control_hello("h2", None)).unwrap();
+    let cack = read_frame(&mut c).unwrap().unwrap();
+    assert_eq!(cack.kind, Kind::HelloAck);
+    assert!(cack.payload.get("error").is_none(), "{:?}", cack.payload);
+
+    let started = Instant::now();
+    write_frame(&mut c, &Envelope::request("r1", "agent", "run", "", json!({ "input": "a" }))).unwrap();
+    write_frame(&mut c, &Envelope::request("r2", "agent", "run", "", json!({ "input": "b" }))).unwrap();
+
+    let mut done = 0;
+    while done < 2 {
+        let env = read_frame(&mut c).unwrap().unwrap();
+        if env.kind == Kind::Event {
+            continue;
+        }
+        assert_eq!(env.kind, Kind::Response, "{env:?}");
+        assert!(env.error.is_none(), "{:?}", env.error);
+        assert_eq!(env.payload["status"], "finished");
+        assert_eq!(env.payload["answer"], "ok");
+        done += 1;
+    }
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(550), "TLS 控制面未并发执行两个 run: {elapsed:?}");
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

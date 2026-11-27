@@ -1,4 +1,4 @@
-use crate::contracts::model::{CallCtx, LlmRequest, LlmResponse};
+use crate::contracts::model::{CallCtx, LlmDelta, LlmRequest, LlmResponse};
 use crate::error::Result;
 
 /// 模型层。单实现槽位。
@@ -26,5 +26,16 @@ pub trait LlmProvider: Send + Sync {
             on_delta(&resp.message.content)?;
         }
         Ok(resp)
+    }
+
+    /// v2 流式调用：文本 / 推理 / 工具调用分片统一经 `on_delta` 发出。
+    /// 默认实现回退到 legacy 文本流，旧 provider 不改代码即可继续工作。
+    fn complete_stream_events(
+        &self,
+        ctx: &CallCtx,
+        req: &LlmRequest,
+        on_delta: &mut dyn FnMut(LlmDelta) -> Result<()>,
+    ) -> Result<LlmResponse> {
+        self.complete_stream(ctx, req, &mut |text| on_delta(LlmDelta::Text(text.to_string())))
     }
 }

@@ -34,12 +34,15 @@ public final class AgentKit implements AutoCloseable {
     private final Process base;
     private final PluginRuntime plugin;
     private final ControlClient control;
+    private final java.util.concurrent.atomic.AtomicBoolean closing;
     private volatile boolean closed;
 
-    private AgentKit(Process base, PluginRuntime plugin, ControlClient control) {
+    private AgentKit(Process base, PluginRuntime plugin, ControlClient control,
+                     java.util.concurrent.atomic.AtomicBoolean closing) {
         this.base = base;
         this.plugin = plugin;
         this.control = control;
+        this.closing = closing;
     }
 
     public static Builder builder() {
@@ -110,14 +113,18 @@ public final class AgentKit implements AutoCloseable {
                 String host = addr.substring(0, colon);
                 int port = Integer.parseInt(addr.substring(colon + 1));
 
+                java.util.concurrent.atomic.AtomicBoolean closing =
+                        new java.util.concurrent.atomic.AtomicBoolean(false);
                 if (plugin != null) {
                     plugin.connect(host, port, token, 5_000, tls, tlsInsecure);
-                    Thread serveThread = new Thread(() -> serveQuietly(plugin), "agentkit-plugin");
+                    Thread serveThread = new Thread(
+                            () -> serveWithReconnect(plugin, host, port, token, tls, tlsInsecure, proc, closing),
+                            "agentkit-plugin");
                     serveThread.setDaemon(true);
                     serveThread.start();
                 }
                 ControlClient control = ControlClient.connect(host, port, token, tls, tlsInsecure);
-                return new AgentKit(proc, plugin, control);
+                return new AgentKit(proc, plugin, control, closing);
             } catch (IOException | InterruptedException | RuntimeException e) {
                 proc.destroyForcibly();
                 throw e;
@@ -166,11 +173,38 @@ public final class AgentKit implements AutoCloseable {
         }
     }
 
-    private static void serveQuietly(PluginRuntime plugin) {
-        try {
-            plugin.serve();
-        } catch (IOException e) {
-            // 基座退出或连接关闭时读循环会结束，属于正常收尾
+    /**
+     * 插件服务循环：连接断开（心跳超时/传输错误）后指数退避重连并重新握手，
+     * 直到 close() 或基座进程退出。同名重连由基座原地 rebind，槽位无需重装。
+     */
+    private static void serveWithReconnect(PluginRuntime plugin, String host, int port, String token,
+                                           boolean tls, boolean tlsInsecure, Process base,
+                                           java.util.concurrent.atomic.AtomicBoolean closing) {
+        long backoffMs = 100;
+        while (!closing.get() && base.isAlive()) {
+            try {
+                plugin.serve();
+            } catch (IOException e) {
+                // 连接关闭，走重连
+            }
+            if (closing.get() || !base.isAlive()) {
+                return;
+            }
+            try {
+                Thread.sleep(backoffMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            try {
+                plugin.connect(host, port, token, 500, tls, tlsInsecure);
+                backoffMs = 100;
+            } catch (IOException e) {
+                backoffMs = Math.min(backoffMs * 2, 5000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
         }
     }
 
@@ -183,6 +217,11 @@ public final class AgentKit implements AutoCloseable {
      *  对目标 run_id 用 team_note_write to= 发消息（自动注入其上下文）。 */
     public JsonNode listRuns() throws IOException {
         return control.listRuns();
+    }
+
+    /** 取消一个活跃运行（协作式：下一步边界生效）。 */
+    public boolean cancel(String runId) throws IOException {
+        return control.cancel(runId);
     }
 
     /** 基座子进程的 pid，便于排查。 */
@@ -367,6 +406,7 @@ public final class AgentKit implements AutoCloseable {
     public void close() {
         if (closed) return;
         closed = true;
+        closing.set(true);
         control.shutdown();
         control.close();
         if (plugin != null) plugin.close();

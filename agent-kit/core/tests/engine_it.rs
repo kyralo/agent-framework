@@ -56,8 +56,397 @@ fn time_prompt_goes_through_the_clock_tool() {
     assert!(st.answer.as_deref().unwrap().starts_with("tool result: unix_time="));
     assert_eq!(st.steps, 2);
     let events = rt.bus.history();
-    assert!(events.iter().any(|e| matches!(e, Event::ToolFinished { name, is_error: false, .. } if name == "clock")));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ToolStarted { name, call_id, args_preview, .. }
+            if name == "clock" && !call_id.is_empty() && !args_preview.is_empty()
+    )), "ToolStarted 应带 call_id 与 args_preview: {events:?}");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ToolFinished { name, is_error: false, call_id, result_preview, .. }
+            if name == "clock" && !call_id.is_empty() && result_preview.contains("unix_time")
+    )), "ToolFinished 应带 call_id 与 result_preview: {events:?}");
     assert!(matches!(events.last(), Some(Event::RunFinished { .. })));
+}
+
+#[test]
+fn tool_argument_schema_is_enforced_before_invoke() {
+    struct SchemaTool {
+        count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Tool for SchemaTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "schema_tool".into(),
+                description: String::new(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"]
+                }),
+                side_effect: SideEffect::Read,
+                timeout_ms: 1000,
+            }
+        }
+        fn invoke(&self, _ctx: &CallCtx, _args: &serde_json::Value) -> agent_kit::error::Result<ToolResult> {
+            self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ToolResult::ok("should not run"))
+        }
+    }
+
+    let mut rt = builtin("");
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    rt.tools.register(Arc::new(SchemaTool { count: count.clone() })).unwrap();
+    rt.llm = Script::new(vec![
+        Message::assistant_tool_calls(vec![call("c1", "schema_tool", json!({"text": 123}))]),
+        Message::assistant("done"),
+    ]);
+
+    let st = rt.run("go").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("done"));
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0, "非法参数不应调用工具");
+    let events = rt.bus.history();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::ToolFinished { name, is_error: true, result_preview, .. }
+                if name == "schema_tool" && result_preview.contains("invalid arguments")
+        )),
+        "应发布带错误原因的 ToolFinished: {events:?}"
+    );
+}
+
+#[test]
+fn output_guardrail_buffers_streaming_deltas_until_check_passes() {
+    let mut rt = builtin(
+        r#""layers":{"policy":{"guardrails":{"builtin":"rules",
+             "config":{"deny_substrings":["SECRET"],"stages":["llm_output"]}}}}"#,
+    );
+    rt.llm = Script::new(vec![Message::assistant("this is SECRET data")]);
+
+    let err = rt.run("go").unwrap_err();
+    assert!(err.to_string().contains("blocked llm_output"), "{err}");
+    let events = rt.bus.history();
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::LlmDelta { .. })),
+        "guardrail 通过前不应把增量发给前端: {events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(e, Event::RunFailed { .. })));
+}
+
+#[test]
+fn llm_usage_event_carries_provider_tokens() {
+    struct UsageLlm;
+    impl LlmProvider for UsageLlm {
+        fn name(&self) -> &str { "usage" }
+        fn complete(&self, _ctx: &CallCtx, _req: &LlmRequest) -> agent_kit::error::Result<LlmResponse> {
+            Ok(LlmResponse {
+                message: Message::assistant("ok"),
+                total_tokens: 42,
+                usage: Some(Usage {
+                    prompt_tokens: 30,
+                    completion_tokens: 12,
+                    total_tokens: 42,
+                    cached_tokens: 7,
+                }),
+                finish_reason: Some("stop".into()),
+                structured: None,
+            })
+        }
+    }
+    let mut rt = builtin("");
+    rt.llm = Arc::new(UsageLlm);
+    assert_eq!(rt.run("go").unwrap().answer.as_deref(), Some("ok"));
+    assert!(
+        rt.bus.history().iter().any(|e| matches!(
+            e,
+            Event::LlmUsage {
+                total_tokens: 42,
+                prompt_tokens: 30,
+                completion_tokens: 12,
+                cached_tokens: 7,
+                ..
+            }
+        )),
+        "provider 的 usage 明细应进入 LlmUsage 事件"
+    );
+}
+
+#[test]
+fn streaming_events_cover_text_reasoning_and_tool_call_deltas() {
+    struct DeltaLlm;
+    impl LlmProvider for DeltaLlm {
+        fn name(&self) -> &str { "deltas" }
+        fn complete(&self, _ctx: &CallCtx, _req: &LlmRequest) -> agent_kit::error::Result<LlmResponse> {
+            Ok(LlmResponse::new(Message::assistant("done")))
+        }
+        fn complete_stream_events(
+            &self,
+            _ctx: &CallCtx,
+            _req: &LlmRequest,
+            on_delta: &mut dyn FnMut(LlmDelta) -> agent_kit::error::Result<()>,
+        ) -> agent_kit::error::Result<LlmResponse> {
+            on_delta(LlmDelta::Reasoning("thinking".into()))?;
+            on_delta(LlmDelta::Text("hello".into()))?;
+            on_delta(LlmDelta::ToolCall(ToolCallDelta {
+                index: 0,
+                id: Some("c1".into()),
+                name: Some("clock".into()),
+                arguments_delta: "{}".into(),
+            }))?;
+            Ok(LlmResponse::new(Message::assistant("done")))
+        }
+    }
+
+    let mut rt = builtin("");
+    rt.llm = Arc::new(DeltaLlm);
+    assert_eq!(rt.run("go").unwrap().answer.as_deref(), Some("done"));
+    let events = rt.bus.history();
+    assert!(events.iter().any(|e| matches!(e, Event::LlmDelta { reasoning: Some(r), .. } if r == "thinking")));
+    assert!(events.iter().any(|e| matches!(e, Event::LlmDelta { text, .. } if text == "hello")));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::LlmDelta { tool_call: Some(tc), .. }
+            if tc.name.as_deref() == Some("clock") && tc.arguments_delta == "{}"
+    )));
+}
+
+#[test]
+fn run_registry_cancel_sets_the_budget_cancel_flag() {
+    let rt = builtin("");
+    let budget = Arc::new(agent_kit::engine::guard::Budget::new(5, 0));
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    budget.add_cancel(flag.clone());
+    rt.run_registry.register(agent_kit::engine::run_loop::RunInfo {
+        run_id: "r-cancel".into(),
+        profile: "default".into(),
+        depth: 0,
+        parent_run_id: None,
+        session_id: "s".into(),
+        status: "running".into(),
+        steps: 0,
+        started_at_ms: 0,
+        budget: Some(budget),
+        cancel: flag.clone(),
+    });
+    assert!(rt.run_registry.cancel("r-cancel"));
+    assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!rt.run_registry.cancel("missing"));
+}
+
+#[test]
+fn token_budget_exhaustion_stops_the_run_tree() {
+    struct TokenHeavyLlm {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl LlmProvider for TokenHeavyLlm {
+        fn name(&self) -> &str { "token-heavy" }
+        fn complete(&self, _ctx: &CallCtx, _req: &LlmRequest) -> agent_kit::error::Result<LlmResponse> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok(LlmResponse {
+                    message: Message::assistant_tool_calls(vec![call("c1", "clock", json!({}))]),
+                    total_tokens: 80,
+                    usage: Some(Usage { prompt_tokens: 60, completion_tokens: 20, total_tokens: 80, cached_tokens: 0 }),
+                    finish_reason: Some("tool_calls".into()),
+                    structured: None,
+                })
+            } else {
+                Ok(LlmResponse::new(Message::assistant("should not be called")))
+            }
+        }
+    }
+    let mut rt = builtin(r#""limits":{"max_tokens_per_run":50,"total_steps":5}"#);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    rt.llm = Arc::new(TokenHeavyLlm { calls: calls.clone() });
+    let err = rt.run("go").unwrap_err();
+    assert!(err.to_string().contains("token budget"), "{err}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "预算耗尽后不应再调模型");
+    assert!(rt.bus.history().iter().any(|e| matches!(e, Event::RunFailed { reason, .. } if reason.contains("token budget"))));
+}
+
+#[test]
+fn cost_budget_uses_profile_pricing_and_stops_the_run() {
+    struct CostHeavyLlm {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl LlmProvider for CostHeavyLlm {
+        fn name(&self) -> &str { "cost-heavy" }
+        fn complete(&self, _ctx: &CallCtx, _req: &LlmRequest) -> agent_kit::error::Result<LlmResponse> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok(LlmResponse {
+                    message: Message::assistant_tool_calls(vec![call("c1", "clock", json!({}))]),
+                    total_tokens: 1200,
+                    usage: Some(Usage { prompt_tokens: 600, completion_tokens: 600, total_tokens: 1200, cached_tokens: 0 }),
+                    finish_reason: Some("tool_calls".into()),
+                    structured: None,
+                })
+            } else {
+                Ok(LlmResponse::new(Message::assistant("should not be called")))
+            }
+        }
+    }
+    let mut rt = builtin(
+        r#""limits":{"max_cost_usd_per_run":0.001,"total_steps":5},
+           "profiles":{"default":{"pricing":{"input_per_1k":0.001,"output_per_1k":0.001}}}"#,
+    );
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    rt.llm = Arc::new(CostHeavyLlm { calls: calls.clone() });
+    let err = rt.run("go").unwrap_err();
+    assert!(err.to_string().contains("cost budget"), "{err}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(rt.bus.history().iter().any(|e| matches!(
+        e,
+        Event::LlmUsage { cost_micros: 1200, .. }
+    )), "成本事件应记录微美元金额");
+}
+
+#[test]
+fn reasoning_blocks_and_media_tool_results_survive_the_tool_loop() {
+    struct MediaTool;
+    impl Tool for MediaTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "media_tool".into(),
+                description: String::new(),
+                parameters: json!({"type": "object"}),
+                side_effect: SideEffect::Read,
+                timeout_ms: 1000,
+            }
+        }
+        fn invoke(&self, _ctx: &CallCtx, _args: &serde_json::Value) -> agent_kit::error::Result<ToolResult> {
+            Ok(ToolResult::ok_with_parts(
+                "see attached image",
+                vec![ContentPart::Image {
+                    mime: "image/png".into(),
+                    data: "aGVsbG8=".into(),
+                    detail: Some("low".into()),
+                }],
+            ))
+        }
+    }
+
+    let mut rt = builtin("");
+    rt.tools.register(Arc::new(MediaTool)).unwrap();
+    let script = Script::new(vec![
+        Message::assistant_tool_calls_with_parts(
+            vec![call("c1", "media_tool", json!({}))],
+            vec![ContentPart::Reasoning { text: "need the image".into(), signature: Some("sig-1".into()) }],
+        ),
+        Message::assistant("done"),
+    ]);
+    rt.llm = script.clone();
+
+    assert_eq!(rt.run("go").unwrap().answer.as_deref(), Some("done"));
+    let seen = script.seen.lock().unwrap();
+    let second = &seen[1];
+    let assistant = second.messages.iter()
+        .find(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+        .expect("assistant tool-call message");
+    assert!(assistant.parts.iter().any(
+        |p| matches!(p, ContentPart::Reasoning { signature: Some(s), .. } if s == "sig-1")
+    ), "reasoning signature 应原样回传: {:?}", assistant.parts);
+    let tool_msg = second.messages.iter().find(|m| m.role == Role::Tool).expect("tool result");
+    assert!(tool_msg.parts.iter().any(|p| matches!(p, ContentPart::Image { .. })),
+        "工具返回的图片块应保留: {:?}", tool_msg.parts);
+}
+
+#[test]
+fn profile_model_params_and_output_schema_reach_the_llm_request() {
+    let mut rt = builtin(
+        r#""profiles":{"default":{"model_params":{"temperature":0.2,"top_p":0.9,"max_tokens":128},
+             "output_schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}"#,
+    );
+    let script = Script::new(vec![Message::assistant("{\"name\":\"ok\"}")]);
+    rt.llm = script.clone();
+
+    let st = rt.run("extract").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("{\"name\":\"ok\"}"));
+    let seen = script.seen.lock().unwrap();
+    let params = seen[0].params.as_ref().expect("profile.model_params 应进入请求");
+    assert_eq!(params.temperature, Some(0.2));
+    assert_eq!(params.top_p, Some(0.9));
+    assert_eq!(params.max_tokens, Some(128));
+    let format = seen[0].response_format.as_ref().expect("output_schema 应进入请求");
+    assert_eq!(format.name, "default_output");
+    assert!(format.schema.get("required").is_some());
+}
+
+#[test]
+fn structured_output_is_validated_and_retried_once() {
+    let mut rt = builtin(
+        r#""profiles":{"default":{"output_schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}"#,
+    );
+    rt.llm = Script::new(vec![
+        Message::assistant("not json"),
+        Message::assistant("{\"name\":\"fixed\"}"),
+    ]);
+
+    let st = rt.run("extract").unwrap();
+    assert_eq!(st.answer.as_deref(), Some("{\"name\":\"fixed\"}"));
+    assert_eq!(st.steps, 2, "无效结构化输出应触发一次纠正轮");
+    assert_eq!(st.output_retries, 1);
+    assert!(
+        st.messages.iter().any(|m| m.role == Role::User && m.content.contains("did not match the required JSON schema")),
+        "纠正轮应把 schema 错误回给模型"
+    );
+}
+
+#[test]
+fn structured_output_fails_after_the_retry_budget() {
+    let mut rt = builtin(
+        r#""profiles":{"default":{"output_schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}"#,
+    );
+    rt.llm = Script::new(vec![
+        Message::assistant("not json"),
+        Message::assistant("still not json"),
+    ]);
+
+    let err = rt.run("extract").unwrap_err();
+    assert!(err.to_string().contains("structured output"), "{err}");
+    assert!(rt.bus.history().iter().any(|e| matches!(e, Event::RunFailed { .. })));
+}
+
+#[test]
+fn continue_session_loads_prior_history_and_persists_the_answer() {
+    let mut rt = builtin("");
+    let script = Script::new(vec![
+        Message::assistant("first answer"),
+        Message::assistant("second answer"),
+        Message::assistant("isolated answer"),
+    ]);
+    rt.llm = script.clone();
+
+    let first = run_loop::start(&rt, RunRequest {
+        session_id: Some("s-multi".into()),
+        continue_session: true,
+        ..RunRequest::new("first")
+    }).unwrap();
+    assert_eq!(first.answer.as_deref(), Some("first answer"));
+
+    let second = run_loop::start(&rt, RunRequest {
+        session_id: Some("s-multi".into()),
+        continue_session: true,
+        ..RunRequest::new("second")
+    }).unwrap();
+    assert_eq!(second.answer.as_deref(), Some("second answer"));
+
+    {
+        let seen = script.seen.lock().unwrap();
+        let contents: Vec<&str> = seen[1].messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(&contents[1..], ["first", "first answer", "second"], "第二轮应携带上一轮历史");
+    }
+
+    // continue_session=false 保持独立 run：同一 session_id 也不加载历史。
+    let third = run_loop::start(&rt, RunRequest {
+        session_id: Some("s-multi".into()),
+        ..RunRequest::new("third")
+    }).unwrap();
+    assert_eq!(third.answer.as_deref(), Some("isolated answer"));
+    let seen = script.seen.lock().unwrap();
+    let contents: Vec<&str> = seen[2].messages.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(&contents[1..], ["third"], "未显式续接时不应加载历史");
 }
 
 #[test]
@@ -1326,7 +1715,11 @@ fn resume_after_run_deadline_is_rejected() {
         roles: vec![],
         todos: vec![],
         revisions: 0,
+        output_retries: 0,
+        used_tokens: 0,
+        used_cost_micros: 0,
         started_at_ms: started_at,
+        continue_session: false,
         state_version: agent_kit::contracts::RUN_STATE_VERSION,
         failure: None,
     };
@@ -1414,7 +1807,7 @@ fn llm_summarizer_caps_output_and_prompts_with_query() {
             let prompt = &req.messages[0].content;
             assert!(prompt.contains("deploy"), "查询意图应进提示: {prompt}");
             assert!(prompt.contains("evidence"), "内容应进提示");
-            Ok(LlmResponse { message: Message::assistant("x".repeat(5000)), total_tokens: 0 })
+            Ok(LlmResponse::new(Message::assistant("x".repeat(5000))))
         }
     }
     let bus = Arc::new(agent_kit::engine::events::EventBus::new());
@@ -1428,7 +1821,7 @@ fn llm_summarizer_caps_output_and_prompts_with_query() {
     impl LlmProvider for TokenLlm {
         fn name(&self) -> &str { "tokens" }
         fn complete(&self, _c: &CallCtx, _r: &LlmRequest) -> agent_kit::error::Result<LlmResponse> {
-            Ok(LlmResponse { message: Message::assistant("ok"), total_tokens: 123 })
+            Ok(LlmResponse::with_tokens(Message::assistant("ok"), 123))
         }
     }
     let metrics_before = agent_kit::engine::metrics::shared_metrics();
@@ -1537,7 +1930,7 @@ fn profile_llm_routes_to_named_model() {
             let input = req.messages.iter().rev().find(|m| m.role == Role::User)
                 .map(|m| m.content.clone()).unwrap_or_default();
             self.seen.lock().unwrap().push(input);
-            Ok(LlmResponse { message: Message::assistant(format!("via:{}", self.name)), total_tokens: 0 })
+            Ok(LlmResponse::new(Message::assistant(format!("via:{}", self.name))))
         }
     }
 
@@ -1940,15 +2333,15 @@ fn delegate_to_subagent_routes_to_the_subagent_model() {
                 .map(|m| m.content.clone()).unwrap_or_default();
             self.seen.lock().unwrap().push(input);
             if self.name == "cheap" {
-                Ok(LlmResponse { message: Message::assistant("sub-agent done"), total_tokens: 0 })
+                Ok(LlmResponse::new(Message::assistant("sub-agent done")))
             } else {
                 let n = self.calls.fetch_add(1, AtomicOrdering::SeqCst);
                 if n == 0 {
-                    Ok(LlmResponse { message: Message::assistant_tool_calls(vec![
+                    Ok(LlmResponse::new(Message::assistant_tool_calls(vec![
                         ToolCall { id: "d1".into(), name: "delegate".into(),
-                            arguments: json!({"profile":"sub","input":"delegate work"}) } ]), total_tokens: 0 })
+                            arguments: json!({"profile":"sub","input":"delegate work"}) } ])))
                 } else {
-                    Ok(LlmResponse { message: Message::assistant("parent final"), total_tokens: 0 })
+                    Ok(LlmResponse::new(Message::assistant("parent final")))
                 }
             }
         }
@@ -2209,18 +2602,15 @@ fn budget_grant_extends_async_delegate_budget() {
             let mut n = self.n.lock().unwrap();
             *n += 1;
             let k = *n;
-            Ok(LlmResponse {
-                message: match k {
-                    1 => Message::assistant_tool_calls(vec![agent_kit::contracts::ToolCall {
-                        id: "s1".into(), name: "latch_wait".into(), arguments: json!({}),
-                    }]),
-                    2..=5 => Message::assistant_tool_calls(vec![agent_kit::contracts::ToolCall {
-                        id: format!("s{k}"), name: "clock".into(), arguments: json!({}),
-                    }]),
-                    _ => Message::assistant(format!("done after {} ticks", k - 2)),
-                },
-                total_tokens: 0,
-            })
+            Ok(LlmResponse::new(match k {
+                1 => Message::assistant_tool_calls(vec![agent_kit::contracts::ToolCall {
+                    id: "s1".into(), name: "latch_wait".into(), arguments: json!({}),
+                }]),
+                2..=5 => Message::assistant_tool_calls(vec![agent_kit::contracts::ToolCall {
+                    id: format!("s{k}"), name: "clock".into(), arguments: json!({}),
+                }]),
+                _ => Message::assistant(format!("done after {} ticks", k - 2)),
+            }))
         }
     }
     let counting = Arc::new(CountingScript { n: std::sync::Mutex::new(0) });
@@ -2651,6 +3041,7 @@ fn budget_reclaim_takes_unused_steps_back_to_parent() {
         steps: 0,
         started_at_ms: 0,
         budget: Some(parent_budget.clone()),
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
 
     // 子消耗 1 步（剩余 3→2）——已消耗部分不可回收
@@ -2682,6 +3073,7 @@ fn budget_reclaim_takes_unused_steps_back_to_parent() {
         steps: 0,
         started_at_ms: 0,
         budget: Some(stranger_budget),
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
     let stranger = CallCtx { session_id: "s".into(), run_id: "r-stranger".into(), call_id: "c2".into(), trace_id: "t".into(), roles: vec![] };
     rt.async_delegates.start_handle("sub", "s-1", Arc::new(parent_budget.fork_detached(2)), "r-parent");
@@ -2700,7 +3092,7 @@ struct Fixed(&'static str);
 impl LlmProvider for Fixed {
     fn name(&self) -> &str { "fixed" }
     fn complete(&self, _c: &CallCtx, _r: &LlmRequest) -> agent_kit::error::Result<LlmResponse> {
-        Ok(LlmResponse { message: Message::assistant(self.0), total_tokens: 0 })
+        Ok(LlmResponse::new(Message::assistant(self.0)))
     }
 }
 

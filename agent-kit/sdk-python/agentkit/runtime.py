@@ -29,11 +29,21 @@ class _LiveDeltaEmitter(DeltaEmitter):
         self._lock = lock
         self._sock = sock
 
-    def text(self, delta: str) -> None:
-        env = Envelope.event(self._request_id, "llm.delta", {"seq": self._seq[0], "text": delta})
+    def _send(self, payload: dict) -> None:
+        payload = {"seq": self._seq[0], **payload}
         self._seq[0] += 1
+        env = Envelope.event(self._request_id, "llm.delta", payload)
         with self._lock:
             write_frame(self._sock, env)
+
+    def text(self, delta: str) -> None:
+        self._send({"text": delta})
+
+    def reasoning(self, delta: str) -> None:
+        self._send({"reasoning": delta})
+
+    def tool_call(self, delta) -> None:
+        self._send({"tool_call": delta.to_dict()})
 
 
 class PluginRuntime:
@@ -148,6 +158,7 @@ class PluginRuntime:
                 "cancel": True,
                 "streaming": self.llm is not None and self.llm.streaming(),
                 "incremental_history": True,
+                "heartbeat": True,
             },
             "max_in_flight": self.max_in_flight,
             "implements": implements,
@@ -176,33 +187,44 @@ class PluginRuntime:
                                             thread_name_prefix="agentkit-plugin")
         try:
             while True:
-                frame = read_frame(self._sock)
+                sock = self._sock
+                if sock is None:
+                    break  # close() 已释放连接
+                frame = read_frame(sock)
                 if frame is None:
                     break
                 if frame.kind is Kind.REQUEST:
-                    self._executor.submit(self._handle, frame)
+                    self._executor.submit(self._handle, sock, frame)
                 elif frame.kind is Kind.CANCEL:
                     ctx = self._active.get(frame.id)
                     if ctx is not None:
                         ctx.mark_cancelled()
+                elif frame.kind is Kind.PING:
+                    # 心跳应答：与业务响应共用写锁，保证帧边界不交错。
+                    with self._write_lock:
+                        try:
+                            write_frame(sock, Envelope.pong(frame.id))
+                        except OSError:
+                            pass  # 连接已关闭
         finally:
             self._executor.shutdown(wait=True)
 
-    def _handle(self, env: Envelope) -> None:
-        assert self._sock is not None
+    def _handle(self, sock: socket.socket, env: Envelope) -> None:
+        # 请求与它所属的连接绑定：重连后旧请求的响应/增量只写旧 socket（已关闭则丢弃），
+        # 不能写到新连接上（会把迟到帧插进新握手的帧流）。
         payload = env.payload or {}
         ctx = CallContext(env.trace_id, payload.get("run_id") or "", payload.get("idempotency_key") or "",
                           roles=payload.get("roles") or [])
         self._active[env.id] = ctx
         try:
-            reply = self._dispatch(env, ctx)
+            reply = self._dispatch(env, ctx, sock)
         except Exception as e:  # noqa: BLE001
             reply = Envelope.failure(env.id, env.trace_id, "plugin_error", repr(e))
         finally:
             self._active.pop(env.id, None)
         with self._write_lock:
             try:
-                write_frame(self._sock, reply)
+                write_frame(sock, reply)
             except OSError:
                 pass  # 连接已关闭
 
@@ -230,9 +252,14 @@ class PluginRuntime:
             self._history.move_to_end(bid)
             while len(self._history) > 8:
                 self._history.popitem(last=False)
-        return LlmRequest(messages=full, tools=sent.tools)
+        # status_bar/params/response_format 不进历史缓存：它们是每步独立字段，重建时原样带上。
+        return LlmRequest(messages=full, tools=sent.tools, status_bar=sent.status_bar,
+                          params=sent.params, response_format=sent.response_format)
 
-    def _dispatch(self, env: Envelope, ctx: CallContext) -> Envelope:
+    def _dispatch(self, env: Envelope, ctx: CallContext,
+                  sock: Optional[socket.socket] = None) -> Envelope:
+        if sock is None:
+            sock = self._sock
         payload = env.payload or {}
         # 内核在请求帧上带绝对 deadline_ms：已过期的请求直接拒绝，不再开始工作
         # （内核只能在超时后发 cancel，插件侧自主检查能把无效工作挡在入口）。
@@ -243,9 +270,9 @@ class PluginRuntime:
         if env.slot == "llm" and env.method == "complete" and self.llm is not None:
             request = self._rebuild_history(env)
             if self.llm.streaming():
-                assert self._sock is not None
+                assert sock is not None
                 seq = [0]
-                deltas = _LiveDeltaEmitter(self, env.id, seq, self._write_lock, self._sock)
+                deltas = _LiveDeltaEmitter(self, env.id, seq, self._write_lock, sock)
                 resp = self.llm.complete_stream(ctx, request, deltas)
             else:
                 resp = self.llm.complete(ctx, request)
@@ -368,8 +395,7 @@ class PluginRuntime:
                 return Envelope.failure(env.id, env.trace_id, "unknown_tool",
                                         "no such tool: %s" % payload.get("name"))
             result = tool.invoke(ctx, payload.get("arguments"))
-            return Envelope.response(env.id, env.trace_id,
-                                     {"content": result.content, "is_error": result.is_error})
+            return Envelope.response(env.id, env.trace_id, result.to_dict())
         return Envelope.failure(env.id, env.trace_id, "unsupported", "%s.%s" % (env.slot, env.method))
 
     def close(self) -> None:

@@ -28,6 +28,6 @@ impl LlmProvider for EchoLlm {
             Some(m) => Message::assistant(format!("echo: {}", m.content)),
             None => Message::assistant("echo: (empty)"),
         };
-        Ok(LlmResponse { message, total_tokens: 0 })
+        Ok(LlmResponse::new(message))
     }
 }

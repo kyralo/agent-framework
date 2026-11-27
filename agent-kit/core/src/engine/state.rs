@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::contracts::{RunState, StateStore};
+use crate::contracts::{RunState, SessionSnapshot, StateStore};
 use crate::error::{AgentError, Result};
 
 /// 每个命名空间序列化后的大小上限。
@@ -122,6 +122,20 @@ impl StateManager {
         }
     }
 
+    /// 后端是否支持跨 run 会话历史。
+    pub fn supports_sessions(&self) -> bool {
+        self.store.supports_sessions()
+    }
+
+    /// 跨 run 的会话历史：引擎只负责读写，消息内容不解释。
+    pub fn load_session(&self, session_id: &str) -> Result<Option<SessionSnapshot>> {
+        self.store.load_session(session_id)
+    }
+
+    pub fn save_session(&self, snapshot: &SessionSnapshot) -> Result<()> {
+        self.store.save_session(snapshot)
+    }
+
     /// 会话草稿区：扩展实现的外循环把自己的状态存在这里，引擎不解释内容，只限制大小。
     pub fn scratch_put(&self, session_id: &str, namespace: &str, value: Value) -> Result<()> {
         if namespace.trim().is_empty() {
@@ -171,7 +185,11 @@ mod tests {
             roles: vec![],
             todos: vec![],
             revisions: 0,
+            output_retries: 0,
+            used_tokens: 0,
+            used_cost_micros: 0,
             started_at_ms: 0,
+            continue_session: false,
             state_version: crate::contracts::RUN_STATE_VERSION,
             failure: None,
         }

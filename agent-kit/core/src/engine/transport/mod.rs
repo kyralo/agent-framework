@@ -8,6 +8,8 @@
 
 pub mod codec;
 pub mod tls;
+#[cfg(unix)]
+pub mod tls_split;
 pub mod envelope;
 pub mod server;
 

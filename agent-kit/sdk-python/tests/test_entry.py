@@ -62,7 +62,8 @@ class ControlClientTest(unittest.TestCase):
         base.start(run_result_reply)
         client = ControlClient.connect("127.0.0.1", base.port, None)
         try:
-            r = client.run("hello", profile="worker", session_id="s-9", roles=["operator"])
+            r = client.run("hello", profile="worker", session_id="s-9", roles=["operator"],
+                           continue_session=True)
             self.assertEqual(len(base.requests), 1)
             req = base.requests[0]
             self.assertEqual((req.slot, req.method, req.id), ("agent", "run", "r1"))
@@ -70,6 +71,7 @@ class ControlClientTest(unittest.TestCase):
             self.assertEqual(req.payload["profile"], "worker")
             self.assertEqual(req.payload["session_id"], "s-9")
             self.assertEqual(req.payload["roles"], ["operator"], "roles 应进入 run 请求")
+            self.assertTrue(req.payload["continue_session"], "continue_session 应进入 run 请求")
 
             self.assertTrue(r.finished())
             self.assertEqual(r.answer, "hello back")

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -37,6 +37,9 @@ pub struct Capabilities {
     /// 支持 llm 请求的增量历史传输：消息按基准 id + 后缀发送，插件侧缓存重建。
     #[serde(default)]
     pub incremental_history: bool,
+    /// 支持 ping/pong 心跳：声明后内核按间隔发 ping，插件须回 pong。
+    #[serde(default)]
+    pub heartbeat: bool,
 }
 
 #[derive(Deserialize)]
@@ -79,7 +82,10 @@ enum Incoming {
 
 /// 连接的共享部分：写端、"请求 id → 等待通道"表、并发许可与断开原因。
 struct ConnInner {
-    writer: Mutex<super::tls::Conn>,
+    /// 未拆分（Boxed/非 Unix TLS）时的共享读写端；拆分模式为 None。
+    writer: Option<Mutex<super::tls::Conn>>,
+    /// 拆分模式的独立写端（普通 TCP 克隆 / TLS split driver）。
+    split_writer: Option<Mutex<Box<dyn std::io::Write + Send>>>,
     waiters: Mutex<HashMap<String, Sender<Incoming>>>,
     seq: AtomicU64,
     /// 剩余并发许可，配合条件变量实现按 max_in_flight 限流。
@@ -87,9 +93,32 @@ struct ConnInner {
     permits_cv: Condvar,
     /// Some(原因) 表示连接已断开，之后所有调用立刻失败。
     closed: Mutex<Option<String>>,
-    /// 串行模式（TLS/Boxed 流无法克隆专用读线程）：整个调用持写锁——
-    /// 写请求后同一连接读到响应；multiplex 能力自动降级为单在途。
+    /// 最近一次收到对端帧的时间（任何帧都算），心跳据此判定半开连接。
+    last_rx: Mutex<Instant>,
+    /// 协商出的并发上限（串行/未声明 multiplex 时为 1）。
+    max_in_flight: usize,
+    /// 串行模式（无法拆分读端）：整个调用持写锁——写请求后同一连接读到响应；
+    /// multiplex 能力自动降级为单在途。
     serial: bool,
+}
+
+impl ConnInner {
+    /// 发一帧：拆分模式走独立写端，串行模式走共享 Conn。
+    fn write_env(&self, env: &Envelope) -> Result<()> {
+        if let Some(writer) = &self.split_writer {
+            let mut w = writer
+                .lock()
+                .map_err(|_| AgentError::Pipeline("connection writer poisoned".to_string()))?;
+            write_frame(&mut **w, env)
+        } else if let Some(writer) = &self.writer {
+            let mut w = writer
+                .lock()
+                .map_err(|_| AgentError::Pipeline("connection writer poisoned".to_string()))?;
+            write_frame(&mut *w, env)
+        } else {
+            Err(AgentError::Pipeline("connection has no writer".to_string()))
+        }
+    }
 }
 
 fn epoch_ms() -> u64 {
@@ -127,6 +156,17 @@ impl ConnInner {
             *left += 1;
         }
         self.permits_cv.notify_all();
+    }
+
+    /// 最近一次收到对端帧的时间（任何帧都算），心跳据此判定半开连接。
+    fn touch(&self) {
+        if let Ok(mut t) = self.last_rx.lock() {
+            *t = Instant::now();
+        }
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_rx.lock().map(|t| t.elapsed()).unwrap_or_default()
     }
 
     fn is_closed(&self) -> bool {
@@ -171,6 +211,54 @@ impl Drop for CallSlot {
     }
 }
 
+/// 为一个已握手的流建立连接状态：拆分读写端、启动读线程与心跳。
+///
+/// 拆分失败（Boxed/非 Unix TLS）→ 串行模式，multiplex 自动降级为 1。
+fn build_conn_inner(
+    name: &str,
+    stream: super::tls::Conn,
+    hello: &Hello,
+    heartbeat: Duration,
+) -> Arc<ConnInner> {
+    let (serial, reader, writer, split_writer) = match stream.split_io() {
+        Ok((reader, writer)) => (false, Some(reader), None, Some(Mutex::new(writer))),
+        Err(conn) => {
+            crate::elog!(
+                "[pipeline] plugin '{}' cannot split stream: serial mode（multiplex 降级为单在途）",
+                name
+            );
+            (true, None, Some(Mutex::new(conn)), None)
+        }
+    };
+    let max_in_flight = if serial || !hello.capabilities.multiplex {
+        1
+    } else {
+        hello.max_in_flight.max(1)
+    };
+    let inner = Arc::new(ConnInner {
+        writer,
+        split_writer,
+        waiters: Mutex::new(HashMap::new()),
+        seq: AtomicU64::new(1),
+        permits: Mutex::new(max_in_flight),
+        permits_cv: Condvar::new(),
+        closed: Mutex::new(None),
+        last_rx: Mutex::new(Instant::now()),
+        max_in_flight,
+        serial,
+    });
+    if let Some(reader) = reader {
+        let inner_for_reader = inner.clone();
+        thread::spawn(move || read_loop(reader, &inner_for_reader));
+    }
+    // 心跳只在可拆分的连接上启用：串行模式没有独立读线程，pong 只能在下一次
+    // 调用读响应时顺带看到，无法区分“空闲”和“半开”，误杀风险大于收益。
+    if hello.capabilities.heartbeat && !heartbeat.is_zero() && !serial {
+        spawn_heartbeat(&inner, heartbeat);
+    }
+    inner
+}
+
 /// 一个已握手成功的插件连接。
 ///
 /// 两种驱动方式（握手时按流类型自动选择）：
@@ -192,42 +280,53 @@ pub struct PluginConn {
     pub max_in_flight: usize,
     /// 握手协商出的能力。
     pub capabilities: Capabilities,
-    inner: Arc<ConnInner>,
+    /// 当前连接。插件断线重连时原地替换——槽位持有的是这个稳定句柄，
+    /// 新连接握手完成后后续调用自动走新连接。
+    inner: Mutex<Arc<ConnInner>>,
 }
 
 impl PluginConn {
-    fn new(name: String, version: String, slots: Vec<AcceptedSlot>, tools: Vec<ToolSpec>, stream: super::tls::Conn, hello: &Hello) -> Result<Arc<PluginConn>> {
-        // 读端：普通连接克隆 socket 给专用读线程（多路复用）；TLS/Boxed 流无法
-        // 克隆 → 串行模式——同一连接同时一个在途请求（写请求后原地读到响应），
-        // multiplex 能力自动降级为 1。
-        let (max_in_flight, serial, reader) = match stream.try_clone_raw() {
-            Some(raw) => (
-                if hello.capabilities.multiplex { hello.max_in_flight.max(1) } else { 1 },
-                false,
-                Some(raw),
-            ),
-            None => {
-                crate::elog!(
-                    "[pipeline] plugin '{}' over TLS/Boxed stream: serial mode（读线程不可克隆，multiplex 降级为单在途）",
-                    name
-                );
-                (1, true, None)
-            }
-        };
-        let inner = Arc::new(ConnInner {
-            writer: Mutex::new(stream),
-            waiters: Mutex::new(HashMap::new()),
-            seq: AtomicU64::new(1),
-            permits: Mutex::new(max_in_flight),
-            permits_cv: Condvar::new(),
-            closed: Mutex::new(None),
-            serial,
-        });
-        if let Some(raw) = reader {
-            let inner_for_reader = inner.clone();
-            thread::spawn(move || read_loop(raw, &inner_for_reader));
+    fn new(
+        name: String,
+        version: String,
+        slots: Vec<AcceptedSlot>,
+        tools: Vec<ToolSpec>,
+        stream: super::tls::Conn,
+        hello: &Hello,
+        heartbeat: Duration,
+    ) -> Result<Arc<PluginConn>> {
+        let inner = build_conn_inner(&name, stream, hello, heartbeat);
+        let max_in_flight = inner.max_in_flight;
+        Ok(Arc::new(PluginConn {
+            name,
+            version,
+            slots,
+            tools,
+            max_in_flight,
+            capabilities: hello.capabilities,
+            inner: Mutex::new(inner),
+        }))
+    }
+
+    /// 当前连接快照。调用开始时取一次，本次调用期间重连不会把请求拆到两条连接上。
+    fn current(&self) -> Result<Arc<ConnInner>> {
+        self.inner
+            .lock()
+            .map(|g| Arc::clone(&g))
+            .map_err(|_| AgentError::Pipeline("connection state poisoned".to_string()))
+    }
+
+    /// 用新握手连接替换旧连接（插件重连）。旧在途调用随即收到断开错误。
+    fn rebind(&self, new_inner: Arc<ConnInner>) {
+        if let Ok(mut slot) = self.inner.lock() {
+            let old = std::mem::replace(&mut *slot, new_inner);
+            old.close("plugin reconnected");
         }
-        Ok(Arc::new(PluginConn { name, version, slots, tools, max_in_flight, capabilities: hello.capabilities, inner }))
+    }
+
+    /// 连接是否已断开（测试/运维观测用）。
+    pub fn is_closed(&self) -> bool {
+        self.current().map(|i| i.is_closed()).unwrap_or(true)
     }
 
     /// 默认 30 秒超时。
@@ -250,27 +349,27 @@ impl PluginConn {
         timeout: Duration,
         on_delta: &mut dyn FnMut(&Value) -> Result<()>,
     ) -> Result<Value> {
+        let inner = self.current()?;
         let deadline = Instant::now() + timeout;
-        self.inner.acquire_permit(deadline)?;
-        let id = format!("c{}", self.inner.seq.fetch_add(1, Ordering::SeqCst));
+        inner.acquire_permit(deadline)?;
+        let id = format!("c{}", inner.seq.fetch_add(1, Ordering::SeqCst));
         // 清理哨兵：下面的任何返回路径（含 ? 提前返回）都会注销等待者并归还许可。
-        let _slot = CallSlot { inner: self.inner.clone(), id: id.clone() };
+        let _slot = CallSlot { inner: inner.clone(), id: id.clone() };
 
-        if self.inner.serial {
-            return self.call_serial(&id, slot, method, trace_id, payload, deadline, timeout, on_delta);
+        if inner.serial {
+            return self.call_serial(&inner, &id, slot, method, trace_id, payload, deadline, timeout, on_delta);
         }
 
         let (tx, rx) = std::sync::mpsc::channel();
-        if let Ok(mut waiters) = self.inner.waiters.lock() {
+        if let Ok(mut waiters) = inner.waiters.lock() {
             waiters.insert(id.clone(), tx);
         }
 
         {
-            let mut guard = self.inner.writer.lock().map_err(|_| AgentError::Pipeline(format!("connection to '{}' is poisoned", self.name)))?;
             let env = Envelope::request(&id, slot, method, trace_id, payload)
                 .with_deadline(epoch_ms().saturating_add(timeout.as_millis() as u64));
-            if let Err(e) = write_frame(&mut *guard, &env) {
-                self.inner.close(&e.to_string());
+            if let Err(e) = inner.write_env(&env) {
+                inner.close(&e.to_string());
                 return Err(e);
             }
         }
@@ -278,19 +377,19 @@ impl PluginConn {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                self.try_cancel(&id);
+                self.try_cancel(&inner, &id);
                 return Err(AgentError::Pipeline(format!("plugin '{}' timed out after {} ms", self.name, timeout.as_millis())));
             }
             match rx.recv_timeout(left) {
                 Ok(Incoming::Delta(delta)) => {
                     if let Err(e) = on_delta(&delta) {
-                        self.try_cancel(&id);
+                        self.try_cancel(&inner, &id);
                         return Err(e);
                     }
                 }
                 Ok(Incoming::Done(result)) => return result,
                 Err(RecvTimeoutError::Timeout) => {
-                    self.try_cancel(&id);
+                    self.try_cancel(&inner, &id);
                     return Err(AgentError::Pipeline(format!(
                         "plugin '{}' timed out after {} ms",
                         self.name,
@@ -301,7 +400,7 @@ impl PluginConn {
                     return Err(AgentError::Pipeline(format!(
                         "plugin '{}': {}",
                         self.name,
-                        self.inner.close_reason()
+                        inner.close_reason()
                     )));
                 }
             }
@@ -315,6 +414,7 @@ impl PluginConn {
     #[allow(clippy::too_many_arguments)]
     fn call_serial(
         &self,
+        inner: &Arc<ConnInner>,
         id: &str,
         slot: &str,
         method: &str,
@@ -324,9 +424,10 @@ impl PluginConn {
         timeout: Duration,
         on_delta: &mut dyn FnMut(&Value) -> Result<()>,
     ) -> Result<Value> {
-        let mut guard = self
-            .inner
+        let mut guard = inner
             .writer
+            .as_ref()
+            .ok_or_else(|| AgentError::Pipeline(format!("connection to '{}' has no serial writer", self.name)))?
             .lock()
             .map_err(|_| AgentError::Pipeline(format!("connection to '{}' is poisoned", self.name)))?;
         let left = deadline.saturating_duration_since(Instant::now());
@@ -337,7 +438,7 @@ impl PluginConn {
         let env = Envelope::request(id, slot, method, trace_id, payload)
             .with_deadline(epoch_ms().saturating_add(timeout.as_millis() as u64));
         if let Err(e) = write_frame(&mut *guard, &env) {
-            self.inner.close(&e.to_string());
+            inner.close(&e.to_string());
             return Err(e);
         }
         let outcome: Result<Value> = loop {
@@ -368,7 +469,7 @@ impl PluginConn {
         match outcome {
             Ok(v) => Ok(v),
             Err(e) => {
-                let terminal = self.inner.is_closed()
+                let terminal = inner.is_closed()
                     || matches!(e, AgentError::Io(ref io) if matches!(io.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
                     || e.to_string().contains("timed out")
                     || e.to_string().contains("disconnected");
@@ -377,7 +478,7 @@ impl PluginConn {
                     if self.capabilities.cancel {
                         let _ = write_frame(&mut *guard, &Envelope::cancel(id));
                     }
-                    self.inner.close(&e.to_string());
+                    inner.close(&e.to_string());
                 }
                 Err(e)
             }
@@ -385,39 +486,45 @@ impl PluginConn {
     }
 
     /// 请求插件放弃某个在途请求；插件不支持取消或连接已断开时静默跳过。
-    fn try_cancel(&self, id: &str) {
+    fn try_cancel(&self, inner: &Arc<ConnInner>, id: &str) {
         if !self.capabilities.cancel {
             return;
         }
-        if let Ok(mut guard) = self.inner.writer.lock() {
-            let _ = write_frame(&mut *guard, &Envelope::cancel(id));
-        }
+        let _ = inner.write_env(&Envelope::cancel(id));
     }
 }
 
 /// 每个插件连接一个读线程：按请求 id 分发响应与增量，直到连接断开。
-fn read_loop(mut reader: TcpStream, inner: &ConnInner) {
+fn read_loop<R: std::io::Read>(mut reader: R, inner: &ConnInner) {
     loop {
         match read_frame(&mut reader) {
-            Ok(Some(env)) => match env.kind {
-                Kind::Response => {
-                    let tx = inner.waiters.lock().ok().and_then(|mut w| w.remove(&env.id));
-                    let Some(tx) = tx else { continue };
-                    let done = match env.error {
-                        Some(e) => Err(AgentError::Remote(e.code, e.message)),
-                        None => Ok(env.payload),
-                    };
-                    let _ = tx.send(Incoming::Done(done));
-                }
-                Kind::Event => {
-                    // 流式增量按请求 id 路由；没有等待者（已超时/取消）就丢弃。
-                    let tx = inner.waiters.lock().ok().and_then(|w| w.get(&env.id).cloned());
-                    if let Some(tx) = tx {
-                        let _ = tx.send(Incoming::Delta(env.payload));
+            Ok(Some(env)) => {
+                inner.touch();
+                match env.kind {
+                    Kind::Response => {
+                        let tx = inner.waiters.lock().ok().and_then(|mut w| w.remove(&env.id));
+                        let Some(tx) = tx else { continue };
+                        let done = match env.error {
+                            Some(e) => Err(AgentError::Remote(e.code, e.message)),
+                            None => Ok(env.payload),
+                        };
+                        let _ = tx.send(Incoming::Done(done));
                     }
+                    Kind::Event => {
+                        // 流式增量按请求 id 路由；没有等待者（已超时/取消）就丢弃。
+                        let tx = inner.waiters.lock().ok().and_then(|w| w.get(&env.id).cloned());
+                        if let Some(tx) = tx {
+                            let _ = tx.send(Incoming::Delta(env.payload));
+                        }
+                    }
+                    // 对端心跳探测 → 原样回 pong（插件也可主动探测内核）。
+                    Kind::Ping => {
+                        let _ = inner.write_env(&Envelope::pong(&env.id));
+                    }
+                    // pong 更新 last_rx 即可，无需路由。
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             Ok(None) => {
                 inner.close("plugin disconnected");
                 return;
@@ -427,6 +534,42 @@ fn read_loop(mut reader: TcpStream, inner: &ConnInner) {
                 return;
             }
         }
+    }
+}
+
+/// 心跳线程：每个间隔发一次 ping；连续两个间隔没有收到任何帧就判定半开并断开。
+fn spawn_heartbeat(inner: &Arc<ConnInner>, interval: Duration) {
+    let weak = Arc::downgrade(inner);
+    let _ = thread::Builder::new().name("plugin-heartbeat".into()).spawn(move || {
+        let mut seq = 0u64;
+        loop {
+            thread::sleep(interval);
+            let Some(inner) = weak.upgrade() else { return };
+            if inner.is_closed() {
+                return;
+            }
+            if inner.idle_for() > interval.saturating_mul(2) {
+                inner.close(&format!(
+                    "heartbeat timeout: no frame for {} ms (interval {} ms)",
+                    inner.idle_for().as_millis(),
+                    interval.as_millis()
+                ));
+                return;
+            }
+            seq += 1;
+            if inner.write_env(&Envelope::ping(&format!("hb{seq}"))).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+/// 心跳间隔：`AGENT_KIT_HEARTBEAT_MS`（缺省 30000；0 关闭；下限 10ms）。
+pub fn heartbeat_interval() -> Duration {
+    match std::env::var("AGENT_KIT_HEARTBEAT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => Duration::ZERO,
+        Some(ms) => Duration::from_millis(ms.max(10)),
+        None => Duration::from_secs(30),
     }
 }
 
@@ -443,6 +586,8 @@ pub struct PipelineServer {
     plugins: Registry,
     addr: SocketAddr,
     shutdown: Arc<(Mutex<bool>, Condvar)>,
+    /// 插件连接心跳间隔（零 = 关闭）。只有声明 heartbeat 能力的插件参与。
+    heartbeat: Duration,
     pub supervisor_state: Arc<crate::engine::supervisor::ShutdownState>,
 }
 
@@ -477,6 +622,28 @@ impl PipelineServer {
         tls: Option<Arc<rustls::ServerConfig>>,
         handshake_timeout: Duration,
     ) -> Result<PipelineServer> {
+        Self::start_with_knobs(manifest, addr, tokens, tls, handshake_timeout, heartbeat_interval())
+    }
+
+    /// 心跳间隔可注入的变体（测试用；生产走 `AGENT_KIT_HEARTBEAT_MS`）。
+    pub fn start_with_heartbeat(
+        manifest: Arc<Manifest>,
+        addr: &str,
+        tokens: Option<Vec<String>>,
+        tls: Option<Arc<rustls::ServerConfig>>,
+        heartbeat: Duration,
+    ) -> Result<PipelineServer> {
+        Self::start_with_knobs(manifest, addr, tokens, tls, HANDSHAKE_READ_TIMEOUT, heartbeat)
+    }
+
+    fn start_with_knobs(
+        manifest: Arc<Manifest>,
+        addr: &str,
+        tokens: Option<Vec<String>>,
+        tls: Option<Arc<rustls::ServerConfig>>,
+        handshake_timeout: Duration,
+        heartbeat: Duration,
+    ) -> Result<PipelineServer> {
         let tls_config = tls.clone();
         let listener = TcpListener::bind(addr)
             .map_err(|e| AgentError::Pipeline(format!("cannot listen on {addr}: {e}")))?;
@@ -485,6 +652,7 @@ impl PipelineServer {
             plugins: Arc::new(Mutex::new(BTreeMap::new())),
             addr: local,
             shutdown: Arc::new((Mutex::new(false), Condvar::new())),
+            heartbeat,
             supervisor_state: Arc::new(crate::engine::supervisor::ShutdownState::new()),
         };
         let handle = server.clone();
@@ -655,7 +823,21 @@ fn handle_connection(
         return Err(AgentError::Pipeline(format!("plugin '{}' has no accepted slots", hello.plugin)));
     }
 
-    let conn = PluginConn::new(hello.plugin.clone(), hello.version.clone(), accepted, tools, stream, &hello)?;
+    // 同名插件重连：替换既有稳定句柄背后的连接，槽位里持有的 Arc 继续有效。
+    // 槽位/能力声明以首次握手为准（同一插件二进制重连；变更需重启基座）。
+    let existing = registry.lock().ok().and_then(|r| r.get(&hello.plugin).cloned());
+    if let Some(existing) = existing {
+        let inner = build_conn_inner(&hello.plugin, stream, &hello, server.heartbeat);
+        existing.rebind(inner);
+        eprintln!(
+            "[pipeline] plugin '{}' reconnected (slots: {})",
+            existing.name,
+            existing.slots.iter().map(|s| s.slot.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        return Ok(());
+    }
+
+    let conn = PluginConn::new(hello.plugin.clone(), hello.version.clone(), accepted, tools, stream, &hello, server.heartbeat)?;
     eprintln!(
         "[pipeline] plugin '{}' v{} connected, slots: {}, max_in_flight: {}",
         conn.name,

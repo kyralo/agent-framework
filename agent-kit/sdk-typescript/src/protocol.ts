@@ -4,7 +4,7 @@
 export const VERSION = 1;
 export const MAX_FRAME = 16 * 1024 * 1024;
 
-export type Kind = "hello" | "hello_ack" | "request" | "response" | "event" | "cancel";
+export type Kind = "hello" | "hello_ack" | "request" | "response" | "event" | "cancel" | "ping" | "pong";
 
 export interface ErrorBody {
   code: string;
@@ -52,6 +52,11 @@ export function cancelEnvelope(id: string): Envelope {
 /** 流式增量事件帧：id 是它所属的请求 id。 */
 export function eventEnvelope(id: string, method: string, payload: unknown): Envelope {
   return { v: VERSION, id, kind: "event", slot: "", method, trace_id: "", payload };
+}
+
+/** 心跳应答：id 与对应 ping 相同。 */
+export function pongEnvelope(id: string): Envelope {
+  return { v: VERSION, id, kind: "pong", slot: "", method: "", trace_id: "", payload: null };
 }
 
 export function encodeFrame(env: Envelope): Buffer {

@@ -6,7 +6,7 @@ import threading
 import time
 import unittest
 
-from agentkit.models import CallContext, LlmRequest, LlmResponse, Message, Role, ToolResult, ToolSpec
+from agentkit.models import CallContext, LlmRequest, LlmResponse, Message, Role, ToolResult, ToolSpec, Usage
 from agentkit.protocol import Envelope, Kind, read_frame, write_frame
 from agentkit.runtime import PluginRuntime
 from agentkit.spi import DeltaEmitter, LlmProvider, Tool
@@ -84,6 +84,86 @@ class HandshakeTest(unittest.TestCase):
         finally:
             plugin.close()
             base.join()
+
+
+class HeartbeatTest(unittest.TestCase):
+    def test_declares_heartbeat_and_answers_ping_with_pong(self):
+        base = FakeBase()
+        got = {}
+
+        def body(conn):
+            write_frame(conn, Envelope(id="hb1", kind=Kind.PING))
+            reply = read_frame(conn)
+            got["kind"] = reply.kind
+            got["id"] = reply.id
+
+        base.start(body)
+        plugin = PluginRuntime("t", llm=DemoLlmStreaming())
+        plugin.connect("127.0.0.1", base.port, None, 3.0)
+        t = threading.Thread(target=plugin.serve, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(base.hello["capabilities"]["heartbeat"])
+            self.assertTrue(base.join(), "假基座应收到 pong")
+            self.assertIs(got["kind"], Kind.PONG)
+            self.assertEqual(got["id"], "hb1")
+        finally:
+            plugin.close()
+            base.join()
+
+
+class LlmProtocolFieldsTest(unittest.TestCase):
+    def test_status_bar_reaches_llm_and_total_tokens_returns(self):
+        class RecordingLlm(LlmProvider):
+            def __init__(self):
+                self.request = None
+
+            def name(self):
+                return "rec"
+
+            def complete(self, ctx, request):
+                self.request = request
+                return LlmResponse(
+                    Message.assistant("ok"),
+                    total_tokens=7,
+                    usage=Usage(prompt_tokens=4, completion_tokens=3, total_tokens=7, cached_tokens=1),
+                    finish_reason="stop",
+                    structured={"name": "ok"},
+                )
+
+        base = FakeBase()
+        reply = {}
+
+        def body(conn):
+            payload = {
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [],
+                "status_bar": "<agent_status>steps: 1</agent_status>",
+                "params": {"temperature": 0.2, "max_tokens": 64},
+                "response_format": {"name": "ticket", "schema": {"type": "object"}, "strict": True},
+            }
+            write_frame(conn, request_frame("q1", "llm", "complete", payload))
+            reply["env"] = read_frame(conn)
+
+        base.start(body)
+        llm = RecordingLlm()
+        plugin = PluginRuntime("t", llm=llm)
+        plugin.connect("127.0.0.1", base.port, None, 3.0)
+        t = threading.Thread(target=plugin.serve, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(base.join())
+            self.assertEqual(llm.request.status_bar, "<agent_status>steps: 1</agent_status>")
+            self.assertEqual(llm.request.params.temperature, 0.2)
+            self.assertEqual(llm.request.params.max_tokens, 64)
+            self.assertEqual(llm.request.response_format.name, "ticket")
+            self.assertEqual(reply["env"].payload["message"]["content"], "ok")
+            self.assertEqual(reply["env"].payload["total_tokens"], 7)
+            self.assertEqual(reply["env"].payload["usage"]["prompt_tokens"], 4)
+            self.assertEqual(reply["env"].payload["finish_reason"], "stop")
+            self.assertEqual(reply["env"].payload["structured"], {"name": "ok"})
+        finally:
+            plugin.close()
 
 
 class ConcurrencyTest(unittest.TestCase):

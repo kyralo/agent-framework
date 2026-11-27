@@ -13,7 +13,7 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
-use crate::contracts::{RunState, StateStore};
+use crate::contracts::{RunState, SessionSnapshot, StateStore};
 use crate::error::{AgentError, Result};
 
 pub struct SqliteStateStore {
@@ -57,6 +57,12 @@ impl SqliteStateStore {
                 namespace   TEXT NOT NULL,
                 value_json  TEXT NOT NULL,
                 PRIMARY KEY (session_id, namespace)
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_id   TEXT PRIMARY KEY,
+                snapshot_json TEXT NOT NULL,
+                updated_at   TEXT DEFAULT (datetime('now'))
             );
 
             CREATE TABLE IF NOT EXISTS events (
@@ -315,6 +321,8 @@ fn on_locked<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
 }
 
 impl StateStore for SqliteStateStore {
+    fn supports_sessions(&self) -> bool { true }
+
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         // 注意:此处返回 self 会借用冲突——由 StateManager 侧直接 downcast Arc 更干净,
         // 此方法保留给默认实现链(见 state.rs 的 inner_sqlite 备选路径)。
@@ -397,6 +405,57 @@ impl StateStore for SqliteStateStore {
         }
         Ok(out)
     }
+
+    fn load_session(&self, session_id: &str) -> Result<Option<SessionSnapshot>> {
+        let conn = self.conn.lock().map_err(|_| poisoned())?;
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT snapshot_json FROM sessions WHERE session_id = ?",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        match json {
+            Some(j) => Ok(Some(serde_json::from_str(&j)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn save_session(&self, session: &SessionSnapshot) -> Result<()> {
+        on_locked(|| {
+            let conn = self.conn.lock().map_err(|_| poisoned())?;
+            let previous: Option<String> = conn
+                .query_row(
+                    "SELECT snapshot_json FROM sessions WHERE session_id = ?",
+                    params![session.session_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let version = previous
+                .and_then(|j| serde_json::from_str::<SessionSnapshot>(&j).ok())
+                .map(|s| s.version)
+                .unwrap_or(0)
+                + 1;
+            let mut snap = session.clone();
+            snap.version = version;
+            snap.updated_at_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let json = serde_json::to_string(&snap)?;
+            conn.execute(
+                "INSERT INTO sessions (session_id, snapshot_json) VALUES (?, ?)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                   snapshot_json = excluded.snapshot_json,
+                   updated_at = datetime('now')",
+                params![session.session_id, json],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -424,7 +483,11 @@ mod tests {
             roles: vec![],
             todos: vec![],
             revisions: 0,
+            output_retries: 0,
+            used_tokens: 0,
+            used_cost_micros: 0,
             started_at_ms: 0,
+            continue_session: false,
             state_version: crate::contracts::RUN_STATE_VERSION,
             failure: None,
         }
@@ -470,6 +533,36 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn session_snapshot_roundtrips_and_versions_increment() {
+        let dir = std::env::temp_dir().join(format!("sqlite-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("session.db");
+        let store = SqliteStateStore::new(&db_path).unwrap();
+        let snap = |messages: Vec<crate::contracts::Message>| SessionSnapshot {
+            session_id: "s-session".into(),
+            messages,
+            version: 0,
+            updated_at_ms: 0,
+        };
+        store.save_session(&snap(vec![crate::contracts::Message::user("one")])).unwrap();
+        let first = store.load_session("s-session").unwrap().unwrap();
+        assert_eq!(first.version, 1);
+        assert_eq!(first.messages[0].content, "one");
+
+        store.save_session(&snap(vec![
+            crate::contracts::Message::user("one"),
+            crate::contracts::Message::assistant("two"),
+        ])).unwrap();
+        let reopened = SqliteStateStore::new(&db_path).unwrap();
+        let second = reopened.load_session("s-session").unwrap().unwrap();
+        assert_eq!(second.version, 2);
+        assert_eq!(second.messages.len(), 2);
+        assert!(reopened.load_session("missing").unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn blob_journal_round_trip_and_touch() {
         let dir = std::env::temp_dir().join(format!("akit-sqlite-blob-{}-{:?}",

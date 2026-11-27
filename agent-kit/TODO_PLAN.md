@@ -9,10 +9,10 @@
 
 | 目标 | 数量 | 命令 |
 |---|---|---|
-| Rust | 313 个 `#[test]`（src 148 + tests 160 + bench 5；其中 5 个 bench 默认 ignored，实跑 308 with test-tls；默认 features 由 CI 单独跑） | `cd core && cargo test --all-features --features test-tls` |
-| Python SDK | 37（1 个可选 PG 测试在无 `PG_DSN` 时跳过） | `cd sdk-python && python -m unittest discover -s tests` |
-| TypeScript SDK | 26 | `cd sdk-typescript && npm test` |
-| Java SDK | 37 | `cd sdk-java && mvn test` |
+| Rust | 344 个 `#[test]`（src 158 + tests 186，其中 5 个 bench 默认 ignored，实跑 339 with test-tls；默认 features 由 CI 单独跑） | `cd core && cargo test --all-features --features test-tls` |
+| Python SDK | 43（1 个可选 PG 测试在无 `PG_DSN` 时跳过） | `cd sdk-python && python -m unittest discover -s tests` |
+| TypeScript SDK | 28 | `cd sdk-typescript && npm test` |
+| Java SDK | 39 | `cd sdk-java && mvn test` |
 
 > 此前口头/文档自述的“177”“26/25/35”都是旧快照；以本表与 CI 实际输出为准（CI：`.github/workflows/ci.yml`）。性能数字以 [benchmarks](docs/reference/benchmarks.md) 为唯一权威来源。
 
@@ -21,8 +21,8 @@
 | 类别 | 项 |
 |---|---|
 | 目标（需求触发） | 内置 embeddings API · 成本聚合报表 · Maven/npm/多平台 CI · 插件脚手架 CLI · Cursor token 基准验证 · Anthropic/Gemini 的 TS/Java 原生适配 |
-| 已交付（近期） | 层 4 归档摘要 · delegate 结果验证 · BM25/RRF · budget_reclaim · PostgreSQL state_store 扩展示例 |
-| 延期/边界 | 控制面单运行取消（known-limitations） · 心跳/断线重连（跨机需求触发） · 插件进程沙箱 · 跨进程 agent · 管线二进制编码 · 前端多实现（Web UI 契约） |
+| 已交付（近期） | 层 4 归档摘要 · delegate 结果验证 · BM25/RRF · budget_reclaim · PostgreSQL state_store 扩展示例 · TLS 插件多路复用 · 插件心跳/断线重连 · 控制面并发与单 run 取消 |
+| 延期/边界 | 非 Unix TLS 插件/控制面串行回退（known-limitations） · 插件进程沙箱 · 跨进程 agent · 管线二进制编码 · 前端多实现（Web UI 契约） |
 | 非目标（product-overview 边界） | 多实例水平扩展 · 多租户隔离与计费 · K8s Operator/Helm · Web 监控面板实现 · 异步运行时迁移 |
 
 ## 已完成的能力基线
@@ -225,9 +225,9 @@
 |---|---|
 | 口令握手 | ✅ |
 | RBAC | ✅ |
-| TLS 传输 | ✅ | `AGENT_KIT_TLS_CERT/KEY`（rustls，控制连接）+ `AGENT_KIT_TOKENS` 多令牌；插件连接须明文 |
+| TLS 传输 | ✅ | `AGENT_KIT_TLS_CERT/KEY`（rustls，控制 + 插件连接）+ `AGENT_KIT_TOKENS` 多令牌 |
 | 插件沙箱 | 🔨 | `run_command` 与 git 命令已接 Sandbox::exec(local=超时/输出上限,deny=无 exec 工具);文件三件套/code_search 是 fs 操作(工作区路径约束),插件进程沙箱化在路线图 |
-| TLS 插件多路复用 | 🔨 | R24 spike 已验证独立 I/O driver 方案（6×250ms 并发 252ms vs 串行 1.5s）；待生产化集成 + 跨平台 poll + 心跳/重连 |
+| TLS 插件多路复用 | ✅ | Unix：split I/O driver 已生产化接入 `PluginConn`（双在途重叠测试）；心跳 ping/pong + SDK 断线重连（内核原地 rebind）；非 Unix TLS 退回串行/跨平台 poll 仍在路线图 |
 | 审计日志持久化 | ✅ | `AGENT_KIT_AUDIT_LOG` JSONL + 大小滚动；治理事件白名单 |
 
 ---

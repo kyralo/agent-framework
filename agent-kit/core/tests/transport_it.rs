@@ -5,6 +5,7 @@
 //! 把复现窗口从 10s 压到几百毫秒，三条路径各一条回归。
 
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -122,4 +123,137 @@ fn idle_control_connection_survives_and_serves() {
     write_frame(&mut c, &Envelope::request("s2", "agent", "status", "", json!({}))).unwrap();
     let resp2 = read_response(&mut c, "s2");
     assert!(resp2.error.is_none());
+}
+
+// ---- 心跳（ping/pong）----
+const HEARTBEAT: Duration = Duration::from_millis(200);
+
+fn start_heartbeat_server() -> PipelineServer {
+    let m = Arc::new(Manifest::parse(MANIFEST).unwrap());
+    PipelineServer::start_with_heartbeat(m, "127.0.0.1:0", None, None, HEARTBEAT).unwrap()
+}
+
+fn heartbeat_hello(server: &PipelineServer) -> TcpStream {
+    let (s, ack) = hello(
+        server.local_addr(),
+        json!({
+            "protocol": 1, "plugin": "fake", "version": "0.1.0",
+            "capabilities": { "heartbeat": true, "multiplex": true },
+            "max_in_flight": 2,
+            "implements": [ { "slot": "llm", "mode": "replace" } ]
+        }),
+    );
+    assert!(ack.payload.get("error").is_none(), "{:?}", ack.payload);
+    server.wait_for(&["fake".to_string()], Duration::from_secs(2));
+    s
+}
+
+/// 声明 heartbeat 且正常回 pong 的空闲插件：收到多次 ping、连接保持可用。
+#[test]
+fn heartbeat_pong_keeps_idle_plugin_alive() {
+    let server = start_heartbeat_server();
+    let mut s = heartbeat_hello(&server);
+    let plugin = server.plugin("fake").expect("plugin registered");
+    let pongs = Arc::new(AtomicUsize::new(0));
+    let pongs2 = pongs.clone();
+    thread::spawn(move || loop {
+        match read_frame(&mut s) {
+            Ok(Some(req)) if req.kind == Kind::Ping => {
+                pongs2.fetch_add(1, Ordering::SeqCst);
+                write_frame(&mut s, &Envelope::pong(&req.id)).unwrap();
+            }
+            Ok(Some(req)) if req.kind == Kind::Request => {
+                let payload = json!({ "message": { "role": "assistant", "content": "hb-ok" } });
+                write_frame(&mut s, &env(Kind::Response, &req.id, payload)).unwrap();
+            }
+            _ => break,
+        }
+    });
+
+    // 空闲 > 3 个心跳周期：连接不能被误杀，且必须真的收到 ping。
+    thread::sleep(HEARTBEAT.saturating_mul(4));
+    assert!(!plugin.is_closed(), "正常回 pong 的连接不应被心跳断开");
+    let got = pongs.load(Ordering::SeqCst);
+    assert!(got >= 3, "应收到至少 3 次 ping，实际 {got}");
+
+    // 心跳之后普通调用仍然可用（半开检测不影响业务）。
+    let (mut c, _) = hello(server.local_addr(), json!({ "protocol": 1, "role": "control" }));
+    write_frame(&mut c, &Envelope::request("r1", "agent", "run", "", json!({ "input": "hello" }))).unwrap();
+    let resp = read_response(&mut c, "r1");
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+    assert_eq!(resp.payload["answer"], "hb-ok");
+}
+
+/// 声明 heartbeat 但从不回 pong 的插件：两个周期无入站帧后由基座断开。
+#[test]
+fn heartbeat_timeout_disconnects_silent_plugin() {
+    let server = start_heartbeat_server();
+    let _s = heartbeat_hello(&server);
+    let plugin = server.plugin("fake").expect("plugin registered");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !plugin.is_closed() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(plugin.is_closed(), "不回 pong 的插件应在心跳超时后被断开");
+}
+
+// ---- 断线重连 ----
+
+fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    cond()
+}
+
+/// 插件断线后以同名重新握手：槽位持有的稳定句柄自动切到新连接，
+/// 不需要重新装配（对照旧实现：槽位拿着已关闭的 Arc，重连也救不回来）。
+#[test]
+fn plugin_reconnect_rebinds_stable_handle() {
+    let server = start_server();
+    let plugin_hello = json!({
+        "protocol": 1, "plugin": "fake", "version": "0.1.0",
+        "capabilities": { "multiplex": true },
+        "max_in_flight": 2,
+        "implements": [ { "slot": "llm", "mode": "replace" } ]
+    });
+    let (s1, ack) = hello(server.local_addr(), plugin_hello.clone());
+    assert!(ack.payload.get("error").is_none(), "{:?}", ack.payload);
+    server.wait_for(&["fake".to_string()], Duration::from_secs(2));
+    let handle = server.plugin("fake").expect("plugin registered");
+
+    // 第一代连接断开 → 句柄进入断开态。
+    drop(s1);
+    assert!(wait_until(|| handle.is_closed()), "旧连接应被判定断开");
+
+    // 同名重连：注册表不再新增第二个 PluginConn，而是原地 rebind。
+    let (mut s2, ack2) = hello(server.local_addr(), plugin_hello);
+    assert!(ack2.payload.get("error").is_none(), "{:?}", ack2.payload);
+    assert!(wait_until(|| !handle.is_closed()), "重连后句柄应恢复可用");
+    assert!(Arc::ptr_eq(&handle, &server.plugin("fake").unwrap()), "重连必须复用同一稳定句柄");
+
+    thread::spawn(move || loop {
+        match read_frame(&mut s2) {
+            Ok(Some(req)) if req.kind == Kind::Request => {
+                let payload = json!({ "message": { "role": "assistant", "content": "reconnected" } });
+                write_frame(&mut s2, &env(Kind::Response, &req.id, payload)).unwrap();
+            }
+            _ => break,
+        }
+    });
+
+    let out = handle
+        .call_timeout(
+            "llm",
+            "complete",
+            "t-reconnect",
+            json!({ "messages": [ { "role": "user", "content": "x" } ], "tools": [] }),
+            Duration::from_secs(2),
+        )
+        .expect("重连后的调用必须成功");
+    assert_eq!(out["message"]["content"], "reconnected");
 }

@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -43,11 +43,21 @@ pub struct RunRequest {
     /// 入口声明的主体角色（RBAC），与 profile 指派的角色取并集。
     pub roles: Vec<String>,
     pub parent: Option<Parent>,
+    /// 跨 run 续接会话历史：true 时启动加载 `SessionSnapshot`，成功结束写回。
+    /// 默认 false 保持"每个 run 独立"的旧行为。
+    pub continue_session: bool,
 }
 
 impl RunRequest {
     pub fn new(input: &str) -> Self {
-        RunRequest { input: input.to_string(), profile: None, session_id: None, roles: vec![], parent: None }
+        RunRequest {
+            input: input.to_string(),
+            profile: None,
+            session_id: None,
+            roles: vec![],
+            parent: None,
+            continue_session: false,
+        }
     }
 }
 
@@ -390,6 +400,8 @@ pub struct RunInfo {
     pub started_at_ms: u64,
     /// 该运行持有的预算（budget_grant 再协商的扣减/授予对象）。
     pub budget: Option<Arc<Budget>>,
+    /// 控制面 `agent.cancel` 置位；步骤边界检查（协作式）。
+    pub cancel: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -426,6 +438,20 @@ impl RunRegistry {
 
     pub fn get(&self, run_id: &str) -> Option<RunInfo> {
         self.runs.lock().expect("run registry poisoned").get(run_id).cloned()
+    }
+
+    /// 控制面取消：置位该运行的取消标记；返回是否找到活跃运行。
+    pub fn cancel(&self, run_id: &str) -> bool {
+        let mut runs = self.runs.lock().expect("run registry poisoned");
+        if let Some(e) = runs.get_mut(run_id) {
+            e.cancel.store(true, Ordering::SeqCst);
+            if e.status == "running" {
+                e.status = "cancelling".to_string();
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// 活跃运行（按启动序）。
@@ -652,6 +678,7 @@ pub fn recover_interrupted_delegates(rt: &Runtime) {
             steps: st.steps,
             started_at_ms: st.started_at_ms,
             budget: None,
+            cancel: Arc::new(AtomicBool::new(false)),
         });
         rt.bus.publish(Event::RunSuspended {
             run_id: child_run_id.clone(),
@@ -757,11 +784,13 @@ pub fn archived_rounds_digest(dropped: &[Message]) -> Option<String> {
     for m in dropped {
         match m.role {
             Role::User => {
-                let goal = crate::engine::preview(m.content.lines().next().unwrap_or("").trim(), 48);
+                let text = m.text_projection();
+                let goal = crate::engine::preview(text.lines().next().unwrap_or("").trim(), 48);
                 rounds.push((goal, None, 0));
             }
             Role::Assistant => {
-                let outcome = m.content.lines().last().unwrap_or("").trim().to_string();
+                let text = m.text_projection();
+                let outcome = text.lines().last().unwrap_or("").trim().to_string();
                 let n = rounds.len();
                 if n == 0 {
                     continue; // 丢弃段以 assistant 开头且无 user 边界——跳过
@@ -832,6 +861,8 @@ fn run_verifier(
                 budget: budget.clone(),
                 roles: roles.to_vec(),
             }),
+            // 子运行不续接会话历史：历史由父运行持有，子运行只回最终答案。
+            continue_session: false,
         },
     );
     match child {
@@ -915,7 +946,14 @@ pub(crate) fn start_with_run_id(rt: &Runtime, req: RunRequest, run_id: String) -
     rt.profile(&profile_name)?;
     let (parent_run_id, depth, budget, inherited_roles) = match &req.parent {
         Some(p) => (Some(p.run_id.clone()), p.depth, p.budget.clone(), p.roles.clone()),
-        None => (None, 0, Budget::new(rt.limits.total_steps, rt.limits.run_timeout_ms), vec![]),
+        None => (None, 0, Budget::with_limits(
+            rt.limits.total_steps,
+            rt.limits.run_timeout_ms,
+            if rt.limits.max_tokens_per_run == 0 { u64::MAX } else { rt.limits.max_tokens_per_run },
+            if rt.limits.max_cost_usd_per_run <= 0.0 { u64::MAX } else {
+                (rt.limits.max_cost_usd_per_run * 1_000_000.0).round() as u64
+            },
+        ), vec![]),
     };
     // run 级 hook:before_run 拦截(配额/黑名单/内容准入)——在一切状态构造之前。
     {
@@ -957,14 +995,28 @@ pub(crate) fn start_with_run_id(rt: &Runtime, req: RunRequest, run_id: String) -
         };
         hooks_on_memory_read(rt, &mem_ctx, &req.input, &mut notes);
     }
+    let session_id = req.session_id.clone().unwrap_or_else(|| new_id("s"));
+    // 会话续接：只加载消息历史，不加载上一轮的检查点/预算/游标——新 run 从自己的
+    // 输入开始，历史只作为上下文。continue_session=false 时保持旧的独立 run 行为。
+    if req.continue_session && !rt.state.supports_sessions() {
+        return Err(AgentError::Storage(
+            "state_store does not support session history (continue_session)".to_string(),
+        ));
+    }
+    let mut messages = if req.continue_session {
+        rt.state.load_session(&session_id)?.map(|s| s.messages).unwrap_or_default()
+    } else {
+        vec![]
+    };
+    messages.push(Message::user(&req.input));
     let mut state = RunState {
         run_id: run_id.clone(),
         parent_run_id,
-        session_id: req.session_id.clone().unwrap_or_else(|| new_id("s")),
+        session_id,
         profile: profile_name,
         depth,
         input: req.input.clone(),
-        messages: vec![Message::user(&req.input)],
+        messages,
         notes,
         steps: 0,
         cursor: Cursor::AwaitModel,
@@ -976,10 +1028,16 @@ pub(crate) fn start_with_run_id(rt: &Runtime, req: RunRequest, run_id: String) -
         roles,
         todos: vec![],
         revisions: 0,
+        output_retries: 0,
+        used_tokens: 0,
+        used_cost_micros: 0,
         started_at_ms: now_ms(),
+        continue_session: req.continue_session,
         state_version: crate::contracts::RUN_STATE_VERSION,
         failure: None,
     };
+    let cancel = Arc::new(AtomicBool::new(false));
+    budget.add_cancel(cancel.clone());
     rt.run_registry.register(RunInfo {
         run_id: run_id.clone(),
         profile: state.profile.clone(),
@@ -990,6 +1048,7 @@ pub(crate) fn start_with_run_id(rt: &Runtime, req: RunRequest, run_id: String) -
         steps: 0,
         started_at_ms: state.started_at_ms,
         budget: Some(Arc::new(budget.clone())),
+        cancel,
     });
     rt.metrics.runs_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     rt.bus.publish(Event::RunStarted {
@@ -1083,7 +1142,22 @@ pub fn resume(rt: &Runtime, token: &str, approve: bool) -> Result<RunState> {
     } else {
         rt.limits.run_timeout_ms
     };
-    let budget = Budget::new(rt.limits.total_steps.saturating_sub(state.steps), remaining_ms);
+    let token_limit = if rt.limits.max_tokens_per_run == 0 {
+        u64::MAX
+    } else {
+        rt.limits.max_tokens_per_run.saturating_sub(state.used_tokens)
+    };
+    let cost_limit = if rt.limits.max_cost_usd_per_run <= 0.0 {
+        u64::MAX
+    } else {
+        ((rt.limits.max_cost_usd_per_run * 1_000_000.0).round() as u64).saturating_sub(state.used_cost_micros)
+    };
+    let budget = Budget::with_limits(
+        rt.limits.total_steps.saturating_sub(state.steps),
+        remaining_ms,
+        token_limit,
+        cost_limit,
+    );
     rt.run_registry.set_status(&state.run_id, "running");
     let drive_result = drive(rt, &mut state, &budget);
     if state.status == RunStatus::Suspended {
@@ -1217,40 +1291,78 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                 }
                 // 状态栏经独立字段传输（§2.6）：不进对话历史，
                 // 每步变化不影响增量传输的前缀匹配与 KV Cache。
+                let response_format = profile.output_schema.as_ref().map(|schema| ResponseFormat {
+                    name: format!("{}_output", state.profile),
+                    schema: schema.clone(),
+                    strict: true,
+                });
                 let mut req = LlmRequest {
                     messages: assembled.messages,
                     tools: specs_for(rt, &profile, &ctx),
                     status_bar: Some(status_block(rt, state)),
+                    params: profile.model_params.clone(),
+                    response_format,
                 };
                 // 增量文本发布成 llm_delta 事件；非流式实现也会经默认路径发一条完整增量。
+                // 有 guardrails 或结构化输出要求时先缓冲：检查通过后才放行，避免无效内容先流到前端。
                 // 上下文级 + LLM 级 hook:原地改写(零拷贝——无 hook 时零开销)。
                 hooks_on_context(rt, &ctx, &mut req)?;
                 hooks_before_llm_mut(rt, &ctx, &mut req);
-                let msg = {
+                let stream_guarded = !rt.guardrails.is_empty() || profile.output_schema.is_some();
+                let mut streamed: Vec<LlmDelta> = Vec::new();
+                let llm_started = Instant::now();
+                let (mut msg, total_tokens, usage, finish_reason, structured) = {
                     let run_id = state.run_id.clone();
                     let step = state.steps;
                     let bus = rt.bus.clone();
-                    let mut on_delta = |text: &str| -> Result<()> {
-                        bus.publish(Event::LlmDelta { run_id: run_id.clone(), step, text: text.to_string() });
+                    let mut on_delta = |delta: LlmDelta| -> Result<()> {
+                        if stream_guarded {
+                            streamed.push(delta);
+                        } else {
+                            publish_llm_delta(&bus, &run_id, step, delta);
+                        }
                         Ok(())
                     };
-                    match llm.complete_stream(&ctx, &req, &mut on_delta) {
-                        Ok(r) => {
-                            if r.total_tokens > 0 {
-                                rt.metrics.llm_tokens_total.fetch_add(r.total_tokens, std::sync::atomic::Ordering::Relaxed);
-                                rt.bus.publish(Event::LlmUsage {
-                                    run_id: state.run_id.clone(),
-                                    step: state.steps,
-                                    total_tokens: r.total_tokens,
-                                    duration_ms: 0,
-                                });
-                            }
-                            r.message
-                        }
+                    match llm.complete_stream_events(&ctx, &req, &mut on_delta) {
+                        Ok(r) => (r.message, r.total_tokens, r.usage, r.finish_reason, r.structured),
                         Err(e) => return fail(rt, state, e),
                     }
                 };
+                let llm_duration_ms = llm_started.elapsed().as_millis() as u64;
+                let total_tokens = usage
+                    .as_ref()
+                    .map(|u| u.total_tokens)
+                    .filter(|t| *t > 0)
+                    .unwrap_or(total_tokens);
+                let (prompt_tokens, completion_tokens, cached_tokens) = usage
+                    .as_ref()
+                    .map(|u| (u.prompt_tokens, u.completion_tokens, u.cached_tokens))
+                    .unwrap_or((0, 0, 0));
+                let cost_micros = usage
+                    .as_ref()
+                    .map(|u| usage_cost_micros(u, profile.pricing.as_ref()))
+                    .unwrap_or(0);
+                budget.spend_usage(total_tokens, cost_micros);
+                state.used_tokens = state.used_tokens.saturating_add(total_tokens);
+                state.used_cost_micros = state.used_cost_micros.saturating_add(cost_micros);
                 rt.metrics.llm_calls_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if total_tokens > 0 {
+                    rt.metrics.llm_tokens_total.fetch_add(total_tokens, std::sync::atomic::Ordering::Relaxed);
+                }
+                if cost_micros > 0 {
+                    rt.metrics.llm_cost_micros_total.fetch_add(cost_micros, std::sync::atomic::Ordering::Relaxed);
+                }
+                // 即使 provider 未上报 tokens 也发事件：duration_ms 对延迟排障有价值。
+                rt.bus.publish(Event::LlmUsage {
+                    run_id: state.run_id.clone(),
+                    step: state.steps,
+                    total_tokens,
+                    duration_ms: llm_duration_ms,
+                    prompt_tokens,
+                    completion_tokens,
+                    cached_tokens,
+                    cost_micros,
+                });
                 if let Err(e) = crate::engine::guardrails::check_all(
                     &rt.guardrails,
                     &ctx,
@@ -1259,7 +1371,57 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                 ) {
                     return fail(rt, state, e);
                 }
-                hooks_after_llm(rt, &ctx, &req, &LlmResponse { message: msg.clone(), total_tokens: 0 });
+                // 结构化输出：只在最终答案上校验；失败给一次纠正轮。
+                if msg.tool_calls.is_empty() {
+                    if let Some(schema) = &profile.output_schema {
+                        let candidate = structured
+                            .clone()
+                            .or_else(|| serde_json::from_str::<Value>(&msg.content).ok());
+                        let verdict = match &candidate {
+                            Some(v) => crate::engine::schema::validate(schema, v),
+                            None => Err("response is not valid JSON".to_string()),
+                        };
+                        match verdict {
+                            Ok(()) => {
+                                if let Some(v) = candidate {
+                                    msg.content = serde_json::to_string(&v)?;
+                                }
+                            }
+                            Err(err) => {
+                                let correction = format!(
+                                    "Your previous response did not match the required JSON schema: {err}. \
+                                     Return ONLY one JSON value that matches this schema:\n{}\nPrevious response:\n{}",
+                                    serde_json::to_string(schema).unwrap_or_default(),
+                                    crate::engine::preview(&msg.content, 2000),
+                                );
+                                if state.output_retries < 1 {
+                                    state.output_retries += 1;
+                                    state.messages.push(msg.clone());
+                                    state.messages.push(Message::user(correction));
+                                    state.cursor = Cursor::AwaitModel;
+                                    rt.state.save(state)?;
+                                    continue;
+                                }
+                                return fail(rt, state, AgentError::Structured(format!(
+                                    "output did not match schema after {} retry: {err}",
+                                    state.output_retries
+                                )));
+                            }
+                        }
+                    }
+                }
+                if stream_guarded {
+                    for delta in streamed {
+                        publish_llm_delta(&rt.bus, &state.run_id, state.steps, delta);
+                    }
+                }
+                hooks_after_llm(rt, &ctx, &req, &LlmResponse {
+                    message: msg.clone(),
+                    total_tokens,
+                    usage: usage.clone(),
+                    finish_reason: finish_reason.clone(),
+                    structured: structured.clone(),
+                });
                 rt.trace(&ctx, "llm", &format!("provider={} step={}", llm.name(), state.steps));
                 rt.bus.publish(Event::LlmResponded {
                     run_id: state.run_id.clone(),
@@ -1319,18 +1481,37 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                                 ))],
                                 tools: vec![],
                                 status_bar: None,
+                                params: None,
+                                response_format: None,
                             };
                             let started = std::time::Instant::now();
                             match llm.complete(&ctx, &judge_req) {
                                 Ok(resp) => {
-                                    if resp.total_tokens > 0 {
+                                    let total_tokens = resp.usage.as_ref().map(|u| u.total_tokens)
+                                        .filter(|t| *t > 0).unwrap_or(resp.total_tokens);
+                                    let cost_micros = resp.usage.as_ref()
+                                        .map(|u| usage_cost_micros(u, profile.pricing.as_ref()))
+                                        .unwrap_or(0);
+                                    budget.spend_usage(total_tokens, cost_micros);
+                                    state.used_tokens = state.used_tokens.saturating_add(total_tokens);
+                                    state.used_cost_micros = state.used_cost_micros.saturating_add(cost_micros);
+                                    if total_tokens > 0 {
                                         rt.metrics.llm_calls_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        rt.metrics.llm_tokens_total.fetch_add(resp.total_tokens, std::sync::atomic::Ordering::Relaxed);
+                                        rt.metrics.llm_tokens_total.fetch_add(total_tokens, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    if cost_micros > 0 {
+                                        rt.metrics.llm_cost_micros_total.fetch_add(cost_micros, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    if total_tokens > 0 || cost_micros > 0 {
                                         rt.bus.publish(Event::LlmUsage {
                                             run_id: state.run_id.clone(),
                                             step: state.steps,
-                                            total_tokens: resp.total_tokens,
+                                            total_tokens,
                                             duration_ms: started.elapsed().as_millis() as u64,
+                                            prompt_tokens: resp.usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0),
+                                            completion_tokens: resp.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0),
+                                            cached_tokens: resp.usage.as_ref().map(|u| u.cached_tokens).unwrap_or(0),
+                                            cost_micros,
                                         });
                                     }
                                     let passed = resp.message.content.trim().to_uppercase().starts_with("PASS");
@@ -1392,6 +1573,20 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                             }
                         }
                     }
+                    // 会话历史写回：只有显式 continue_session 的 run 参与。
+                    // 失败按 state_store 的 fail-closed 语义处理，避免"看起来持久化了、
+                    // 实际下一轮丢历史"的静默错误。
+                    if state.continue_session {
+                        let snapshot = SessionSnapshot {
+                            session_id: state.session_id.clone(),
+                            messages: state.messages.clone(),
+                            version: 0,
+                            updated_at_ms: 0,
+                        };
+                        if let Err(e) = rt.state.save_session(&snapshot) {
+                            return fail(rt, state, e);
+                        }
+                    }
                     rt.state.save(state)?;
                     rt.todos.cleanup(&state.run_id);
                     hooks_after_run(rt, &ctx, state);
@@ -1445,21 +1640,26 @@ fn append_results(rt: &Runtime, state: &mut RunState, results: Vec<(String, Tool
         if state.approved_call.as_deref() == Some(call_id.as_str()) {
             state.approved_call = None;
         }
-        let content = maybe_spill(rt, result);
-        state.messages.push(Message::tool_result(&call_id, &content));
+        let result = maybe_spill(rt, result);
+        state.messages.push(Message::tool_result_parts(&call_id, &result.content, result.parts));
     }
 }
 
-fn maybe_spill(rt: &Runtime, result: ToolResult) -> String {
+fn maybe_spill(rt: &Runtime, result: ToolResult) -> ToolResult {
     let cap = rt.limits.result_ref_bytes as usize;
     if cap == 0 || result.content.len() <= cap {
-        return result.content;
+        return result;
     }
     match rt.blobs.spill(&result.content) {
-        Ok(reference) => crate::engine::blobs::summary_text(&reference),
+        Ok(reference) => ToolResult {
+            content: crate::engine::blobs::summary_text(&reference),
+            is_error: result.is_error,
+            reference: Some(reference),
+            parts: result.parts,
+        },
         Err(e) => {
             crate::elog!("[blobs] spill failed ({}); keeping inline", e);
-            result.content
+            result
         }
     }
 }
@@ -1536,6 +1736,16 @@ fn precheck(rt: &Runtime, state: &RunState, call: &ToolCall, ctx: &CallCtx) -> P
         return Prepared::Ready(ToolResult::error(format!("unknown tool: {}", call.name)));
     };
     let spec = tool.spec();
+    // 参数校验先于权限裁决：非法参数是模型错误，不执行也没有副作用；
+    // 返回模型可读的错误（带 schema 预览）让它下一轮自我修正。
+    if let Err(msg) = crate::engine::schema::validate(&spec.parameters, &call.arguments) {
+        return Prepared::Ready(ToolResult::error(format!(
+            "invalid arguments for tool '{}': {}; expected schema: {}",
+            call.name,
+            msg,
+            crate::engine::preview(&spec.parameters.to_string(), 300)
+        )));
+    }
     let approved = state.approved_call.as_deref() == Some(call.id.as_str());
     match guard::authorize(rt.policy.as_ref(), ctx, &spec, &call.arguments, approved) {
         Verdict::Run => {}
@@ -1560,7 +1770,39 @@ fn precheck(rt: &Runtime, state: &RunState, call: &ToolCall, ctx: &CallCtx) -> P
     Prepared::Run { tool }
 }
 
-fn finish_call(rt: &Runtime, ctx: &CallCtx, call: &ToolCall, result: &mut ToolResult) {
+fn publish_llm_delta(
+    bus: &crate::engine::events::EventBus,
+    run_id: &str,
+    step: u32,
+    delta: LlmDelta,
+) {
+    let event = match delta {
+        LlmDelta::Text(text) => Event::LlmDelta {
+            run_id: run_id.to_string(),
+            step,
+            text,
+            tool_call: None,
+            reasoning: None,
+        },
+        LlmDelta::Reasoning(reasoning) => Event::LlmDelta {
+            run_id: run_id.to_string(),
+            step,
+            text: String::new(),
+            tool_call: None,
+            reasoning: Some(reasoning),
+        },
+        LlmDelta::ToolCall(tool_call) => Event::LlmDelta {
+            run_id: run_id.to_string(),
+            step,
+            text: String::new(),
+            tool_call: Some(tool_call),
+            reasoning: None,
+        },
+    };
+    bus.publish(event);
+}
+
+fn finish_call(rt: &Runtime, ctx: &CallCtx, call: &ToolCall, result: &mut ToolResult, duration_ms: u64) {
     if let Err(e) = crate::engine::guardrails::check_all(
         &rt.guardrails,
         ctx,
@@ -1577,7 +1819,14 @@ fn finish_call(rt: &Runtime, ctx: &CallCtx, call: &ToolCall, result: &mut ToolRe
         hook.after_tool(ctx, call, result);
     }
     rt.trace(ctx, "tool", &format!("{} is_error={}", call.name, result.is_error));
-    rt.bus.publish(Event::ToolFinished { run_id: ctx.run_id.clone(), name: call.name.clone(), is_error: result.is_error });
+    rt.bus.publish(Event::ToolFinished {
+        run_id: ctx.run_id.clone(),
+        name: call.name.clone(),
+        call_id: call.id.clone(),
+        is_error: result.is_error,
+        duration_ms,
+        result_preview: crate::engine::preview(&result.content, 200),
+    });
 }
 
 fn flush_parallel(
@@ -1588,31 +1837,33 @@ fn flush_parallel(
     results: &mut Vec<(String, ToolResult)>,
 ) {
     if batch.is_empty() { return; }
-    let execute = |call: &ToolCall, ctx: &CallCtx, exec: &Exec| -> ToolResult {
-        match exec {
+    let execute = |call: &ToolCall, ctx: &CallCtx, exec: &Exec| -> (ToolResult, u64) {
+        let started = Instant::now();
+        let result = match exec {
             Exec::Tool(tool) => invoke_with_timeout(tool, ctx, &call.arguments),
             Exec::Delegate => delegate(rt, state, budget, call),
-        }
+        };
+        (result, started.elapsed().as_millis() as u64)
     };
     if batch.len() == 1 {
         let (call, ctx, exec) = batch.remove(0);
-        let mut result = execute(&call, &ctx, &exec);
-        finish_call(rt, &ctx, &call, &mut result);
+        let (mut result, duration_ms) = execute(&call, &ctx, &exec);
+        finish_call(rt, &ctx, &call, &mut result, duration_ms);
         results.push((call.id, result));
         return;
     }
-    let mut outs: Vec<ToolResult> = Vec::with_capacity(batch.len());
+    let mut outs: Vec<(ToolResult, u64)> = Vec::with_capacity(batch.len());
     std::thread::scope(|s| {
         let handles: Vec<_> = batch
             .iter()
             .map(|(call, ctx, exec)| s.spawn(move || execute(call, ctx, exec)))
             .collect();
         for h in handles {
-            outs.push(h.join().unwrap_or_else(|_| ToolResult::error("tool panicked")));
+            outs.push(h.join().unwrap_or_else(|_| (ToolResult::error("tool panicked"), 0)));
         }
     });
-    for ((call, ctx, _), mut result) in batch.drain(..).zip(outs) {
-        finish_call(rt, &ctx, &call, &mut result);
+    for ((call, ctx, _), (mut result, duration_ms)) in batch.drain(..).zip(outs) {
+        finish_call(rt, &ctx, &call, &mut result, duration_ms);
         results.push((call.id, result));
     }
 }
@@ -1633,29 +1884,51 @@ fn run_tool_batch(rt: &Runtime, state: &RunState, budget: &Budget, start: usize)
                 suspend = Some((reason, call.id.clone(), call.name.clone()));
             }
             Prepared::Delegate => {
-                rt.bus.publish(Event::ToolStarted { run_id: state.run_id.clone(), name: call.name.clone() });
+                rt.bus.publish(Event::ToolStarted {
+                    run_id: state.run_id.clone(),
+                    name: call.name.clone(),
+                    call_id: call.id.clone(),
+                    args_preview: crate::engine::preview(&call.arguments.to_string(), 200),
+                });
                 if parallel_cap > 1 && batch.len() < parallel_cap {
                     batch.push((call, ctx, Exec::Delegate));
                 } else {
                     flush_parallel(rt, state, budget, &mut batch, &mut results);
+                    let started = Instant::now();
                     let mut result = delegate(rt, state, budget, &call);
-                    finish_call(rt, &ctx, &call, &mut result);
+                    finish_call(rt, &ctx, &call, &mut result, started.elapsed().as_millis() as u64);
                     results.push((call.id.clone(), result));
                 }
             }
             Prepared::Ready(result) => {
+                // 未执行也要成对发事件：权限拒绝/参数非法/未知工具同样是"模型发起的工具调用"，
+                // 缺了 ToolFinished 会让 metrics/回放漏掉这些调用。
                 flush_parallel(rt, state, budget, &mut batch, &mut results);
+                rt.bus.publish(Event::ToolStarted {
+                    run_id: state.run_id.clone(),
+                    name: call.name.clone(),
+                    call_id: call.id.clone(),
+                    args_preview: crate::engine::preview(&call.arguments.to_string(), 200),
+                });
+                let mut result = result;
+                finish_call(rt, &ctx, &call, &mut result, 0);
                 results.push((call.id.clone(), result));
             }
             Prepared::Run { tool } => {
-                rt.bus.publish(Event::ToolStarted { run_id: state.run_id.clone(), name: call.name.clone() });
+                rt.bus.publish(Event::ToolStarted {
+                    run_id: state.run_id.clone(),
+                    name: call.name.clone(),
+                    call_id: call.id.clone(),
+                    args_preview: crate::engine::preview(&call.arguments.to_string(), 200),
+                });
                 let parallelizable = tool.spec().side_effect == SideEffect::Read && parallel_cap > 1 && batch.len() < parallel_cap;
                 if parallelizable {
                     batch.push((call, ctx, Exec::Tool(tool)));
                 } else {
                     flush_parallel(rt, state, budget, &mut batch, &mut results);
+                    let started = Instant::now();
                     let mut result = invoke_with_timeout(&tool, &ctx, &call.arguments);
-                    finish_call(rt, &ctx, &call, &mut result);
+                    finish_call(rt, &ctx, &call, &mut result, started.elapsed().as_millis() as u64);
                     results.push((call.id.clone(), result));
                 }
             }
@@ -1746,6 +2019,7 @@ fn delegate(rt: &Runtime, state: &RunState, budget: &Budget, call: &ToolCall) ->
                     budget: (*budget2).clone(),
                     roles: parent_roles,
                 }),
+                continue_session: false,
             };
             match start_with_run_id(&rt2, req, child_run_id2.clone()) {
                 Ok(c) if c.status == RunStatus::Finished => {
@@ -1809,6 +2083,7 @@ fn delegate(rt: &Runtime, state: &RunState, budget: &Budget, call: &ToolCall) ->
             session_id: Some(state.session_id.clone()),
             roles: vec![],
             parent: Some(Parent { run_id: state.run_id.clone(), depth: state.depth + 1, budget: budget.clone(), roles: state.roles.clone() }),
+            continue_session: false,
         },
     );
     match child {
@@ -1830,6 +2105,20 @@ fn delegate(rt: &Runtime, state: &RunState, budget: &Budget, call: &ToolCall) ->
         Ok(c) => ToolResult::error(format!("child run ended in status {:?}", c.status)),
         Err(e) => ToolResult::error(format!("child run failed: {e}")),
     }
+}
+
+/// 按 profile.pricing 计算一次调用的成本（微美元）；未配置计价表返回 0。
+fn usage_cost_micros(
+    usage: &Usage,
+    pricing: Option<&crate::engine::registry::manifest::ModelPricing>,
+) -> u64 {
+    let Some(pricing) = pricing else { return 0 };
+    let cached = usage.cached_tokens.min(usage.prompt_tokens);
+    let billable_input = usage.prompt_tokens.saturating_sub(cached);
+    let cost = (billable_input as f64 / 1000.0) * pricing.input_per_1k
+        + (cached as f64 / 1000.0) * pricing.cached_input_per_1k
+        + (usage.completion_tokens as f64 / 1000.0) * pricing.output_per_1k;
+    (cost * 1_000_000.0).round().max(0.0) as u64
 }
 
 /// 生成 <agent_status> 块（§2.6 Agent 状态栏）。

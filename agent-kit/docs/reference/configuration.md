@@ -29,6 +29,8 @@
 | `parallel_tools` | 4 | 同一步只读工具/delegate 并行上限(1=串行) |
 | `context_budget` | 24000 | 上下文字符预算(≈4 字符/token;0 不限) |
 | `result_ref_bytes` | 65536 | 工具结果溢盘阈值(0 关闭) |
+| `max_tokens_per_run` | 0 | 整棵运行树最多消耗的 token（provider 上报口径；0 不限） |
+| `max_cost_usd_per_run` | 0 | 整棵运行树最多消耗的成本（美元；0 不限；需 profile.pricing 才能计算） |
 
 ## profiles
 
@@ -44,8 +46,27 @@
 | `eval.expect` | 无 | 运行结束自动评测的期望值（内置 evaluator 前缀规则 + `judge:` LLM-as-judge） |
 | `eval.require_pass` | false | 为 true 时评测未通过会使该 run 失败（流水线回归门） |
 | `llm` | 无 | 该 profile 的模型（llm 槽位带 `model` 标签的扩展名，或 "builtin"）；未声明用全局主模型。`"builtin"` 是保留名——显式选内置 echo 模型；llm 扩展的 `model` 标签不得使用它（validate 直接拒绝，否则该扩展永远选不中） |
+| `model_params` | 无 | 采样参数：`temperature` / `top_p` / `max_tokens` / `stop` / `tool_choice` / `reasoning_effort` / `parallel_tool_calls`；adapter 映射到 provider 字段 |
+| `output_schema` | 无 | 结构化输出 JSON Schema：引擎在最终答案上校验，失败给模型一次纠正轮，再失败该 run 失败 |
+| `pricing` | 无 | 成本预算计价：`input_per_1k` / `output_per_1k` / `cached_input_per_1k`（美元/1000 token）；未配置成本按 0 |
 | `eval.expect` | 无 | 运行结束自动评测的期望值（内置 evaluator 前缀规则） |
 | `eval.require_pass` | false | 为 true 时评测未通过会使该 run 失败（流水线回归门） |
+
+示例：
+
+```toml
+[profiles.extractor]
+system_prompt = "Extract the ticket fields as JSON."
+model_params = { temperature = 0.0, max_tokens = 512 }
+output_schema = { type = "object", properties = { name = { type = "string" }, priority = { type = "integer" } }, required = ["name"] }
+
+[profiles.extractor.pricing]
+input_per_1k = 0.0025
+output_per_1k = 0.01
+cached_input_per_1k = 0.00125
+```
+
+`output_schema` 的校验在引擎侧完成：模型输出不是合法 JSON / 不符合 schema 时，引擎回填 schema 错误并给一次纠正轮；再次失败该 run 以 `structured output` 失败。
 
 ## llm 降级链(fallback_to)
 
@@ -162,6 +183,7 @@ llm_output 拒绝 → run Failed；tool_args / tool_result 拒绝 → 该工具�
 | `AGENT_KIT_METRICS_BIND` | 127.0.0.1 | /metrics 绑定地址——指标无认证，仅容器内部网络抓取时设 0.0.0.0（不要发布到宿主机） |
 | `AGENT_KIT_TOKENS` | 不启用 | 多令牌认证（逗号分隔；任一命中即可连接） |
 | `AGENT_KIT_TLS_CERT` / `AGENT_KIT_TLS_KEY` | 不启用 | TLS 证书/私钥 PEM 路径——设置后监听升级为 TLS（SDK 用 tls 选项连接）；配置无效时基座启动失败（fail-closed） |
+| `AGENT_KIT_HEARTBEAT_MS` | 30000 | 插件连接心跳间隔（毫秒；0 关闭）。仅对握手声明 `heartbeat` 能力的插件生效；连续两个间隔无任何入站帧即断开 |
 | `AGENT_KIT_BLOB_TTL_MS` | 604800000（7 天） | blob GC 的引用存活窗口（全后端） |
 | `AGENT_KIT_BLOB_GC_INTERVAL_SECS` | 3600 | blob GC 周期（0 = 仅启动一次） |
 | `AGENT_KIT_EVENT_RETENTION_DAYS` | 30 | 本地事件日志保留天数（0 = 永久） |
