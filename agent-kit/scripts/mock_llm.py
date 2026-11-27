@@ -6,15 +6,16 @@ urllib 请求 → HTTP 头 → JSON 序列化 → SSE 流解析 → tool_calls �
 
 行为(真实模型风格):
   - 消息含 "审批" 或写工具结果 → 复述完成
-  - 消息含 RAG 文档问题("架构"/"分层") → 发 retrieval_search 工具调用
-  - 拿到检索结果 → 基于文档内容回答
+  - 消息含 RAG 文档问题("架构"/"分层"/"JVM"/"调优") → 发 retrieval_search
+  - 消息含 "写入知识库" → 发 retrieval_add
+  - 消息含 "告警"/"状态" → 发 query_alerts（ops 场景）
+  - 消息含 "重启"/"清理" → 发 run_command（ops 场景，触发审批挂起）
+  - 拿到工具结果 → 基于观察回答
   - 消息含 "保存" → 发 file_write 工具调用(触发审批挂起)
   - 其他 → 流式回显
 """
-import json, time
+import json
 from http.server import HTTPServer, BaseHTTPRequestHandler
-
-TOOLS_RESULT_SEEN = None
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -32,16 +33,45 @@ class H(BaseHTTPRequestHandler):
 
         tool_calls = None
         text = None
+        available = {t["function"]["name"] for t in tools}
 
-        if any(m.get("role") == "tool" for m in msgs):
+        def call(name, args):
+            return [{"id": "call_" + name, "type": "function",
+                     "function": {"name": name,
+                                  "arguments": json.dumps(args, ensure_ascii=False)}}]
+
+        tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+        coding = any("calc.py" in (m.get("content") or "") for m in msgs) and "file_edit" in available
+
+        if coding:
+            # coding 烟测的三步：读文件 → 精确替换 → 跑测试。按 tool 结果条数推进。
+            if len(tool_msgs) == 0:
+                tool_calls = call("file_read", {"path": "calc.py"})
+            elif len(tool_msgs) == 1:
+                tool_calls = call("file_edit", {
+                    "path": "calc.py",
+                    "old_string": "return a - b",
+                    "new_string": "return a + b",
+                })
+            elif len(tool_msgs) == 2:
+                tool_calls = call("run_command", {"command": "python3 test_calc.py"})
+            else:
+                text = "fixed calc.py and verified with test_calc.py"
+        elif tool_msgs:
             # 已有工具结果 → 综合作答(真实模型行为:基于观察回答)
-            tool_contents = [m["content"] for m in msgs if m.get("role") == "tool"]
-            text = f"根据文档: {tool_contents[-1][:120]}"
+            tool_contents = [m["content"] for m in tool_msgs]
+            text = f"根据工具结果: {tool_contents[-1][:160]}"
+        elif "写入知识库" in content and "retrieval_add" in available:
+            tool_calls = call("retrieval_add", {"content": content, "source": "mock-manual"})
+        elif ("JVM" in content or "调优" in content) and "retrieval_search" in available:
+            tool_calls = call("retrieval_search", {"query": "JVM 调优", "top_k": 3})
+        elif ("告警" in content or "状态" in content) and "query_alerts" in available:
+            tool_calls = call("query_alerts", {"scope": "all"})
+        elif ("重启" in content or "清理" in content) and "run_command" in available:
+            tool_calls = call("run_command", {"command": "systemctl restart app"})
         elif "架构" in content or "分层" in content:
-            if any(t["function"]["name"] == "retrieval_search" for t in tools):
-                tool_calls = [{"id": "call_1", "type": "function",
-                    "function": {"name": "retrieval_search",
-                                 "arguments": json.dumps({"query": "架构 分层", "top_k": 3}, ensure_ascii=False)}}]
+            if "retrieval_search" in available:
+                tool_calls = call("retrieval_search", {"query": "架构 分层", "top_k": 3})
             else:
                 text = "没有检索工具可用"
         elif "保存" in content or "记录" in content:

@@ -250,8 +250,8 @@ fn request_loop(stream: &SharedConn, rt: &Runtime, server: &PipelineServer, writ
         };
         // run/resume 期间产生的事件已作为 event 帧实时推送；响应里再带一份完整集合，
         // 兼容只看响应的旧入口（新入口按 id 匹配响应、跳过事件帧即可）。
-        if rt.bus.oldest_seq() < before {
-            eprintln!("[control] event log wrapped since seq {before}: response events are incomplete");
+        if rt.bus.truncated_since(before) {
+            eprintln!("[control] event log wrapped past seq {before}: response events are incomplete");
         }
         write_frame(&mut *writer.lock().map_err(|_| AgentError::Pipeline("writer poisoned".to_string()))?, &reply)?;
         if stop {

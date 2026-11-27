@@ -304,6 +304,10 @@ class AgentKit:
         expect 前缀：contains(缺省)/exact:/starts:/ends:；`judge:<标准>` 走 judge 回调
         （(criteria, answer) -> bool——把 SDK 的 llm 适配器包成回调传进来即可）。
         任务 profile 为空串视同未设置（三语言一致的约定，回退本方法参数/默认）。
+
+        注意：只调用 run()，不会自动 resume；任务集中含审批任务时，请在 run 外层
+        自动批准（见 docs/operations/real-model-validation.md 的 AutoApproveKit），
+        否则 suspended 的 run 会以空 answer 参与判分。
         返回 {"summary": {...}, "tasks": [...]}。"""
         if k < 1:
             raise ValueError("k must be >= 1")

@@ -9,12 +9,12 @@
 
 | 目标 | 数量 | 命令 |
 |---|---|---|
-| Rust | 311 个 `#[test]`（src 147 + tests 159 + bench 5；其中 5 个 bench 默认 ignored，实跑 306 with test-tls；默认 features 由 CI 单独跑） | `cd core && cargo test --all-features --features test-tls` |
-| Python SDK | 26 | `cd sdk-python && python -m unittest discover -s tests` |
-| TypeScript SDK | 25 | `cd sdk-typescript && npm test` |
-| Java SDK | 35 | `cd sdk-java && mvn test` |
+| Rust | 313 个 `#[test]`（src 148 + tests 160 + bench 5；其中 5 个 bench 默认 ignored，实跑 308 with test-tls；默认 features 由 CI 单独跑） | `cd core && cargo test --all-features --features test-tls` |
+| Python SDK | 37（1 个可选 PG 测试在无 `PG_DSN` 时跳过） | `cd sdk-python && python -m unittest discover -s tests` |
+| TypeScript SDK | 26 | `cd sdk-typescript && npm test` |
+| Java SDK | 37 | `cd sdk-java && mvn test` |
 
-> 此前口头/文档自述的“177”是旧快照；以本表与 CI 实际输出为准（CI：`.github/workflows/ci.yml`）。
+> 此前口头/文档自述的“177”“26/25/35”都是旧快照；以本表与 CI 实际输出为准（CI：`.github/workflows/ci.yml`）。性能数字以 [benchmarks](docs/reference/benchmarks.md) 为唯一权威来源。
 
 ## 剩余项分类（R16 盘点）
 
@@ -30,8 +30,8 @@
 ### 引擎机制（26 项）
 | 能力 | 状态 | 基准 |
 |---|---|---|
-| 管线多路复用 + 取消 + 流式 + 并行工具 | ✅ | p50=111µs, 加速比 4.0× |
-| 增量历史传输（defining 消歧 + 按 run 分槽） | ✅ | 线上字节 30.5% |
+| 管线多路复用 + 取消 + 流式 + 并行工具 | ✅ | p50 27–54µs（见 benchmarks），加速比 4.0× |
+| 增量历史传输（defining 消歧 + 按 run 分槽） | ✅ | 线上字节 40%（161KB→64KB，见 benchmarks） |
 | 大结果溢盘 + 上下文预算压缩 | ✅ | 上下文缩减 99.9% |
 | RBAC 角色权限（特异性裁决 + 工具隐藏 + 传播） | ✅ | 单次裁决 326ns |
 | 反思评审门（critic delegate + PASS 协议） | ✅ | 1 轮修订 190µs |
@@ -50,13 +50,13 @@
 | 结构化 JSON 日志 + CLI inspect 骨架 | ✅ | |
 | 事件总线（有界 + per-subscriber + 环绕告警） | ✅ | 3K 事件 1.9ms |
 | 控制连接实时事件推送 | ✅ | |
-| 四范式流水线 demo（三语言） | ✅ | e2e 12 场景 |
+| 四范式流水线 demo（三语言） | ✅ | e2e 13 场景 |
 
 ### SDK 层
 | 语言 | 测试 | OpenAI adapter | 状态 |
 |---|---|---|---|
-| Java | 36 | ✅ | ✅（含 TLS 插件握手测试） |
-| Python | 28 | ✅ 零依赖 | ✅ + wheel 打包（含 TLS 插件握手 + PG 可选集成测试） |
+| Java | 37 | ✅ | ✅（含 TLS 插件握手测试） |
+| Python | 37 | ✅ 零依赖（另含 Anthropic / Gemini 原生适配器） | ✅ + wheel 打包（含 TLS 插件握手 + PG 可选集成测试） |
 | TypeScript | 26 | ✅ | ✅（含 TLS 插件握手测试） |
 
 ### 基础设施
@@ -176,7 +176,7 @@
 | Python wheel 内嵌二进制（setup.py） | ✅ |
 | Maven jar 内嵌 | ⬜ |
 | npm 平台包 | ⬜ |
-| CI/CD 多平台构建 | ⬜ |
+| CI/CD 多平台构建 | 🔨 release.yml 已具备三平台二进制 + SBOM + cosign；尚无 tag/实际发布 |
 
 ### P1-4 基础 CLI
 | 任务 | 状态 |
@@ -227,6 +227,7 @@
 | RBAC | ✅ |
 | TLS 传输 | ✅ | `AGENT_KIT_TLS_CERT/KEY`（rustls，控制连接）+ `AGENT_KIT_TOKENS` 多令牌；插件连接须明文 |
 | 插件沙箱 | 🔨 | `run_command` 与 git 命令已接 Sandbox::exec(local=超时/输出上限,deny=无 exec 工具);文件三件套/code_search 是 fs 操作(工作区路径约束),插件进程沙箱化在路线图 |
+| TLS 插件多路复用 | 🔨 | R24 spike 已验证独立 I/O driver 方案（6×250ms 并发 252ms vs 串行 1.5s）；待生产化集成 + 跨平台 poll + 心跳/重连 |
 | 审计日志持久化 | ✅ | `AGENT_KIT_AUDIT_LOG` JSONL + 大小滚动；治理事件白名单 |
 
 ---

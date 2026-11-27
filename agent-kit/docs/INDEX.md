@@ -25,13 +25,16 @@ docs/
 │   │   ├── pipeline-protocol.md      帧层/多路复用/增量历史/槽位代理
 │   │   ├── collaboration.md          异步委派/组合取消/黑板与收件箱
 │   │   ├── tools-and-sandbox.md      工具注册/文件/coding/MCP/沙箱边界
+│   │   ├── context-memory-retrieval.md 上下文/记忆/RAG 设计
+│   │   ├── typed-channels.md         typed channels（schema/合并语义）
+│   │   ├── state-observability-runtime.md 状态/可观测/运行时
 │   │   ├── eval-system.md            评测三层一语义（含数据流图）
 │   │   └── sdk-design.md             三语言 SDK 分层与 parity
 │   ├── testing-strategy.md         测试矩阵/文档契约/变异验证/确定性手段
 │   ├── ci-cd.md                    CI 步骤与本地对齐命令
 │   └── diagrams/                   架构图（archify 规格+SVG+交互 HTML）
 ├── process/                      过程文档（评估与修复记录，与工程文档分开）
-│   ├── audit-log.md                评估→修复时间线（R0-R8）与基线演进
+│   ├── audit-log.md                评估→修复时间线（R0-R24）与基线演进
 │   └── known-limitations.md        已知限制与未决项（影响/缓解/去向）
 ├── getting-started/              入门
 │   ├── quickstart.md               5 分钟跑通第一个 Agent
@@ -58,7 +61,8 @@ docs/
 │   ├── configuration.md            manifest + 环境变量完整参考
 │   └── benchmarks.md               性能基准(12 维度实测,唯一权威来源)
 └── operations/                   运维
-    └── runbook.md                  部署/监控/健康检查/优雅关停/评估/故障排查
+    ├── runbook.md                  部署/监控/健康检查/优雅关停/评估/故障排查
+    └── real-model-validation.md    真实 Provider 烟测（ops/coding + 任务集 + gap log）
 ```
 
 ## 按读者意图导航
@@ -83,7 +87,7 @@ docs/
 
 **我想知道为什么这样设计** → [设计决策](planning/design-decisions.md) → [路线图](planning/roadmap.md)
 
-**我要维护/修改内核代码** → [代码架构](engineering/code-architecture.md) → [design/](engineering/design/run-loop.md)（9 篇模块设计）→ [测试策略](engineering/testing-strategy.md) → [CI](engineering/ci-cd.md)
+**我要维护/修改内核代码** → [代码架构](engineering/code-architecture.md) → [design/](engineering/design/run-loop.md)（10 篇模块设计）→ [测试策略](engineering/testing-strategy.md) → [CI](engineering/ci-cd.md)
 
 **我想了解项目的评估修复历史/当前限制** → [过程记录](process/audit-log.md) → [已知限制](process/known-limitations.md)
 
@@ -95,10 +99,9 @@ docs/
 | `TODO_PLAN.md` | 工业落地路线图(Phase 0-3 + 已完成基线) |
 | [pg-state-store](guides/pg-state-store.md) | PostgreSQL StateStore 扩展示例（外挂数据库） |
 | `QUICKSTART.md` / `INTEGRATION.md` | 根目录便捷副本(内容同 docs/,以 docs/ 为准) |
-| `agent-kit-design.html` | 设计要点可视化(决策/架构/四范式/性能/路线) |
-| `agent-kit-flows.html` | 10 个用户流程图 |
-| `agent-kit-bench-report.html` | 性能基准报告(数字以 benchmarks.md 为准) |
-| `agent-kit-insights.html` | 《深入理解 AI Agent》28 项要点对照 |
+| `agent-kit-design.html` | 设计要点可视化（历史快照；实现与数字以 docs/ 为准） |
+| `agent-kit-bench-report.html` | 性能基准报告（历史快照；数字以 benchmarks.md 为准） |
+| `agent-kit-insights.html` | 《深入理解 AI Agent》28 项要点对照（历史快照） |
 
 ## 文档维护约定
 

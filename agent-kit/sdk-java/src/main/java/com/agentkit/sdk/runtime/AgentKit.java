@@ -285,6 +285,10 @@ public final class AgentKit implements AutoCloseable {
      * 同上，另带默认 profile：任务未声明（或空串，三语言一致的约定）profile 时
      * 用它——与 Python/TS 的 evaluate(tasks, k, judge, profile) 对齐，
      * "评的是目标 agent"的前提。
+     *
+     * <p>注意：内部只调用 run()，不会自动 resume；任务集中含审批任务时，需在
+     * run 外层自动批准（例如覆写 run 后走完挂起），否则 suspended 的 run 会以空
+     * answer 参与判分。参见 docs/operations/real-model-validation.md。
      */
     public JsonNode evaluate(java.util.List<java.util.Map<String, Object>> tasks,
                              int k, EvalJudge judge, String profile) throws IOException {

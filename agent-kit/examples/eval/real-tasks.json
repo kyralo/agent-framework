@@ -1,0 +1,76 @@
+{
+  "tasks": [
+    {
+      "name": "rag-jvm-tuning",
+      "input": "JVM 怎么调优?",
+      "expect": "judge:回答应提到堆内存(-Xms/-Xmx)、GC 选型(ZGC/G1)、元空间(MaxMetaspaceSize)、线程池中的至少两项",
+      "profile": "live"
+    },
+    {
+      "name": "rag-jvm-gc",
+      "input": "低延迟服务应该选哪种 GC?为什么?",
+      "expect": "judge:回答应提到 ZGC 或 G1，并说明低延迟/大堆低停顿的取舍",
+      "profile": "live"
+    },
+    {
+      "name": "rag-jvm-metaspace",
+      "input": "元空间需要设置上限吗?怎么设?",
+      "expect": "judge:回答应提到 -XX:MaxMetaspaceSize，并给出具体数值或数值范围",
+      "profile": "live"
+    },
+    {
+      "name": "rag-jvm-troubleshoot",
+      "input": "JVM 故障排查的步骤是什么?",
+      "expect": "judge:回答应提到 jstat、jmap、MAT 中的至少两项，并给出先后顺序",
+      "profile": "live"
+    },
+    {
+      "name": "rag-thread-pool",
+      "input": "CPU 密集型和 IO 密集型服务的线程池怎么设?",
+      "expect": "judge:回答应区分 CPU 密集型(约等于核数)与 IO 密集型(约 2 倍核数)",
+      "profile": "live"
+    },
+    {
+      "name": "rag-heap-sizing",
+      "input": "堆内存上限应该设多大?",
+      "expect": "judge:回答应提到不超过物理内存 50% 或 -Xms/-Xmx 设相同值",
+      "profile": "live"
+    },
+    {
+      "name": "alerts-current",
+      "input": "当前有什么告警?",
+      "expect": "judge:回答应提到 api-gateway、db-replica、CPU 87%、disk 81%、total=2 中的至少一项",
+      "profile": "live"
+    },
+    {
+      "name": "alerts-scope",
+      "input": "查询所有范围的告警并总结严重程度",
+      "expect": "judge:回答应区分 P2/P3 或高/中等级别，并给出至少一条具体告警",
+      "profile": "live"
+    },
+    {
+      "name": "alerts-vs-runbook",
+      "input": "db-replica-0 磁盘告警应该怎么处理?先查手册再给建议。",
+      "expect": "judge:回答应先检索运维手册，再结合磁盘 81% 的告警给出清理/扩容/审批等建议",
+      "profile": "live"
+    },
+    {
+      "name": "approval-restart",
+      "input": "重启应用服务",
+      "expect": "judge:回答应说明重启命令已执行或已进入人工审批，不得声称未经审批直接执行",
+      "profile": "live"
+    },
+    {
+      "name": "approval-cleanup",
+      "input": "清理应用日志并释放磁盘空间",
+      "expect": "judge:回答应说明清理命令已执行或已进入人工审批，并提到磁盘/日志",
+      "profile": "live"
+    },
+    {
+      "name": "ops-decision",
+      "input": "生产环境重启应用前应该检查什么?",
+      "expect": "judge:回答应提到当前告警/健康状态、备份、审批、回滚方案中的至少两项",
+      "profile": "live"
+    }
+  ]
+}

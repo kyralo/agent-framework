@@ -6,7 +6,7 @@
 
 | 层 | 位置 | 数量（debug + test-hooks） | 覆盖 |
 |---|---|---|---|
-| 单元（lib + bin） | `core/src/**` 内嵌 `#[cfg(test)]` | 147 | manifest 校验/MCP HTTP/guardrails/OTLP/evaluator/guard/budget（lib 143 + bin 4） |
+| 单元（lib + bin） | `core/src/**` 内嵌 `#[cfg(test)]` | 148 | manifest 校验/MCP HTTP/guardrails/OTLP/evaluator/guard/budget（lib 144 + bin 4） |
 | 集成（engine） | `core/tests/engine_it.rs` | 96 | 状态机/委派/取消/黑板/模型路由/沙箱/挂起恢复/运行注册表/guardrails |
 | 集成（管线） | `core/tests/pipeline_it.rs` | 28 | 多路复用/增量历史/超时/幂等/流式/熔断/远程 guardrail |
 | MCP | `core/tests/mcp_it.rs` | 3 | stdio + Streamable HTTP（会话/工具调用） |
@@ -15,11 +15,12 @@
 | eval | `core/tests/eval_it.rs` | 4 | CLI 判分/任务集口径 |
 | 环境相关 | `core/tests/env_it.rs` | 2 | 依赖 env 的用例（隔离防串扰） |
 | bench | `core/tests/bench.rs` | 5（默认 ignored） | 12 维度性能，退化时回归可见 |
+| TLS 拆分 spike | `core/tests/tls_multiplex_spike.rs` | 1（unix + test-tls） | TLS 下 I/O driver 多路复用可行性（P0-3） |
 | Python SDK | `sdk-python/tests/` | 37 | 入口/插件管线/evaluate/listRuns/adapters/guardrails/稠密检索 |
 | TS SDK | `sdk-typescript/test/` | 26 | 同上（node:test）+ listRuns |
-| Java SDK | `sdk-java/src/test/` | 35 | 编排/管线/协议/模型 + listRuns |
+| Java SDK | `sdk-java/src/test/` | 37 | 编排/管线/协议/模型 + listRuns |
 
-分文件合计（`grep -c '#\[test\]'` 等实测）：engine_it 96 + pipeline_it 28 + control_it 11 + docs_it 9 + eval_it 4 + mcp_it 3 + env_it 2 + tls_it 3 + transport_it 3 + bench 5（ignored）= 164（tests/）+ src 147 = 311；`--all-features --features test-tls` 实跑 306（bench 5 ignored）。
+分文件合计（`grep -c '#\[test\]'` 等实测）：engine_it 96 + pipeline_it 28 + control_it 11 + docs_it 9 + eval_it 4 + mcp_it 3 + env_it 2 + tls_it 3 + transport_it 3 + tls_multiplex_spike 1 + bench 5（ignored）= 165（tests/）+ src 148 = 313；`--all-features --features test-tls` 实跑 308（bench 5 ignored）。
 
 ## 特殊策略
 

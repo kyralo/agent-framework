@@ -92,6 +92,22 @@ python3 scripts/real_scenario_test.py
 
 启动本地 OpenAI 兼容 mock(真实 HTTP/SSE/function-calling 协议)走完整链路:SDK adapter → 基座 → RBAC 审批挂起/批准/拒绝 → RAG 检索 → file_write 落盘 → sqlite/rag/memory 三库持久化,20 项断言。接入真实模型只需替换 mock 为 OpenAI/Ollama 地址。
 
+真实 Provider 的 ops / coding 烟测：
+
+```bash
+OPENAI_API_KEY=... python3 scripts/provider_smoke.py --provider openai --scenario all --strict
+```
+
+无 key 时用 mock 验证管线：
+
+```bash
+python3 scripts/mock_llm.py 18080 &
+python3 scripts/provider_smoke.py --provider openai \
+  --base-url http://127.0.0.1:18080/v1 --model mock-1 --scenario all --strict
+```
+
+完整验收口径与结果模板见 [真实模型验证](real-model-validation.md)。
+
 ## 评估
 
 ```bash

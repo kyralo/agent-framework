@@ -55,6 +55,23 @@ manifest.toml  # RBAC 角色表 / profiles / layers(rbac + sqlite)
 
 ## 接真实模型
 
-把 `OpsLlm.complete` 换成真实 HTTP 调用即可(SDK 自带 `OpenAIAdapter` 可参考,
-`agentkit/adapters.py`);收到的是含工具清单的 `LlmRequest`,返回带 `tool_calls`
-的 `LlmResponse`,其余机制全部不变。
+确定性 `OpsLlm` 只用于演示引擎机制。真实模型用 `--live`：
+
+```bash
+# OpenAI
+OPENAI_API_KEY=... python3 ops_app.py --live --provider openai --model gpt-4o-mini
+
+# Anthropic / Gemini
+ANTHROPIC_API_KEY=... python3 ops_app.py --live --provider anthropic
+GEMINI_API_KEY=... python3 ops_app.py --live --provider gemini
+
+# 本地 OpenAI 兼容服务 / mock
+python3 ops_app.py --live --provider openai \
+  --base-url http://127.0.0.1:18080/v1 --model mock-1
+```
+
+`--live` 使用 `manifest.toml` 里的 `profiles.live`（系统提示词约束工具路由与作答纪律），
+引擎的 RBAC/审批/预算/事件机制不变。真实模型是否按预期调用 `retrieval_search` /
+`query_alerts` / `run_command`，用 [`provider_smoke.py`](../agent-kit/scripts/provider_smoke.py)
+的 `--strict` 断言；完整验证流程见
+[真实模型验证](../agent-kit/docs/operations/real-model-validation.md)。

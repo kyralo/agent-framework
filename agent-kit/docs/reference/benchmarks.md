@@ -19,6 +19,15 @@
 | 安全握手 | 口令校验+握手 | 180 µs |
 | 上下文压缩 | 预算 400×6 步触发 | 5 次 |
 
+## TLS 多路复用 spike（P0-3，非生产路径）
+
+| 维度 | 实测 |
+|---|---|
+| 独立 TLS I/O driver（非阻塞 rustls + 明文 channel） | 6 个并发 250ms 请求 **252ms** 完成（串行基线 1.5s） |
+| 复现 | `cargo test --all-features --features test-tls --test tls_multiplex_spike -- --nocapture` |
+
+仅证明“TLS 下拆出专用读/写驱动”方案可行；`PluginConn` 集成、跨平台 poll（mio/WSAPoll）、心跳/重连仍在路线图。当前生产 TLS 插件连接仍是串行。
+
 ## 与同类框架量级对比
 
 编排开销微秒级 vs LangChain/LangGraph 毫秒级(第三方 RAG 基准 ~10/14ms,量级参考)。优势:开销低、延迟稳、故障隔离(插件崩溃不影响内核)、语言无关(单内核+薄 SDK);劣势在生态与能力完整度,而非速度。

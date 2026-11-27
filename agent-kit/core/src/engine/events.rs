@@ -83,9 +83,21 @@ impl EventBus {
         self.log.lock().map(|l| l.iter().map(|e| e.event.clone()).collect()).unwrap_or_default()
     }
 
-    /// 日志里仍保留的最老序号：`from < oldest_seq` 说明请求区间已被环绕丢弃。
+    /// 日志里仍保留的最老序号。
     pub fn oldest_seq(&self) -> u64 {
         self.log.lock().map(|l| l.front().map(|e| e.seq).unwrap_or(u64::MAX)).unwrap_or(u64::MAX)
+    }
+
+    /// `since(from)` 是否不完整（`from` 之后的某些事件已被环绕丢弃）。
+    ///
+    /// 注意方向：日志里**保留着更老的事件**（`oldest_seq < from`）只说明历史更长，
+    /// 不代表缺失；只有最老序号已经**越过** `from`（`oldest_seq > from`）才发生了丢弃。
+    pub fn truncated_since(&self, from: u64) -> bool {
+        // 空日志没有可缺失的事件；不能拿 oldest_seq() 的 u64::MAX 哨兵值比较。
+        self.log
+            .lock()
+            .map(|l| l.front().map(|e| e.seq > from).unwrap_or(false))
+            .unwrap_or(false)
     }
 
     /// 被丢弃的事件总数（慢订阅者满队 + 历史环绕）。
@@ -147,6 +159,23 @@ mod tests {
         bus.publish(started("c"));
         assert_eq!(bus.since(m1).len(), 1);
         assert_eq!(bus.since(m0).len(), 3);
+    }
+
+    #[test]
+    fn truncated_since_only_flags_actual_drops() {
+        let bus = EventBus::new();
+        assert!(!bus.truncated_since(0), "空日志不应报告事件缺失");
+        bus.publish(started("old"));
+        let before = bus.mark();
+        // 日志里保留着更老的事件（oldest < before）只说明历史更长，不是缺失。
+        assert!(!bus.truncated_since(before), "保留更老事件不应误报事件缺失");
+
+        // 填满历史日志触发环绕：最老序号越过 before 才是真正的缺失。
+        for i in 0..(MAX_LOG + 8) {
+            bus.publish(started(&format!("e{i}")));
+        }
+        assert!(bus.truncated_since(before), "环绕后应报告事件缺失");
+        assert!(!bus.truncated_since(bus.oldest_seq()), "从最老序号开始取是完整的");
     }
 
     #[test]

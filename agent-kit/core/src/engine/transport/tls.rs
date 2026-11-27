@@ -137,8 +137,10 @@ impl Conn {
         }
     }
 
-    /// 事件推送需要克隆底层 socket（非 TLS 可用；TLS 不行——见 serve_control 的
-    /// 可选 writer 设计：TLS 控制连接不推实时事件帧，事件随响应携带，兼容既有入口）。
+    /// 克隆底层 socket 给专用读线程（普通 TCP 多路复用需要；TLS/Boxed 流无法克隆，
+    /// 连接因此降级为串行——见 [`PluginConn`](super::server::PluginConn) 的双驱动。
+    /// 注意这**不影响**控制连接的事件推送：控制连接把读写共享在 `Arc<Mutex<Conn>>` 里，
+    /// TLS 与明文行为一致（见 `supervisor::serve_control`）。
     pub fn try_clone_raw(&self) -> Option<std::net::TcpStream> {
         match self {
             Conn::Plain(s) => s.try_clone().ok(),

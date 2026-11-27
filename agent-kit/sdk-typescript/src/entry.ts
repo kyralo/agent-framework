@@ -294,7 +294,9 @@ export class AgentKit {
   }
   /** 入口侧批量评测：对每个任务跑 k 次，按 expect 判分并聚合 Pass@k / Pass^k。
    *  expect 前缀：contains(缺省)/exact:/starts:/ends:；judge:<标准> 走 judge 回调。
-   *  任务 profile 为空串视同未设置（三语言一致的约定，回退本方法参数/默认）。 */
+   *  任务 profile 为空串视同未设置（三语言一致的约定，回退本方法参数/默认）。
+   *  注意：只调用 run()，不会自动 resume；含审批任务时请在 run 外层自动批准，
+   *  否则 suspended 会以空 answer 参与判分（见 docs/operations/real-model-validation.md）。 */
   async evaluate(
     tasks: { name?: string; input: string; expect: string; profile?: string }[],
     k = 1,

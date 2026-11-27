@@ -44,7 +44,7 @@ agent-kit 是一个**生产导向的 Agent 基座（skeleton）**：Rust 内核�
 | 长驻 `serve` + 控制客户端 | 多运行、容器化、指标/审计 | `agent-kit serve` + `AGENT_KIT_TOKEN`（网络部署加 TLS）；`/metrics`、`/healthz`、审计日志 | 控制面单运行串行（已知限制）；水平扩展需多实例 + 外部状态后端 |
 | MCP HTTP 工具 | 接外部工具生态、不想写插件 | `tools.builtin = "mcp"` + `config.url`（Streamable HTTP） | 非回环强制 HTTPS + token；每请求一条连接 |
 
-**不做进程内 FFI 嵌入**：引擎是 Rust、扩展是三语言，进程内嵌入会破坏崩溃隔离与语言中立，也把 SDK 与引擎 ABI 绑死。延迟敏感且无需扩展的场景走 Rust 薄模式；需要扩展时接受一次本机回环跳（实测 14–35 µs + 序列化）。发行物：Python wheel 内嵌基座二进制；Maven/npm 平台包仍在 roadmap。
+**不做进程内 FFI 嵌入**：引擎是 Rust、扩展是三语言，进程内嵌入会破坏崩溃隔离与语言中立，也把 SDK 与引擎 ABI 绑死。延迟敏感且无需扩展的场景走 Rust 薄模式；需要扩展时接受一次本机回环跳（实测 p50 27–54 µs + 序列化，见 [benchmarks](../reference/benchmarks.md)）。发行物：Python wheel 内嵌基座二进制；Maven/npm 平台包仍在 roadmap。
 
 ## 设计原则
 
