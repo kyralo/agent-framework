@@ -235,6 +235,37 @@ fn write_tool_suspends_over_the_control_connection_and_resume_finishes_it() {
 }
 
 #[test]
+fn cancel_while_suspended_is_honored_after_resume() {
+    // 挂起期间 agent.cancel 置位的标记必须被 resume 重建的 Budget 继承；
+    // 历史缺陷：resume 新建 Budget 未绑定 registry 的 cancel Arc，取消被忽略。
+    let m = Arc::new(Manifest::parse(WRITER_MANIFEST).unwrap());
+    let server = PipelineServer::start_with(m, "127.0.0.1:0", None).unwrap();
+    start_writer_plugin(server.local_addr());
+    let (mut c, _) = hello(server.local_addr(), json!({ "protocol": 1, "role": "control" }));
+
+    write_frame(&mut c, &request("r1", "run", json!({ "input": "please save" }))).unwrap();
+    let (r, _) = read_response(&mut c, "r1");
+    assert_eq!(r.payload["status"], "suspended");
+    let run_id = r.payload["run_id"].as_str().unwrap().to_string();
+    let token = r.payload["resume_token"].as_str().unwrap().to_string();
+
+    write_frame(&mut c, &request("c1", "cancel", json!({ "run_id": run_id }))).unwrap();
+    let (cancelled, _) = read_response(&mut c, "c1");
+    assert_eq!(cancelled.payload["cancelled"], true);
+
+    write_frame(&mut c, &request("r2", "resume", json!({ "resume_token": token, "approve": true }))).unwrap();
+    let (resumed, _) = read_response(&mut c, "r2");
+    let err = resumed.error.expect("恢复后的运行必须观察到挂起期间的取消");
+    assert_eq!(err.code, "resume_failed");
+    assert!(err.message.contains("run cancelled"), "取消文案应准确: {}", err.message);
+
+    // 取消后不再出现在活跃运行列表。
+    write_frame(&mut c, &request("l1", "list_runs", json!({}))).unwrap();
+    let (lr, _) = read_response(&mut c, "l1");
+    assert!(lr.payload["runs"].as_array().unwrap().is_empty(), "{:?}", lr.payload);
+}
+
+#[test]
 fn list_runs_shows_suspended_then_removes_finished() {
     // 运行注册表经控制面暴露：挂起的运行保持可寻址（status=suspended），
     // 终态（finished）后从活跃列表摘除——多 Agent 寻址的前提。

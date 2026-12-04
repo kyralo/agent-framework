@@ -543,7 +543,7 @@ ReAct 可以写成一张图：两个节点（模型、工具）加一条条件�
 
 ## 十、实现状态
 
-Rust 基座已按第九节的划分重构，并实现了阶段 0 与阶段 1。编译无警告，Rust 339 个测试声明 / 334 个实跑（`--all-features --features test-tls`，含 5 个 ignored bench）；三语言对外扩展层各有单元测试：Java 38 个（JUnit/Maven）、Python 42 个（仅标准库 unittest）、TypeScript 27 个（tsc + node:test）；RBAC 的指派、继承、隐藏、审批与 miss 回退均有行为测试；端到端脚本 13 个场景通过（三种语言各自作为入口拉起基座 + 三语言四范式流水线：一条 ParadigmLlm 按消息内容路由 writer/checker/critic 三种角色，流水线 Plan → fetch_data → delegate(checker) → 写 v1 → critic 打回 → 写 v2 → PASS，演示范式按场景组合而非并列使用）。
+Rust 基座已按第九节的划分重构，并实现了阶段 0 与阶段 1。编译无警告，Rust 345 个测试声明 / 340 个实跑（`--all-features --features test-tls`，含 5 个 ignored bench）；三语言对外扩展层各有单元测试：Java 40 个（JUnit/Maven）、Python 44 个（仅标准库 unittest）、TypeScript 28 个（tsc + node:test）；RBAC 的指派、继承、隐藏、审批与 miss 回退均有行为测试；端到端脚本 13 个场景通过（三种语言各自作为入口拉起基座 + 三语言四范式流水线：一条 ParadigmLlm 按消息内容路由 writer/checker/critic 三种角色，流水线 Plan → fetch_data → delegate(checker) → 写 v1 → critic 打回 → 写 v2 → PASS，演示范式按场景组合而非并列使用）。
 
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |

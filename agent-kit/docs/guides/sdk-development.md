@@ -76,21 +76,23 @@ handle(req):                                        ← 每请求一个工作单
 
 **流式的顺序保证**:增量帧在生成的同时写出(同一工作线程,顺序天然保持);最终 response 由 handle 末尾写——同一把 `out` 锁串行化所有写出。
 
-## 控制连接(entry.py ControlClient)
+## 控制连接(entry ControlClient:Python/Java/TS 同构)
 
 ```
-call(method, payload):
-  seq++ → id="r{n}"
-  write request 帧(slot="agent", method)
+connect: TCP/TLS → hello{role:"control", token} → 等 hello_ack
+启动读线程:
   recv 循环:                                        ← 事件帧穿插在响应之前!
-    kind==EVENT → 跳过(实时增量由上层订阅者消费/忽略)
-    kind==RESPONSE && id 匹配:
-      error 存在 → throw AgentException(code, message)   ← draining/resume_failed 等
-      否则返回 payload
-  连接关闭 → throw("base closed the control connection")
+    kind==EVENT → 忽略(实时增量事件;run 响应 payload 已带完整事件集)
+    kind==RESPONSE → 按 id 从 pending 表取出等待者并完成它
+    EOF/读错误 → 唤醒所有 pending(抛 "base closed the control connection")
+call(method, payload):
+  id="r{n}" → 注册 pending → 写 request 帧(写锁保证帧不交错)
+  等待自己的 pending 完成 → error 存在则 throw AgentException(code, message)
 ```
 
-**SDK 必须容忍事件帧先于响应到达**——这是控制连接实时推送(基座侧 ControlFrontend 订阅总线逐事件写 event 帧)的直接后果。按 id 匹配、跳过事件的循环写法是三语言 SDK 共同的兼容契约。
+**并发语义**:读线程按请求 id 分发后,同一控制连接可并发 `run()`;`cancel(run_id)` 在
+run 等待结果期间也能送达(与 Rust 控制面 `agent.run`/`agent.cancel` 的并发语义对齐)。
+**SDK 必须容忍事件帧先于响应到达**——按 id 匹配、跳过事件帧是共同兼容契约。
 
 ## SPI 接口与槽位
 

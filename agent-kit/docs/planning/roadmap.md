@@ -11,7 +11,7 @@
 - 跨 run 会话历史（`continue_session` + `SessionSnapshot`；in_memory/file/sqlite 内置）
 - 评测三层一语义（运行门 / eval CLI / SDK evaluate，`judge:` LLM-as-judge）
 - 可观测：15 种结构化事件、inspect 回放、attribute 归因、Prometheus 指标
-- 工程质量：Rust 344 测试（`--all-features --features test-tls` 实跑 339 + 5 bench ignored）、Python 43（含 PG 可选 1）/ TS 28（含 TLS 插件 1）/ Java 39（含 TLS 插件 1），clippy 双 feature 组合门禁，文档契约测试（事件数/事件名/控制方法表断言）
+- 工程质量：Rust 345 测试（`--all-features --features test-tls` 实跑 340 + 5 bench ignored）、Python 44（含 PG 可选 1）/ TS 28（含 TLS 插件 1）/ Java 40（含 TLS 插件 1），clippy 双 feature 组合门禁，文档契约测试（事件数/事件名/控制方法表断言）
 
 ## 近期（P1，需求触发即启动）
 

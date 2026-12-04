@@ -9,10 +9,10 @@
 
 | 目标 | 数量 | 命令 |
 |---|---|---|
-| Rust | 344 个 `#[test]`（src 158 + tests 186，其中 5 个 bench 默认 ignored，实跑 339 with test-tls；默认 features 由 CI 单独跑） | `cd core && cargo test --all-features --features test-tls` |
-| Python SDK | 43（1 个可选 PG 测试在无 `PG_DSN` 时跳过） | `cd sdk-python && python -m unittest discover -s tests` |
+| Rust | 345 个 `#[test]`（src 158 + tests 187，其中 5 个 bench 默认 ignored，实跑 340 with test-tls；默认 features 由 CI 单独跑） | `cd core && cargo test --all-features --features test-tls` |
+| Python SDK | 44（1 个可选 PG 测试在无 `PG_DSN` 时跳过） | `cd sdk-python && python -m unittest discover -s tests` |
 | TypeScript SDK | 28 | `cd sdk-typescript && npm test` |
-| Java SDK | 39 | `cd sdk-java && mvn test` |
+| Java SDK | 40 | `cd sdk-java && mvn test` |
 
 > 此前口头/文档自述的“177”“26/25/35”都是旧快照；以本表与 CI 实际输出为准（CI：`.github/workflows/ci.yml`）。性能数字以 [benchmarks](docs/reference/benchmarks.md) 为唯一权威来源。
 

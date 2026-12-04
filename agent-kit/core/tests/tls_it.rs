@@ -4,10 +4,9 @@
 #![cfg(feature = "test-tls")]
 
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agent_kit::manifest::Manifest;
 use agent_kit::pipeline::codec::{read_frame, write_frame};
@@ -15,6 +14,37 @@ use agent_kit::pipeline::{Envelope, Kind, PipelineServer};
 use agent_kit::engine::transport::tls::{TlsConfig, Conn};
 use rcgen::CertifiedKey;
 use serde_json::json;
+
+/// `AGENT_KIT_STATE_DIR` 是进程级环境变量：tls_it 的服务端若共用默认目录，
+/// 会争抢同一个 sqlite（事件日志）并引入 flake。持锁到测试结束，顺带串行化
+/// 这些重集成用例；每个测试用独立临时目录。
+static STATE_LOCK: Mutex<()> = Mutex::new(());
+
+struct StateDir {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    path: std::path::PathBuf,
+}
+
+impl StateDir {
+    fn new(tag: &str) -> Self {
+        let guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("akit-tls-state-{}-{nanos}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        std::env::set_var("AGENT_KIT_STATE_DIR", &path);
+        StateDir { _guard: guard, path }
+    }
+}
+
+impl Drop for StateDir {
+    fn drop(&mut self) {
+        std::env::remove_var("AGENT_KIT_STATE_DIR");
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 fn generate_certs() -> (rcgen::Certificate, rcgen::KeyPair) {
     // generate_simple_self_signed：localhost SAN + 自签名——测试足够
@@ -55,6 +85,7 @@ fn read_response(c: &mut Conn, id: &str) -> Envelope {
 
 #[test]
 fn tls_control_connection_runs_a_task() {
+    let _state = StateDir::new("task");
     let (cert, key) = generate_certs();
     let cert_pem = cert.pem().into_bytes();
     let key_pem = key.serialize_pem().into_bytes();
@@ -101,6 +132,7 @@ fn tls_control_connection_runs_a_task() {
 
 #[test]
 fn multi_token_auth_accepts_any_listed_token() {
+    let _state = StateDir::new("tokens");
     // AGENT_KIT_TOKENS 语义：集合中任一令牌可通过，未列出的被拒。
     let server = PipelineServer::start_with_tls(
         Arc::new(Manifest::parse(r#"{"manifest_version":1,"protocol_version":1}"#).unwrap()),
@@ -127,6 +159,7 @@ fn multi_token_auth_accepts_any_listed_token() {
 
 #[test]
 fn tls_plugin_multiplex_overlaps_requests() {
+    let _state = StateDir::new("mux");
     let (cert, key) = generate_certs();
     let dir = std::env::temp_dir().join(format!("akit-tls-mux-{}-{:?}", std::process::id(), std::thread::current().id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -142,79 +175,51 @@ fn tls_plugin_multiplex_overlaps_requests() {
     let server = PipelineServer::start_with_tls(manifest, "127.0.0.1:0", None, Some(acceptor)).unwrap();
 
     let tcp = TcpStream::connect(server.local_addr()).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-    let conn = Conn::Boxed(Box::new(rustls::StreamOwned::new(tls_client(&cert), tcp))
+    // 串行回归时第二次 read 会在 5s 内失败；成功路径不等超时。
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut conn = Conn::Boxed(Box::new(rustls::StreamOwned::new(tls_client(&cert), tcp))
         as Box<dyn agent_kit::engine::transport::tls::ReadWrite + Send>);
-    let shared = Arc::new(Mutex::new(conn));
-    {
-        let mut g = shared.lock().unwrap();
-        let hello = json!({ "protocol": 1, "role": "plugin", "plugin": "tlsmux", "version": "0.1.0",
-            "capabilities": { "multiplex": true }, "max_in_flight": 4,
-            "implements": [ { "slot": "llm", "mode": "replace" } ] });
-        write_frame(&mut *g, &Envelope { v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload: hello, error: None, deadline_ms: None }).unwrap();
-        let ack = read_frame(&mut *g).unwrap().unwrap();
-        assert_eq!(ack.kind, Kind::HelloAck);
-        assert!(ack.payload.get("error").is_none(), "{:?}", ack.payload);
-    }
-    for _ in 0..100 {
-        if server.plugin("tlsmux").is_some() { break; }
-        thread::sleep(Duration::from_millis(20));
-    }
+    let hello = json!({ "protocol": 1, "role": "plugin", "plugin": "tlsmux", "version": "0.1.0",
+        "capabilities": { "multiplex": true }, "max_in_flight": 4,
+        "implements": [ { "slot": "llm", "mode": "replace" } ] });
+    write_frame(&mut conn, &Envelope { v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload: hello, error: None, deadline_ms: None }).unwrap();
+    let ack = read_frame(&mut conn).unwrap().unwrap();
+    assert_eq!(ack.kind, Kind::HelloAck);
+    assert!(ack.payload.get("error").is_none(), "{:?}", ack.payload);
+    server.wait_for(&["tlsmux".to_string()], Duration::from_secs(2));
     let plugin = server.plugin("tlsmux").expect("TLS multiplex plugin registered");
 
-    // 插件侧：同一 TLS 连接上读请求、按请求起线程延迟响应（写端加锁）。
-    // 在途计数与历史峰值必须分开：同一个原子先 add 再 fetch_max(now) 等于没记峰值。
-    let in_flight = Arc::new(AtomicUsize::new(0));
-    let peak = Arc::new(AtomicUsize::new(0));
-    let in_flight2 = in_flight.clone();
-    let peak2 = peak.clone();
-    let reader = shared.clone();
-    let responder = shared.clone();
-    thread::spawn(move || {
-        // 只读本轮两个请求：读循环退出后响应线程才能拿到同一 TLS 连接的写锁
-        // （客户端 rustls 流不可拆分；这里刻意只验证服务端 TLS split driver）。
-        let mut handled = 0;
-        while handled < 2 {
-            let env = {
-                let mut g = reader.lock().unwrap();
-                match read_frame(&mut *g) {
-                    Ok(Some(e)) => e,
-                    _ => break,
-                }
-            };
-            if env.kind != Kind::Request { continue; }
-            handled += 1;
-            let writer = responder.clone();
-            let in_flight = in_flight2.clone();
-            let peak = peak2.clone();
-            thread::spawn(move || {
-                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(now, Ordering::SeqCst);
-                thread::sleep(Duration::from_millis(300));
-                in_flight.fetch_sub(1, Ordering::SeqCst);
-                let payload = json!({ "message": { "role": "assistant", "content": "ok" } });
-                let mut g = writer.lock().unwrap();
-                let _ = write_frame(&mut *g, &Envelope::response(&env.id, payload));
-            });
-        }
-    });
-
-    let started = Instant::now();
+    // 两个调用并发进入；服务端 multiplex 时两个 request 都会在任一响应前写出。
     let p1 = plugin.clone();
-    let h1 = thread::spawn(move || p1.call_timeout("llm", "complete", "t1", json!({"messages": [{"role":"user","content":"a"}], "tools": []}), Duration::from_secs(5)).unwrap());
+    let h1 = thread::spawn(move || p1.call_timeout("llm", "complete", "t1", json!({"messages": [{"role":"user","content":"a"}], "tools": []}), Duration::from_secs(10)).unwrap());
     let p2 = plugin.clone();
-    let h2 = thread::spawn(move || p2.call_timeout("llm", "complete", "t2", json!({"messages": [{"role":"user","content":"b"}], "tools": []}), Duration::from_secs(5)).unwrap());
-    h1.join().unwrap();
-    h2.join().unwrap();
-    assert!(peak.load(Ordering::SeqCst) >= 2, "TLS 插件连接应有两个在途请求");
-    assert!(started.elapsed() < Duration::from_millis(550), "TLS 多路复用未重叠: {:?}", started.elapsed());
+    let h2 = thread::spawn(move || p2.call_timeout("llm", "complete", "t2", json!({"messages": [{"role":"user","content":"b"}], "tools": []}), Duration::from_secs(10)).unwrap());
+
+    // 插件侧单线程读：先读到两个 request 再应答。串行模式下第二个请求要等第一个
+    // 响应后才会写，第二次 read 必然超时——用协议时序而不是墙钟证明多路复用。
+    let first = read_frame(&mut conn).expect("first request").expect("first request");
+    assert_eq!(first.kind, Kind::Request);
+    let second = read_frame(&mut conn)
+        .expect("second request must be written before the first response (serial mode times out here)")
+        .expect("second request");
+    assert_eq!(second.kind, Kind::Request);
+    assert_ne!(first.id, second.id);
+
+    for req in [first, second] {
+        let payload = json!({ "message": { "role": "assistant", "content": "ok" } });
+        write_frame(&mut conn, &Envelope::response(&req.id, payload)).unwrap();
+    }
+    assert_eq!(h1.join().unwrap()["message"]["content"], "ok");
+    assert_eq!(h2.join().unwrap()["message"]["content"], "ok");
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// TLS 控制连接也走 split I/O：同一连接上两个 run 必须并发执行，
-/// 而不是旧实现的"控制循环内同步执行"。
+/// TLS 控制连接也走 split I/O：同一连接上两个 run 必须并发执行。
+/// 判定同样基于协议时序：两个 run 的 llm 请求都必须在任一响应前到达插件；
+/// 串行控制面会卡在第二次 read（超时失败）。
 #[test]
 fn tls_control_connection_runs_requests_concurrently() {
+    let _state = StateDir::new("control");
     let (cert, key) = generate_certs();
     let dir = std::env::temp_dir().join(format!("akit-tls-ctrl-{}-{:?}", std::process::id(), std::thread::current().id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -229,54 +234,23 @@ fn tls_control_connection_runs_requests_concurrently() {
     let acceptor = TlsConfig { cert_path, key_path }.server_acceptor().unwrap();
     let server = PipelineServer::start_with_tls(manifest, "127.0.0.1:0", None, Some(acceptor)).unwrap();
 
-    // 插件：TLS 连接，每个 llm 请求延迟 300ms；两个 run 并发时总耗时 ≈300ms。
     let tcp = TcpStream::connect(server.local_addr()).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-    let plugin_conn = Conn::Boxed(Box::new(rustls::StreamOwned::new(tls_client(&cert), tcp))
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut plugin_conn = Conn::Boxed(Box::new(rustls::StreamOwned::new(tls_client(&cert), tcp))
         as Box<dyn agent_kit::engine::transport::tls::ReadWrite + Send>);
-    let plugin_shared = Arc::new(Mutex::new(plugin_conn));
-    {
-        let mut g = plugin_shared.lock().unwrap();
-        let hello = json!({ "protocol": 1, "role": "plugin", "plugin": "tlsrun", "version": "0.1.0",
-            "capabilities": { "multiplex": true }, "max_in_flight": 4,
-            "implements": [ { "slot": "llm", "mode": "replace" } ] });
-        write_frame(&mut *g, &Envelope { v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload: hello, error: None, deadline_ms: None }).unwrap();
-        let ack = read_frame(&mut *g).unwrap().unwrap();
-        assert_eq!(ack.kind, Kind::HelloAck);
-        assert!(ack.payload.get("error").is_none(), "{:?}", ack.payload);
-    }
+    let hello = json!({ "protocol": 1, "role": "plugin", "plugin": "tlsrun", "version": "0.1.0",
+        "capabilities": { "multiplex": true }, "max_in_flight": 2,
+        "implements": [ { "slot": "llm", "mode": "replace" } ] });
+    write_frame(&mut plugin_conn, &Envelope { v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload: hello, error: None, deadline_ms: None }).unwrap();
+    let ack = read_frame(&mut plugin_conn).unwrap().unwrap();
+    assert_eq!(ack.kind, Kind::HelloAck);
+    assert!(ack.payload.get("error").is_none(), "{:?}", ack.payload);
     server.wait_for(&["tlsrun".to_string()], Duration::from_secs(2));
     assert!(server.plugin("tlsrun").is_some(), "TLS 插件必须注册成功");
 
-    let reader = plugin_shared.clone();
-    let responder = plugin_shared.clone();
-    thread::spawn(move || {
-        let mut handled = 0;
-        while handled < 2 {
-            let env = {
-                let mut g = reader.lock().unwrap();
-                match read_frame(&mut *g) {
-                    Ok(Some(e)) => e,
-                    _ => break,
-                }
-            };
-            if env.kind != Kind::Request {
-                continue;
-            }
-            handled += 1;
-            let writer = responder.clone();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(300));
-                let payload = json!({ "message": { "role": "assistant", "content": "ok" } });
-                let mut g = writer.lock().unwrap();
-                let _ = write_frame(&mut *g, &Envelope::response(&env.id, payload));
-            });
-        }
-    });
-
-    // 控制连接（同一个 TLS 监听）：连发两个 run，再收两个响应。
+    // 控制连接（同一个 TLS 监听）：连发两个 run。
     let raw = TcpStream::connect(server.local_addr()).unwrap();
-    raw.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut c = Conn::Boxed(Box::new(rustls::StreamOwned::new(tls_client(&cert), raw))
         as Box<dyn agent_kit::engine::transport::tls::ReadWrite + Send>);
     write_frame(&mut c, &control_hello("h2", None)).unwrap();
@@ -284,9 +258,21 @@ fn tls_control_connection_runs_requests_concurrently() {
     assert_eq!(cack.kind, Kind::HelloAck);
     assert!(cack.payload.get("error").is_none(), "{:?}", cack.payload);
 
-    let started = Instant::now();
     write_frame(&mut c, &Envelope::request("r1", "agent", "run", "", json!({ "input": "a" }))).unwrap();
     write_frame(&mut c, &Envelope::request("r2", "agent", "run", "", json!({ "input": "b" }))).unwrap();
+
+    let first = read_frame(&mut plugin_conn).expect("first llm request").expect("first llm request");
+    assert_eq!(first.kind, Kind::Request);
+    let second = read_frame(&mut plugin_conn)
+        .expect("second run must reach the plugin before the first response (serial control times out here)")
+        .expect("second llm request");
+    assert_eq!(second.kind, Kind::Request);
+    assert_ne!(first.id, second.id);
+
+    for req in [first, second] {
+        let payload = json!({ "message": { "role": "assistant", "content": "ok" } });
+        write_frame(&mut plugin_conn, &Envelope::response(&req.id, payload)).unwrap();
+    }
 
     let mut done = 0;
     while done < 2 {
@@ -300,8 +286,6 @@ fn tls_control_connection_runs_requests_concurrently() {
         assert_eq!(env.payload["answer"], "ok");
         done += 1;
     }
-    let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_millis(550), "TLS 控制面未并发执行两个 run: {elapsed:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -309,6 +293,7 @@ fn tls_control_connection_runs_requests_concurrently() {
 fn tls_plugin_connection_runs_tasks_serially() {
     // R17：TLS 插件连接（读线程不可克隆）→ 串行模式——同一连接多次调用、
     // required 插件经 TLS 接入后 run 端到端可用（此前直接拒绝连接）。
+    let _state = StateDir::new("serial");
     let (cert, key) = generate_certs();
     let dir = std::env::temp_dir().join(format!("akit-tls-plugin-{}-{:?}", std::process::id(), std::thread::current().id()));
     std::fs::create_dir_all(&dir).unwrap();

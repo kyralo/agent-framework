@@ -72,14 +72,23 @@ class RunResult:
 
 
 class ControlClient:
-    """控制连接：应用入口经它向基座下发任务。请求串行（同一时刻一个在途任务）。
+    """控制连接：应用入口经它向基座下发任务。
 
+    与 Rust/TS 控制面一致：读循环按请求 id 分发响应，写端加锁——同一连接上
+    可并发 ``run()``，``cancel(run_id)`` 也可以在 run 等待结果期间送达。
     这条连接断开，基座会认为入口已不在并退出。
     """
 
     def __init__(self, sock):
         self._sock = sock
         self._seq = 0
+        self._write_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        # id -> (唤醒事件, 结果槽)；结果槽由读线程填 response 或 error。
+        self._pending: Dict[str, Tuple[threading.Event, Dict[str, Any]]] = {}
+        self._reader = threading.Thread(target=self._read_loop, daemon=True,
+                                        name="agentkit-control")
+        self._reader.start()
 
     @staticmethod
     def connect(host: str, port: int, token: Optional[str], tls: bool = False,
@@ -110,18 +119,54 @@ class ControlClient:
             raise ConnectionError("base refused control connection: %s" % err)
         return ControlClient(sock)
 
+    def _read_loop(self) -> None:
+        try:
+            while True:
+                env = read_frame(self._sock)
+                if env is None:
+                    self._fail_pending(ConnectionError("base closed the control connection"))
+                    return
+                if env.kind is not Kind.RESPONSE:
+                    continue  # 事件帧：run 响应 payload 里已带完整事件集
+                with self._pending_lock:
+                    waiter = self._pending.pop(env.id, None)
+                if waiter is not None:
+                    event, slot = waiter
+                    slot["response"] = env
+                    event.set()
+        except Exception as e:  # noqa: BLE001 - 读线程必须唤醒所有等待者
+            self._fail_pending(e if isinstance(e, ConnectionError) else ConnectionError(str(e)))
+
+    def _fail_pending(self, err: Exception) -> None:
+        with self._pending_lock:
+            waiters = list(self._pending.values())
+            self._pending.clear()
+        for event, slot in waiters:
+            slot["error"] = err
+            event.set()
+
     def _call(self, method: str, payload: Dict[str, Any]) -> Envelope:
-        self._seq += 1
-        req = Envelope(id="r%d" % self._seq, kind=Kind.REQUEST, slot="agent", method=method, payload=payload)
-        write_frame(self._sock, req)
-        while True:
-            resp = read_frame(self._sock)
-            if resp is None:
-                raise ConnectionError("base closed the control connection")
-            if resp.kind is Kind.RESPONSE and resp.id == req.id:
-                if resp.error is not None:
-                    raise AgentException(resp.error.code, resp.error.message)
-                return resp
+        event = threading.Event()
+        slot: Dict[str, Any] = {}
+        with self._write_lock:
+            self._seq += 1
+            req = Envelope(id="r%d" % self._seq, kind=Kind.REQUEST, slot="agent",
+                           method=method, payload=payload)
+            with self._pending_lock:
+                self._pending[req.id] = (event, slot)
+            try:
+                write_frame(self._sock, req)
+            except OSError:
+                with self._pending_lock:
+                    self._pending.pop(req.id, None)
+                raise
+        event.wait()
+        if "error" in slot:
+            raise slot["error"]
+        resp = slot["response"]
+        if resp.error is not None:
+            raise AgentException(resp.error.code, resp.error.message)
+        return resp
 
     def run(self, input_text: str, profile: Optional[str] = None,
             session_id: Optional[str] = None, roles: Optional[List[str]] = None,
@@ -163,10 +208,18 @@ class ControlClient:
             pass  # 基座可能已退出
 
     def close(self) -> None:
+        # shutdown 先于 close：读线程可能正阻塞在 recv，单纯 close 不会唤醒它
+        # （Linux 上已关闭 fd 的阻塞读仍可能等到数据/超时）。
+        try:
+            import socket as _socket
+            self._sock.shutdown(_socket.SHUT_RDWR)
+        except OSError:
+            pass
         try:
             self._sock.close()
         except OSError:
             pass
+        self._fail_pending(ConnectionError("control connection closed"))
 
 
 class AgentKit:

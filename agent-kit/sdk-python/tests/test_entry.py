@@ -122,6 +122,70 @@ class ControlClientTest(unittest.TestCase):
         self.assertEqual(r.resume_token, "r:n")
 
 
+class ControlConcurrencyTest(unittest.TestCase):
+    def test_cancel_can_be_sent_while_run_is_in_flight(self):
+        """控制连接必须并发：run 等待结果期间另一个线程的 cancel 也能送达。"""
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        run_seen = threading.Event()
+        done = threading.Event()
+        failures = []
+
+        def serve():
+            try:
+                conn, _ = listener.accept()
+                conn.settimeout(15)
+                hello = read_frame(conn)
+                write_frame(conn, Envelope.hello_ack(hello.id, {"accepted": []}))
+                run_req = None
+                while True:
+                    req = read_frame(conn)
+                    if req is None:
+                        break
+                    if req.kind is not Kind.REQUEST:
+                        continue
+                    if req.method == "run":
+                        run_req = req
+                        run_seen.set()
+                    elif req.method == "cancel":
+                        # 先回 cancel，再回 run：串行客户端会卡在 run 的读上，
+                        # 永远送不到 cancel。
+                        write_frame(conn, Envelope.response(req.id, "", {
+                            "cancelled": True, "run_id": req.payload["run_id"]}))
+                        if run_req is not None:
+                            write_frame(conn, Envelope.response(run_req.id, "", {
+                                "run_id": "r-1", "session_id": "s-1", "status": "cancelled",
+                                "answer": None, "steps": 1, "events": [],
+                                "resume_token": None, "suspended_reason": None}))
+            except Exception as e:  # noqa: BLE001
+                failures.append(e)
+            finally:
+                done.set()
+                listener.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        client = ControlClient.connect("127.0.0.1", port, None)
+        outcome = {}
+
+        def run_call():
+            outcome["run"] = client.run("slow")
+
+        t = threading.Thread(target=run_call)
+        t.start()
+        try:
+            self.assertTrue(run_seen.wait(3), "run 请求应已发出")
+            self.assertTrue(client.cancel("r-1"), "在途 cancel 应返回 true")
+            t.join(3)
+            self.assertFalse(t.is_alive(), "run 调用应收到取消后的响应")
+            self.assertEqual(outcome["run"].status, "cancelled")
+            self.assertEqual(failures, [])
+        finally:
+            client.close()
+            done.wait(3)
+
+
 class AgentKitEvaluateTest(unittest.TestCase):
     """AgentKit.evaluate：入口侧评测编排（不拉起基座，run 打桩）。"""
 

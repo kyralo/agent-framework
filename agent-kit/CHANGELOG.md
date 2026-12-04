@@ -83,6 +83,22 @@ All notable changes to agent-kit are documented here. The format follows
   of wall-clock thresholds.
 
 ### Fixed
+- Docker/release builds on the stable toolchain (`rust:1.89-slim`): budget
+  accounting uses stable `Atomic*::fetch_update` instead of the nightly-only
+  `try_update`, which broke `cargo build --release` in the container.
+- `agent.cancel` is honored across suspend/resume: `resume()` now reuses the
+  suspended run's cancel flag and re-registers the run with the new budget
+  (previously a fresh budget without the flag ignored cancellation, including
+  cancellation requested while suspended). A root run cancelled by `agent.cancel`
+  now reports "run cancelled" rather than the misleading "by parent".
+- Python and Java `ControlClient` are now read-loop + pending-map based like
+  Rust/TS: concurrent `run()` and in-flight `cancel(run_id)` no longer block
+  behind a connection-wide lock or steal each other's response frames.
+- TLS integration tests no longer depend on wall-clock overlap thresholds:
+  concurrency is asserted from protocol ordering (two requests must reach the
+  peer before either response), each test gets an isolated
+  `AGENT_KIT_STATE_DIR`, and fake plugins no longer hold the connection lock
+  while waiting to respond.
 - `status_bar` is now actually delivered to the `llm.complete` payload (and to
   Python/TS/Java `LlmRequest`); previously it was only visible to `on_context`
   hooks. Adapters append it to the system prompt without polluting message history.
@@ -97,8 +113,8 @@ All notable changes to agent-kit are documented here. The format follows
   the implementation.
 - With guardrails enabled, `llm_delta` is buffered until the `llm_output` check
   passes, so blocked content no longer streams to the frontend first.
-- Documentation/test-count drift corrected (Rust 344 declarations / 339 run,
-  Python 43, TS 28, Java 39; code-size claims calibrated).
+- Documentation/test-count drift corrected (Rust 345 declarations / 340 run,
+  Python 44, TS 28, Java 40; code-size claims calibrated).
 
 ## [0.1.0] - 2025-10-24
 

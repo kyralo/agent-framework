@@ -80,7 +80,7 @@ impl Budget {
     pub fn spend_step_n(&self, n: u32) {
         let _ = self
             .remaining_steps
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
                 Some(cur.saturating_sub(n))
             });
     }
@@ -88,7 +88,7 @@ impl Budget {
     pub fn spend_step(&self) {
         let _ = self
             .remaining_steps
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 Some(n.saturating_sub(1))
             });
     }
@@ -99,10 +99,10 @@ impl Budget {
 
     /// 扣减一次 LLM 调用的 token 与成本（微美元）。运行树共享，原子饱和。
     pub fn spend_usage(&self, tokens: u64, cost_micros: u64) {
-        let _ = self.remaining_tokens.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+        let _ = self.remaining_tokens.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
             Some(n.saturating_sub(tokens))
         });
-        let _ = self.remaining_cost_micros.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+        let _ = self.remaining_cost_micros.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
             Some(n.saturating_sub(cost_micros))
         });
     }
@@ -115,14 +115,17 @@ impl Budget {
         self.remaining_cost_micros.load(Ordering::SeqCst)
     }
 
-    fn exhausted(&self) -> Option<String> {
-        if self
-            .cancels
+    /// 任一本运行树上的取消标记已置位（控制面 cancel / 祖先取消）。
+    pub fn cancelled(&self) -> bool {
+        self.cancels
             .lock()
             .expect("budget poisoned")
             .iter()
             .any(|f| f.load(Ordering::SeqCst))
-        {
+    }
+
+    fn exhausted(&self) -> Option<String> {
+        if self.cancelled() {
             return Some("run cancelled by parent".to_string());
         }
         if self.remaining_steps() == 0 {
@@ -146,7 +149,14 @@ pub fn check_step(profile: &Profile, state: &RunState, budget: &Budget) -> Optio
     if state.steps >= profile.max_steps {
         return Some(format!("profile '{}' reached max steps ({})", state.profile, profile.max_steps));
     }
-    budget.exhausted()
+    match budget.exhausted() {
+        // 根运行的 agent.cancel 不是"父运行取消"；子运行保留固定文案，
+        // 异步委派的 finish 分类依赖该子串。
+        Some(reason) if reason == "run cancelled by parent" && state.parent_run_id.is_none() => {
+            Some("run cancelled".to_string())
+        }
+        other => other,
+    }
 }
 
 /// profile 的工具白名单。没写 `tools` 表示全部可用。

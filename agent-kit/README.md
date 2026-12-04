@@ -142,10 +142,10 @@ cd sdk-java && mvn test
 
 | 层 | 数量 | 命令 |
 |---|---|---|
-| Rust | 344 声明 / 339 实跑（5 个 bench ignored） | `cd core && cargo test --all-features --features test-tls` |
-| Python SDK | 43（1 个可选 PG 测试跳过） | `cd sdk-python && python3 -m unittest discover -s tests` |
+| Rust | 345 声明 / 340 实跑（5 个 bench ignored） | `cd core && cargo test --all-features --features test-tls` |
+| Python SDK | 44（1 个可选 PG 测试跳过） | `cd sdk-python && python3 -m unittest discover -s tests` |
 | TypeScript SDK | 28 | `cd sdk-typescript && npm test` |
-| Java SDK | 39 | `cd sdk-java && mvn test` |
+| Java SDK | 40 | `cd sdk-java && mvn test` |
 | 端到端 | 13 个场景 | `./scripts/e2e.sh` |
 
 CI：Rust 双 feature（test + clippy 各两次）+ 三语言 SDK + PostgreSQL 集成 + Docker 冒烟 + `cargo audit` / `npm audit`，见 [ci-cd](docs/engineering/ci-cd.md)。

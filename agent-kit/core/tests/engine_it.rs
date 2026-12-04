@@ -882,6 +882,9 @@ impl Tool for BigTool {
 
 #[test]
 fn oversized_results_spill_to_a_reference_the_model_can_read_back() {
+    // BlobStore 根是进程级全局：与本文件其他溢盘测试共用 STATE_ENV_LOCK 串行，
+    // 避免并行时互相改目录（GC 测试的 blob 文件会落到别的测试目录）。
+    let _state_serial = STATE_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     // 隔离 blobs 目录，避免污染仓库；测试结束清理。
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let blob_dir = std::path::PathBuf::from(format!("/tmp/ak-blobs-{}-{}", std::process::id(), nanos % 1_000_000));
@@ -2622,8 +2625,17 @@ fn budget_grant_extends_async_delegate_budget() {
     assert_eq!(st.answer.as_deref(), Some("done"));
     let results: Vec<String> = st.messages.iter().filter(|m| m.tool_call_id.is_some()).map(|m| m.content.clone()).collect();
     assert!(results.iter().any(|a| a.contains("granted 1 step(s)")), "授予应成功: {results:?}");
-    let poll = results.iter().find(|a| a.contains("status=finished")).expect("子运行应完成");
-    assert!(poll.contains("done after 4 ticks"), "子应跑满 6 步: {poll}");
+    // 异步子是并发执行的：父运行最后一次 poll 可能仍看到 running（并行负载下尤其
+    // 明显）。等进程级在途计数归零后按句柄查询最终结果，而不是依赖瞬时 poll。
+    assert!(wait_async_delegates_drained(5000), "异步子应在期限内结束");
+    let poll_tool = rt.tools.get("delegate_result").expect("delegate_result 已注册");
+    let poll_ctx = CallCtx {
+        session_id: st.session_id.clone(), run_id: st.run_id.clone(),
+        call_id: "c-poll".into(), trace_id: "t".into(), roles: vec![],
+    };
+    let poll = poll_tool.invoke(&poll_ctx, &json!({"handle":"d-1"})).unwrap();
+    assert!(poll.content.contains("status=finished"), "子运行应完成: {}", poll.content);
+    assert!(poll.content.contains("done after 4 ticks"), "子应跑满 6 步: {}", poll.content);
     // 授权：非父调用被拒（not-running 句柄 + 陌生人）
     let ctx = CallCtx { session_id: "s".into(), run_id: "stranger".into(), call_id: "c".into(), trace_id: "t".into(), roles: vec![] };
     let grant = rt.tools.get("budget_grant").unwrap();
@@ -2994,10 +3006,21 @@ fn restart_with_file_backend_keeps_spilled_references_readable_after_gc() {
     // journal 必须接线：任何检查点后端的 save 都要把引用刷进本地日志库——
     // 否则 GC 只能靠空日志保护"不删"，长期退化成永不回收（存储泄漏）。
     let log = agent_kit::defaults::SqliteStateStore::new(dir.join("agent-kit.db")).unwrap();
-    assert!(
-        log.blob_journal().unwrap().iter().any(|(id, _)| *id == ref_id),
-        "blob 引用日志必须包含 {ref_id}（file 后端也要写 journal）"
-    );
+    // 检查点 save 同步刷新 journal；并行负载下 WAL 读取/连接建立可能有微小延迟，
+    // 给一个秒级上限而不是一次断言定生死。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let journal = log.blob_journal().unwrap();
+        if journal.iter().any(|(id, _)| *id == ref_id) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "blob 引用日志必须包含 {ref_id}（file 后端也要写 journal），实际 {:?}",
+            journal
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     drop(rt1);
 
     // "重启"：重建 Runtime——装配 GC 会跑一轮。给后台线程留出执行窗口。

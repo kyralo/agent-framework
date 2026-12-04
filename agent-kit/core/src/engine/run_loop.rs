@@ -1158,7 +1158,33 @@ pub fn resume(rt: &Runtime, token: &str, approve: bool) -> Result<RunState> {
         token_limit,
         cost_limit,
     );
-    rt.run_registry.set_status(&state.run_id, "running");
+    // 恢复后的运行必须继续响应控制面 `agent.cancel`：沿用挂起前的取消标记
+    // （挂起期间已置位的取消也保留——恢复后第一步就停）. 基座重启后 registry
+    // 里可能没有条目，此时补建一条（否则 cancel 永远找不到这个 run）。
+    let cancel = rt
+        .run_registry
+        .get(&state.run_id)
+        .map(|info| info.cancel.clone())
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    budget.add_cancel(cancel.clone());
+    rt.run_registry.register(RunInfo {
+        run_id: state.run_id.clone(),
+        profile: state.profile.clone(),
+        depth: state.depth,
+        parent_run_id: state.parent_run_id.clone(),
+        session_id: state.session_id.clone(),
+        status: "running".to_string(),
+        steps: state.steps,
+        started_at_ms: state.started_at_ms,
+        budget: Some(Arc::new(budget.clone())),
+        cancel,
+    });
+    // 挂起期间已被取消：恢复后不再执行已批准的工具，直接按取消收场。
+    if budget.cancelled() {
+        rt.run_registry.remove(&state.run_id);
+        return fail(rt, &mut state, AgentError::Stopped("run cancelled".to_string()))
+            .map(|()| state);
+    }
     let drive_result = drive(rt, &mut state, &budget);
     if state.status == RunStatus::Suspended {
         rt.run_registry.set_status(&state.run_id, "suspended");

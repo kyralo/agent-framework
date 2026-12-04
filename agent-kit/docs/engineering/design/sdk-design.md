@@ -40,6 +40,6 @@ model      Message / Role / ToolSpec / ToolResult / CallContext / LlmRequest/Res
 
 ## 测试布局
 
-- Python：`tests/test_entry.py`（6，含 evaluate 编排）、`tests/test_runtime.py`（11，插件管线）、`tests/test_protocol.py`（8，帧编解码）——合计 25。
-- TypeScript：`test/entry.test.ts`（5）、`test/runtime.test.ts`（13）、`test/protocol.test.ts`（6）——node:test，合计 24。
-- Java：JUnit5——`AgentKitTest`（编排 7）、`PluginRuntimeTest`（管线/槽位 11）、`ControlClientTest`（3）、协议与模型单测（Envelope 6 / FrameCodec 4 / CallContext 3）——合计 34。
+- Python：`tests/test_entry.py`（8，含 evaluate 编排/控制并发）、`tests/test_runtime.py`（14，插件管线/心跳）、`tests/test_protocol.py`（8，帧编解码），另有 adapters/检索/guardrails/PG/TLS——合计 44。
+- TypeScript：`test/entry.test.ts`（6）、`test/runtime.test.ts`（15）、`test/protocol.test.ts`（6）、`test/plugin-tls.test.ts`（1）——node:test，合计 28。
+- Java：JUnit5——`AgentKitTest`（编排 7）、`PluginRuntimeTest`（管线/槽位 15）、`ControlClientTest`（5）、协议与模型单测（Envelope 6 / FrameCodec 4 / CallContext 3）——合计 40。
