@@ -10,9 +10,11 @@
 //! | `agent` | `scratch_put` | `{ session_id, namespace, value }` | `{}` |
 //! | `agent` | `scratch_get` | `{ session_id, namespace }` | `{ value }`，不存在为 null |
 //! | `agent` | `cancel` | `{ run_id }` | `{ cancelled: bool, run_id }`（协作式：步骤边界生效） |
+//! | `agent` | `attach` | `{ request_id?, run_id?, last_event_seq? }` | 结果/事件补发（断线重连） |
 //! | `agent` | `shutdown` | 无 | `{}`，随后基座退出 |
 //!
-//! 控制连接断开即视为入口进程已不在，基座随之退出。
+//! 控制连接断开：旧客户端（hello 无 `session_id`）仍立即退出；带 `session_id` 的
+//! 可恢复客户端进入宽限期，重连后用同一请求 id 重放即可取回结果（见 `control`）。
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,56 +24,36 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::contracts::{Approval, ApprovalRequest, EventSource, Frontend, RunState, RunStatus};
+use crate::engine::control::{
+    control_grace_from_env, payload_hash, BeginRequest, ControlHub, ControlLink, SharedWriter,
+};
 use crate::engine::registry::manifest::Manifest;
 use crate::engine::registry::Runtime;
 use crate::engine::run_loop::{self, RunRequest};
-use crate::engine::transport::codec::{read_frame, write_frame};
+use crate::engine::transport::codec::read_frame;
 use crate::engine::transport::{Envelope, Kind, PipelineServer};
 use crate::error::{AgentError, Result};
 
-/// 控制连接的共享写端：请求响应与实时事件帧都经它写出，锁保证帧不交错。
-/// 拆分成功（普通 TCP / Unix TLS）时只用写端，读端给控制循环——run 线程
-/// 并发写回不必与读循环抢锁；无法拆分（Boxed/非 Unix TLS）时退回共享 `Conn`。
-#[derive(Clone)]
-enum SharedWriter {
-    Conn(Arc<Mutex<crate::engine::transport::tls::Conn>>),
-    Split(Arc<Mutex<Box<dyn std::io::Write + Send>>>),
-}
-
-impl SharedWriter {
-    fn split(writer: Box<dyn std::io::Write + Send>) -> Self {
-        SharedWriter::Split(Arc::new(Mutex::new(writer)))
-    }
-
-    fn send(&self, env: &Envelope) -> Result<()> {
-        match self {
-            SharedWriter::Conn(conn) => {
-                let mut w = conn.lock().map_err(|_| AgentError::Pipeline("writer poisoned".to_string()))?;
-                write_frame(&mut *w, env)
-            }
-            SharedWriter::Split(writer) => {
-                let mut w = writer.lock().map_err(|_| AgentError::Pipeline("writer poisoned".to_string()))?;
-                write_frame(&mut **w, env)
-            }
-        }
-    }
-}
+const SERVER_FEATURES: &[&str] =
+    &["event_seq", "control_resume", "request_idempotency", "run_attach"];
 
 /// 控制连接上的前端：无法当场审批，遇到"询问"就让运行挂起，等入口用恢复令牌回复。
-/// 事件实时推送：订阅事件总线，把每个事件作为 `event` 帧写到控制连接——
-/// 入口在等待 run 响应期间就能看到 llm_delta 等增量，而不是等任务结束。
+/// 事件实时推送：订阅事件总线（带总线序号），把每个事件作为 `event` 帧写到当前
+/// 控制连接。连接断开时只解除 writer 绑定，不杀运行；重连后继续推。
 pub struct ControlFrontend {
-    writer: SharedWriter,
+    link: Arc<ControlLink>,
 }
 
 impl ControlFrontend {
-    /// 测试/嵌入用：以共享 `Conn` 作为写端。
+    /// 测试/嵌入用：以共享 `Conn` 作为写端（内部建一个只绑定该连接的 link）。
     pub fn new(writer: Arc<Mutex<crate::engine::transport::tls::Conn>>) -> Self {
-        ControlFrontend { writer: SharedWriter::Conn(writer) }
+        let link = Arc::new(ControlLink::new());
+        link.bind(SharedWriter::Conn(writer));
+        ControlFrontend { link }
     }
 
-    fn from_writer(writer: SharedWriter) -> Self {
-        ControlFrontend { writer }
+    fn from_link(link: Arc<ControlLink>) -> Self {
+        ControlFrontend { link }
     }
 }
 
@@ -81,11 +63,12 @@ impl Frontend for ControlFrontend {
     }
 
     fn attach(&self, source: &dyn EventSource) {
-        let writer = self.writer.clone();
-        source.subscribe(Box::new(move |e| {
+        let link = self.link.clone();
+        source.subscribe_seq(Box::new(move |e, seq| {
             let payload = serde_json::to_value(e).unwrap_or(Value::Null);
-            // 事件帧的 id 为空、payload 即事件本身；旧入口按 id 匹配响应时会跳过它们。
-            let _ = writer.send(&Envelope::event("", "", payload));
+            // 事件帧的 id 为空、payload 即事件本身；seq 供客户端断线去重/补发。
+            // 没有连接时静默丢弃：最终 run 响应仍带完整 events。
+            let _ = link.send(&Envelope::event_seq("", "", payload, seq));
         }));
     }
 
@@ -135,6 +118,9 @@ pub fn serve_base(manifest_path: &str, listen: Option<&str>, exit_on_stdin_eof: 
         .and_then(|v| v.parse::<u16>().ok())
         .or(manifest.pipeline.metrics_port);
     let server = PipelineServer::start_with_tls(manifest, &listen, tokens, tls)?;
+    // 控制连接断开的宽限期（仅对带 session_id 的可恢复客户端生效）。
+    // 显式 0 恢复旧语义：控制连接一断基座立即退出。
+    server.control_hub().set_grace(control_grace_from_env());
     // 入口靠这一行拿到实际端口；日志都走 stderr，stdout 只留给协议。
     if let Some(port) = metrics_port {
         // 绑定地址：缺省 127.0.0.1（指标无认证）；容器内被 Prometheus 抓取时
@@ -220,47 +206,96 @@ pub fn serve_base(manifest_path: &str, listen: Option<&str>, exit_on_stdin_eof: 
 
 /// 处理一条控制连接（由 transport 在握手后交过来）。
 pub fn serve_control(stream: crate::engine::transport::tls::Conn, hello: &Envelope, manifest: &Arc<Manifest>, server: &PipelineServer, shutdown: &Arc<ShutdownState>) -> Result<()> {
+    let hub = server.control_hub();
+    let link = hub.link();
+    // hello 原始 payload 里的 session_id 决定是否进入可恢复模式；旧客户端不带，
+    // 保持“控制连接断开即退出基座”的原语义。
+    let session_id = hello.payload.get("session_id").and_then(Value::as_str);
+    let _ = hub.open(session_id);
+    hub.spawn_monitor(server.clone());
+
     // 拆分读/写端：普通 TCP 克隆 socket，Unix TLS 走 split I/O driver；拆分后
     // 读循环不再持写锁，run 线程可并发写回响应/事件（TLS 控制面也并发）。
     // 无法拆分的流退回共享 `Conn` 串行模式（run 在控制循环内同步执行）。
-    let (read_conn, writer) = match stream.split_io() {
-        Ok((reader, writer)) => (Some(reader), SharedWriter::split(writer)),
-        Err(conn) => (None, SharedWriter::Conn(Arc::new(Mutex::new(conn)))),
+    let (read_conn, serial_reader, writer) = match stream.split_io() {
+        Ok((reader, writer)) => (Some(reader), None, SharedWriter::split(writer)),
+        Err(conn) => {
+            let conn = Arc::new(Mutex::new(conn));
+            (None, Some(conn.clone()), SharedWriter::Conn(conn))
+        }
     };
-    // 清单里声明的插件先到齐，再装配运行时。
+    // 本连接的写端：请求响应只回本连接；`link` 的共享写端只用于实时事件推送
+    // （重连后事件应发到最新连接）。两者分离避免两条控制连接并发时响应串线。
+    let conn_writer = writer.clone();
+    let generation = link.bind(writer);
+
+    let result = serve_control_inner(
+        &hub, &link, &conn_writer, hello, manifest, server, shutdown, read_conn, serial_reader, session_id,
+    );
+    link.unbind(generation);
+    // 不可恢复会话：保留旧语义，控制连接一断基座立即退出。可恢复会话交给宽限监控。
+    if hub.close() {
+        server.request_shutdown();
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_control_inner(
+    hub: &Arc<ControlHub>,
+    link: &Arc<ControlLink>,
+    conn_writer: &SharedWriter,
+    hello: &Envelope,
+    manifest: &Arc<Manifest>,
+    server: &PipelineServer,
+    shutdown: &Arc<ShutdownState>,
+    read_conn: Option<Box<dyn std::io::Read + Send>>,
+    serial_reader: Option<Arc<Mutex<crate::engine::transport::tls::Conn>>>,
+    session_id: Option<&str>,
+) -> Result<()> {
+    // 清单里声明的插件先到齐，再装配运行时（Runtime 只装配一次，跨控制连接复用）。
     let names: Vec<String> = manifest.declared_plugins().keys().cloned().collect();
     for m in server.wait_for(&names, Duration::from_millis(manifest.pipeline.connect_timeout_ms)) {
         eprintln!("[control] plugin '{m}' did not connect in time");
     }
 
-    let rt = match Runtime::build(manifest.as_ref(), Some(server), Arc::new(ControlFrontend::from_writer(writer.clone()))) {
+    let frontend: Arc<dyn Frontend> = Arc::new(ControlFrontend::from_link(link.clone()));
+    let rt = match hub.runtime_or_build(manifest, server, frontend) {
         Ok(rt) => rt,
         Err(e) => {
             let payload = json!({ "accepted": [], "rejected": [], "error": e.to_string() });
-            writer.send(&Envelope::hello_ack(&hello.id, payload))?;
+            let _ = conn_writer.send(&Envelope::hello_ack(&hello.id, payload));
+            // 装配失败是致命错误：即使会话可恢复也不能继续服务。
             server.request_shutdown();
             return Err(e);
         }
     };
-    writer.send(&Envelope::hello_ack(&hello.id, json!({ "accepted": [], "rejected": [], "role": "control" })))?;
-    eprintln!("[control] entry connected");
+    let ack = json!({
+        "accepted": [], "rejected": [], "role": "control",
+        "session_id": session_id.unwrap_or_default(),
+        "resumable": session_id.is_some(),
+        "server": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": manifest.protocol_version,
+            "features": SERVER_FEATURES,
+        },
+    });
+    conn_writer.send(&Envelope::hello_ack(&hello.id, ack))?;
+    eprintln!("[control] entry connected (resumable={})", session_id.is_some());
 
-    // 重启恢复：把上次中断的异步子运行转为挂起（可经 agent.resume 续跑）。
-    crate::engine::run_loop::recover_interrupted_delegates(&rt);
-
-    let result = request_loop(&writer, read_conn, &rt, server, shutdown);
+    let result = request_loop(link, conn_writer, read_conn, serial_reader, &rt, server, shutdown);
     match &result {
         Ok(()) => eprintln!("[control] entry disconnected (clean eof)"),
         Err(e) => eprintln!("[control] read failed, dropping entry: {e}"),
     }
-    eprintln!("[control] shutting down base");
-    server.request_shutdown();
     result
 }
 
 fn request_loop(
-    writer: &SharedWriter,
+    link: &Arc<ControlLink>,
+    conn_writer: &SharedWriter,
     mut read_conn: Option<Box<dyn std::io::Read + Send>>,
+    serial_reader: Option<Arc<Mutex<crate::engine::transport::tls::Conn>>>,
     rt: &Runtime,
     server: &PipelineServer,
     shutdown: &Arc<ShutdownState>,
@@ -269,16 +304,13 @@ fn request_loop(
     loop {
         let maybe_req = match &mut read_conn {
             Some(reader) => read_frame(reader)?,
-            None => match writer {
-                SharedWriter::Conn(conn) => {
-                    let mut g = conn.lock().map_err(|_| AgentError::Pipeline("writer poisoned".to_string()))?;
-                    read_frame(&mut *g)?
-                }
-                // 拆分模式必有独立读端；构造路径保证不会走到这里。
-                SharedWriter::Split(_) => {
-                    return Err(AgentError::Pipeline("control connection has no reader".to_string()))
-                }
-            },
+            None => {
+                let Some(conn) = &serial_reader else {
+                    return Err(AgentError::Pipeline("control connection has no reader".to_string()));
+                };
+                let mut g = conn.lock().map_err(|_| AgentError::Pipeline("writer poisoned".to_string()))?;
+                read_frame(&mut *g)?
+            }
         };
         let Some(req) = maybe_req else { return Ok(()) };
         if req.kind != Kind::Request {
@@ -291,37 +323,40 @@ fn request_loop(
             if concurrent {
                 let rt = rt.clone();
                 let req = req.clone();
-                let writer = writer.clone();
+                let link = link.clone();
+                let conn_writer = conn_writer.clone();
                 let shutdown = shutdown.clone();
                 std::thread::spawn(move || {
                     let reply = if req.method == "run" {
-                        handle_run(&rt, &req, before, &shutdown)
+                        handle_run(&rt, &link, &req, before, &shutdown)
                     } else {
-                        handle_resume(&rt, &req, before, &shutdown)
+                        handle_resume(&rt, &link, &req, before, &shutdown)
                     };
                     if rt.bus.truncated_since(before) {
                         eprintln!("[control] event log wrapped past seq {before}: response events are incomplete");
                     }
-                    if let Err(e) = writer.send(&reply) {
+                    // 响应只回本连接；连接已断时写失败即可，重连后的重放会取缓存。
+                    if let Err(e) = conn_writer.send(&reply) {
                         eprintln!("[control] response write failed for {}: {e}", req.id);
                     }
                 });
             } else {
                 let reply = if req.method == "run" {
-                    handle_run(rt, &req, before, shutdown)
+                    handle_run(rt, link, &req, before, shutdown)
                 } else {
-                    handle_resume(rt, &req, before, shutdown)
+                    handle_resume(rt, link, &req, before, shutdown)
                 };
                 if rt.bus.truncated_since(before) {
                     eprintln!("[control] event log wrapped past seq {before}: response events are incomplete");
                 }
-                writer.send(&reply)?;
+                conn_writer.send(&reply)?;
             }
             continue;
         }
         let (reply, stop) = match (req.slot.as_str(), req.method.as_str()) {
             ("agent", "status") => (handle_status(&req, rt, shutdown), false),
             ("agent", "list_runs") => (handle_list_runs(rt, &req), false),
+            ("agent", "attach") => (handle_attach(rt, link, &req), false),
             ("agent", "cancel") => (handle_cancel(rt, &req), false),
             ("agent", "scratch_put") => (handle_scratch_put(rt, &req), false),
             ("agent", "scratch_get") => (handle_scratch_get(rt, &req), false),
@@ -330,7 +365,7 @@ fn request_loop(
         };
         // run/resume 期间产生的事件已作为 event 帧实时推送；响应里再带一份完整集合，
         // 兼容只看响应的旧入口（新入口按 id 匹配响应、跳过事件帧即可）。
-        writer.send(&reply)?;
+        conn_writer.send(&reply)?;
         if stop {
             server.request_shutdown();
             break;
@@ -370,17 +405,51 @@ pub fn run_response(id: &str, state: &RunState, events: Vec<crate::contracts::Ev
     )
 }
 
-fn handle_run(rt: &Runtime, req: &Envelope, before: u64, shutdown: &Arc<ShutdownState>) -> Envelope {
-    if shutdown.draining.load(Ordering::SeqCst) {
-        return Envelope::failure(&req.id, "draining", "base is shutting down, not accepting new tasks");
+fn response_run_id(env: &Envelope) -> String {
+    env.payload.get("run_id").and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+/// `agent.run` 的幂等入口：同一请求 id + 相同 payload 只启动一次。
+/// 重连后的重放会命中 Existing 并等待原运行结果；不同 payload 复用同一 id 直接拒绝。
+/// 响应由调用方写回**本连接**（不是共享 link）：原连接已断时写失败即可，
+/// 重连后的重放请求会从缓存取回结果。
+fn handle_run(
+    rt: &Runtime,
+    link: &ControlLink,
+    req: &Envelope,
+    before: u64,
+    shutdown: &Arc<ShutdownState>,
+) -> Envelope {
+    match link.begin_request(&req.id, payload_hash(&req.payload)) {
+        BeginRequest::Existing => {
+            return link.wait_request(&req.id).unwrap_or_else(|| {
+                Envelope::failure(&req.id, "request_timeout", "duplicate request is still running")
+            })
+        }
+        BeginRequest::Conflict => {
+            return Envelope::failure(
+                &req.id,
+                "duplicate_request",
+                "the same request id was used with a different payload",
+            )
+        }
+        BeginRequest::Full => {
+            return Envelope::failure(&req.id, "too_many_requests", "control request table is full")
+        }
+        BeginRequest::New => {}
     }
-    let Some(input) = str_field(req, "input") else {
-        return bad_request(req, "payload.input (string) is required");
+    let reply = if shutdown.draining.load(Ordering::SeqCst) {
+        Envelope::failure(&req.id, "draining", "base is shutting down, not accepting new tasks")
+    } else if let Some(input) = str_field(req, "input") {
+        shutdown.in_flight.fetch_add(1, Ordering::SeqCst);
+        let result = handle_run_inner(rt, req, before, input);
+        shutdown.in_flight.fetch_sub(1, Ordering::SeqCst);
+        result
+    } else {
+        bad_request(req, "payload.input (string) is required")
     };
-    shutdown.in_flight.fetch_add(1, Ordering::SeqCst);
-    let result = handle_run_inner(rt, req, before, input);
-    shutdown.in_flight.fetch_sub(1, Ordering::SeqCst);
-    result
+    link.finish_request(&req.id, &response_run_id(&reply), reply.clone());
+    reply
 }
 
 fn handle_run_inner(rt: &Runtime, req: &Envelope, before: u64, input: &str) -> Envelope {
@@ -404,11 +473,36 @@ fn handle_run_inner(rt: &Runtime, req: &Envelope, before: u64, input: &str) -> E
     }
 }
 
-fn handle_resume(rt: &Runtime, req: &Envelope, before: u64, shutdown: &Arc<ShutdownState>) -> Envelope {
+fn handle_resume(
+    rt: &Runtime,
+    link: &ControlLink,
+    req: &Envelope,
+    before: u64,
+    shutdown: &Arc<ShutdownState>,
+) -> Envelope {
+    match link.begin_request(&req.id, payload_hash(&req.payload)) {
+        BeginRequest::Existing => {
+            return link.wait_request(&req.id).unwrap_or_else(|| {
+                Envelope::failure(&req.id, "request_timeout", "duplicate request is still running")
+            })
+        }
+        BeginRequest::Conflict => {
+            return Envelope::failure(
+                &req.id,
+                "duplicate_request",
+                "the same request id was used with a different payload",
+            )
+        }
+        BeginRequest::Full => {
+            return Envelope::failure(&req.id, "too_many_requests", "control request table is full")
+        }
+        BeginRequest::New => {}
+    }
     shutdown.in_flight.fetch_add(1, Ordering::SeqCst);
-    let result = handle_resume_inner(rt, req, before);
+    let reply = handle_resume_inner(rt, req, before);
     shutdown.in_flight.fetch_sub(1, Ordering::SeqCst);
-    result
+    link.finish_request(&req.id, &response_run_id(&reply), reply.clone());
+    reply
 }
 
 fn handle_resume_inner(rt: &Runtime, req: &Envelope, before: u64) -> Envelope {
@@ -456,6 +550,95 @@ fn handle_list_runs(rt: &Runtime, req: &Envelope) -> Envelope {
         })
         .collect();
     Envelope::response(&req.id, json!({ "runs": runs }))
+}
+
+/// 断线重连：按 `request_id` / `run_id` 返回当前状态，并补发 `last_event_seq` 之后的事件。
+/// 非阻塞——运行仍在进行时返回 `status = "running"`，客户端继续重放原请求或轮询。
+fn handle_attach(rt: &Runtime, link: &ControlLink, req: &Envelope) -> Envelope {
+    let request_id = str_field(req, "request_id").unwrap_or("");
+    let requested_run = str_field(req, "run_id").unwrap_or("");
+    let last_seq = req.payload.get("last_event_seq").and_then(Value::as_u64).unwrap_or(0);
+
+    let cached = if request_id.is_empty() { None } else { link.cached_request(request_id) };
+    let known_request = !request_id.is_empty() && link.has_request(request_id);
+    let run_id = if !requested_run.is_empty() {
+        requested_run.to_string()
+    } else if !request_id.is_empty() {
+        link.request_run_id(request_id)
+            .or_else(|| cached.as_ref().and_then(|e| e.payload.get("run_id")).and_then(Value::as_str).map(String::from))
+            .unwrap_or_default()
+    } else {
+        cached.as_ref().and_then(|e| e.payload.get("run_id")).and_then(Value::as_str).unwrap_or("").to_string()
+    };
+    if run_id.is_empty() && cached.is_none() && !known_request {
+        return if request_id.is_empty() && requested_run.is_empty() {
+            bad_request(req, "payload.request_id or payload.run_id is required")
+        } else {
+            Envelope::failure(&req.id, "not_found", "unknown request_id/run_id")
+        };
+    }
+
+    let status = cached
+        .as_ref()
+        .and_then(|e| e.payload.get("status"))
+        .and_then(Value::as_str)
+        .map(String::from)
+        .or_else(|| {
+            rt.run_registry
+                .list()
+                .iter()
+                .find(|r| !run_id.is_empty() && r.run_id == run_id)
+                .map(|r| r.status.clone())
+        })
+        // 有缓存但没有 status：只可能是失败响应（payload 为 null）。
+        .or_else(|| cached.as_ref().filter(|e| e.error.is_some()).map(|_| "failed".to_string()))
+        // 请求仍在表里但没有结果：运行中（run_id 可能要到 run_started 事件才知道）。
+        .or_else(|| known_request.then(|| "running".to_string()))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let events = replay_events(rt, &run_id, last_seq);
+    let result = cached.as_ref().map(|e| e.payload.clone()).unwrap_or(Value::Null);
+    let error = cached.as_ref().and_then(|e| e.error.as_ref()).map(|e| {
+        json!({ "code": e.code, "message": e.message })
+    });
+    Envelope::response(
+        &req.id,
+        json!({
+            "request_id": request_id,
+            "run_id": run_id,
+            "status": status,
+            "events": events,
+            "truncated": rt.bus.truncated_since(last_seq),
+            "result": result,
+            "error": error,
+        }),
+    )
+}
+
+/// 事件重放：`last_seq` 之后的事件，按运行树（root + 其 delegate 子运行）过滤。
+fn replay_events(rt: &Runtime, root_run_id: &str, last_seq: u64) -> Vec<crate::contracts::Event> {
+    let events = rt.bus.since(last_seq);
+    if root_run_id.is_empty() {
+        return events;
+    }
+    // 用完整历史建立父→子关系（子运行的 run_started 可能早于 last_seq）。
+    let history = rt.bus.history();
+    let mut tree = std::collections::HashSet::new();
+    tree.insert(root_run_id.to_string());
+    loop {
+        let before = tree.len();
+        for e in &history {
+            if let Some(parent) = e.parent_run_id() {
+                if tree.contains(parent) {
+                    tree.insert(e.run_id().to_string());
+                }
+            }
+        }
+        if tree.len() == before {
+            break;
+        }
+    }
+    events.into_iter().filter(|e| tree.contains(e.run_id())).collect()
 }
 
 fn handle_cancel(rt: &Runtime, req: &Envelope) -> Envelope {

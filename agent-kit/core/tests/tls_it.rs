@@ -69,7 +69,7 @@ fn control_hello(id: &str, token: Option<&str>) -> Envelope {
     if let Some(t) = token {
         payload["token"] = json!(t);
     }
-    Envelope { v: 1, id: id.into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload, error: None, deadline_ms: None }
+    Envelope { v: 1, id: id.into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload, error: None, deadline_ms: None, seq: None }
 }
 
 fn read_response(c: &mut Conn, id: &str) -> Envelope {
@@ -182,7 +182,7 @@ fn tls_plugin_multiplex_overlaps_requests() {
     let hello = json!({ "protocol": 1, "role": "plugin", "plugin": "tlsmux", "version": "0.1.0",
         "capabilities": { "multiplex": true }, "max_in_flight": 4,
         "implements": [ { "slot": "llm", "mode": "replace" } ] });
-    write_frame(&mut conn, &Envelope { v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload: hello, error: None, deadline_ms: None }).unwrap();
+    write_frame(&mut conn, &Envelope { v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload: hello, error: None, deadline_ms: None, seq: None }).unwrap();
     let ack = read_frame(&mut conn).unwrap().unwrap();
     assert_eq!(ack.kind, Kind::HelloAck);
     assert!(ack.payload.get("error").is_none(), "{:?}", ack.payload);
@@ -241,7 +241,7 @@ fn tls_control_connection_runs_requests_concurrently() {
     let hello = json!({ "protocol": 1, "role": "plugin", "plugin": "tlsrun", "version": "0.1.0",
         "capabilities": { "multiplex": true }, "max_in_flight": 2,
         "implements": [ { "slot": "llm", "mode": "replace" } ] });
-    write_frame(&mut plugin_conn, &Envelope { v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload: hello, error: None, deadline_ms: None }).unwrap();
+    write_frame(&mut plugin_conn, &Envelope { v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload: hello, error: None, deadline_ms: None, seq: None }).unwrap();
     let ack = read_frame(&mut plugin_conn).unwrap().unwrap();
     assert_eq!(ack.kind, Kind::HelloAck);
     assert!(ack.payload.get("error").is_none(), "{:?}", ack.payload);
@@ -317,7 +317,7 @@ fn tls_plugin_connection_runs_tasks_serially() {
         as Box<dyn agent_kit::engine::transport::tls::ReadWrite + Send>);
     let mut hello_payload = json!({ "protocol": 1, "role": "plugin", "plugin": "tlsplug", "version": "0.1.0" });
     hello_payload["implements"] = json!([{ "slot": "llm", "mode": "replace" }]);
-    write_frame(&mut conn, &Envelope { v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload: hello_payload, error: None, deadline_ms: None }).unwrap();
+    write_frame(&mut conn, &Envelope { v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload: hello_payload, error: None, deadline_ms: None, seq: None }).unwrap();
     let ack = read_frame(&mut conn).unwrap().unwrap();
     assert_eq!(ack.kind, Kind::HelloAck);
     assert!(ack.payload.get("error").is_none(), "{:?}", ack.payload);

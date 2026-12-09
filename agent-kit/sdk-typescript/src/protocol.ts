@@ -22,6 +22,8 @@ export interface Envelope {
   payload: unknown;
   error?: ErrorBody | null;
   deadline_ms?: number | null;
+  /** 事件帧的总线单调序号（仅 kind = event）；断线补发去重用。 */
+  seq?: number | null;
 }
 
 export function helloEnvelope(id: string, payload: unknown): Envelope {
@@ -52,6 +54,11 @@ export function cancelEnvelope(id: string): Envelope {
 /** 流式增量事件帧：id 是它所属的请求 id。 */
 export function eventEnvelope(id: string, method: string, payload: unknown): Envelope {
   return { v: VERSION, id, kind: "event", slot: "", method, trace_id: "", payload };
+}
+
+/** 带总线序号的事件帧：客户端按 seq 去重/补发。 */
+export function eventSeqEnvelope(id: string, method: string, payload: unknown, seq: number): Envelope {
+  return { v: VERSION, id, kind: "event", slot: "", method, trace_id: "", payload, seq };
 }
 
 /** 心跳应答：id 与对应 ping 相同。 */

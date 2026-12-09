@@ -1,0 +1,308 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1160" width="1440" height="1160">
+  <defs>
+    <style>
+      .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+      .font-mono { font-family: "JetBrains Mono", "Fira Code", "SFMono-Regular", Consolas, monospace; }
+      .title-main { font-size: 21px; font-weight: 700; fill: #0F172A; }
+      .title-sub { font-size: 12.5px; font-weight: 400; fill: #475569; }
+      .tier-label { font-size: 13px; font-weight: 700; letter-spacing: 0.3px; }
+      .card-title { font-size: 14px; font-weight: 700; fill: #0F172A; }
+      .card-sub { font-size: 12px; font-weight: 600; fill: #334155; }
+      .item-text { font-size: 11.5px; font-weight: 400; fill: #475569; }
+      .badge-text { font-size: 11px; font-weight: 600; }
+      .edge-label { font-size: 11px; font-weight: 600; }
+    </style>
+
+    
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2563EB" />
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669" />
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#D97706" />
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569" />
+    </marker>
+  </defs>
+
+  
+  <rect x="0" y="0" width="1440" height="1160" fill="#F8FAFC" />
+
+  
+  <g id="header">
+    
+    <rect x="36" y="24" width="44" height="44" rx="10" fill="#0F172A" />
+    <circle cx="58" cy="36" r="4" fill="#38BDF8" />
+    <circle cx="48" cy="54" r="4" fill="#34D399" />
+    <circle cx="68" cy="54" r="4" fill="#FBBF24" />
+    <path d="M 58 40 L 48 50 M 58 40 L 68 50" stroke="#94A3B8" stroke-width="2" stroke-linecap="round" />
+
+    <text x="94" y="43" class="font-sans title-main">kyralo/agent-framework 多 Agent 委派与树形预算控制架构</text>
+    <text x="94" y="64" class="font-sans title-sub">同步/异步 delegate 协作原语 · 整棵运行树共享预算授予与回收 · 黑板 / 私有收件箱 / Typed Channels</text>
+
+    
+    <rect x="856" y="24" width="548" height="44" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5" />
+
+    <line x1="872" y1="46" x2="902" y2="46" stroke="#2563EB" stroke-width="2" marker-end="url(#arrow-blue)" />
+    <text x="909" y="50" class="font-sans badge-text" fill="#1E40AF">delegate 授予配额</text>
+
+    <line x1="1024" y1="46" x2="1054" y2="46" stroke="#059669" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-emerald)" />
+    <text x="1061" y="50" class="font-sans badge-text" fill="#065F46">结果回传与余量回收</text>
+
+    <line x1="1182" y1="46" x2="1212" y2="46" stroke="#D97706" stroke-width="2" marker-end="url(#arrow-amber)" />
+    <text x="1219" y="50" class="font-sans badge-text" fill="#92400E">协同状态同步</text>
+
+    <line x1="1304" y1="46" x2="1334" y2="46" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)" />
+    <text x="1341" y="50" class="font-sans badge-text" fill="#334155">内核管控</text>
+  </g>
+
+  
+  <g id="zone-1-run-tree">
+    <rect x="36" y="96" width="924" height="784" rx="12" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5" />
+    <text x="60" y="122" class="font-sans tier-label" fill="#1D4ED8">ZONE 1 · 运行树拓扑与树形预算授予/回收引擎 (Run Tree &amp; Shared Budget Tree)</text>
+    <rect x="748" y="106" width="188" height="22" rx="6" fill="#DBEAFE" />
+    <text x="842" y="121" text-anchor="middle" class="font-sans badge-text" fill="#1E40AF">Rust 内核强制硬上限校验</text>
+
+    
+    <rect x="60" y="140" width="876" height="112" rx="10" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.8" />
+    
+    <rect x="76" y="154" width="32" height="32" rx="7" fill="#DBEAFE" />
+    <circle cx="92" cy="170" r="9" fill="none" stroke="#2563EB" stroke-width="1.8" />
+    <path d="M 92 165 L 92 175 M 88 170 L 96 170" stroke="#2563EB" stroke-width="1.8" stroke-linecap="round" />
+    <text x="118" y="168" class="font-sans card-title">全局运行树总预算池与运行注册表 (Root Budget Pool &amp; Run Registry)</text>
+    <text x="118" y="184" class="font-mono item-text" fill="#2563EB">RunTree Ledger · 四维共享硬上限 · Handle 级联取消注册表</text>
+
+    
+    <rect x="76" y="198" width="198" height="40" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="175" y="215" text-anchor="middle" class="font-mono card-sub">Max Steps: 50</text>
+    <text x="175" y="230" text-anchor="middle" class="font-sans item-text">整树总步数上限 (实时扣减)</text>
+
+    <rect x="286" y="198" width="198" height="40" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="385" y="215" text-anchor="middle" class="font-mono card-sub">Timeout: 120s</text>
+    <text x="385" y="230" text-anchor="middle" class="font-sans item-text">全局截止时钟 (挂起时冻结)</text>
+
+    <rect x="496" y="198" width="198" height="40" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="595" y="215" text-anchor="middle" class="font-mono card-sub">Max Depth: 3</text>
+    <text x="595" y="230" text-anchor="middle" class="font-sans item-text">委派嵌套深度护栏 (防死递归)</text>
+
+    <rect x="706" y="198" width="214" height="40" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="813" y="215" text-anchor="middle" class="font-mono card-sub">Tokens / Cost: $2.00</text>
+    <text x="813" y="230" text-anchor="middle" class="font-sans item-text">100k Tokens / 美元成本硬顶</text>
+
+    
+    <rect x="140" y="312" width="716" height="130" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.8" />
+    <rect x="156" y="326" width="32" height="32" rx="7" fill="#DBEAFE" />
+    <rect x="164" y="334" width="16" height="16" rx="3" fill="none" stroke="#2563EB" stroke-width="1.8" />
+    <circle cx="172" cy="342" r="2.5" fill="#2563EB" />
+    <text x="198" y="340" class="font-sans card-title">根规划协调 Agent (Root Coordinator · Depth 0)</text>
+    <text x="198" y="356" class="font-mono item-text" fill="#1E40AF">run_id: root-01 · 初始持有全部树预算 (50 steps / $2.00)</text>
+
+    <rect x="688" y="326" width="152" height="24" rx="6" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1" />
+    <text x="764" y="342" text-anchor="middle" class="font-mono badge-text" fill="#1D4ED8">剩余可用: 15 steps / $0.60</text>
+
+    <text x="156" y="382" class="font-sans item-text">• 任务拆解与并行编排：按子任务复杂度切分预算配额，调用 delegate(sync / async) 派生子运行节点</text>
+    <text x="156" y="402" class="font-sans item-text">• 预算隔离约束：授予子节点的配额严格 ≤ 父节点当前剩余余额，内核原子锁定已授出配额防止超发</text>
+    <text x="156" y="422" class="font-sans item-text">• 生命周期控制：持有子任务 AsyncHandle，支持主动调用 cancel(handle) 终止失控分支并立即回收余量</text>
+
+    
+    <rect x="60" y="536" width="408" height="168" rx="10" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.5" />
+    <rect x="76" y="550" width="32" height="32" rx="7" fill="#DBEAFE" />
+    <path d="M 85 566 L 99 566 M 94 561 L 99 566 L 94 571" fill="none" stroke="#2563EB" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="118" y="564" class="font-sans card-title">同步委派子 Agent A (Sync Worker)</text>
+    <text x="118" y="580" class="font-mono item-text" fill="#2563EB">Depth 1 · delegate_sync(quota: 15 steps / $0.60)</text>
+
+    <rect x="76" y="594" width="376" height="26" rx="5" fill="#F0FDF4" stroke="#A7F3D0" stroke-width="1" />
+    <text x="264" y="611" text-anchor="middle" class="font-mono badge-text" fill="#047857">实耗: 9 steps / $0.32 → 归还余量: +6 steps / +$0.28</text>
+
+    <text x="76" y="640" class="font-sans item-text">• 阻塞调用模式：父节点挂起当前决策步，等待子任务同步收敛</text>
+    <text x="76" y="660" class="font-sans item-text">• 实时树记账：每次 LLM/Tool 调用同步扣减子配额与根总账本</text>
+    <text x="76" y="680" class="font-sans item-text">• 提前收敛回吐：任务提前完成后未用配额自动退回父节点余额池</text>
+
+    
+    <rect x="528" y="536" width="408" height="168" rx="10" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.5" />
+    <rect x="544" y="550" width="32" height="32" rx="7" fill="#DBEAFE" />
+    <path d="M 552 562 L 568 562 M 552 570 L 564 570" fill="none" stroke="#2563EB" stroke-width="1.8" stroke-linecap="round" />
+    <text x="586" y="564" class="font-sans card-title">异步委派子 Agent B (Async Worker)</text>
+    <text x="586" y="580" class="font-mono item-text" fill="#2563EB">Depth 1 · delegate_async(quota: 20 steps / $0.80)</text>
+
+    <rect x="544" y="594" width="376" height="26" rx="5" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1" />
+    <text x="732" y="611" text-anchor="middle" class="font-mono badge-text" fill="#1D4ED8">返回 AsyncHandle · 支持二次切分预算向下级委派</text>
+
+    <text x="544" y="640" class="font-sans item-text">• 非阻塞并行：立即返回句柄，父 Agent 可并发调度多个专职子 Agent</text>
+    <text x="544" y="660" class="font-sans item-text">• 二级预算切片：可从自身 20 steps 中再切出 8 steps 委派给 Depth 2</text>
+    <text x="544" y="680" class="font-sans item-text">• 句柄级精准取消：若根任务提前达成目标，父节点可随时终止该分支</text>
+
+    
+    <rect x="528" y="768" width="408" height="96" rx="10" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.5" />
+    <rect x="544" y="782" width="32" height="32" rx="7" fill="#E0E7FF" />
+    <polygon points="560,789 568,798 560,807 552,798" fill="none" stroke="#4F46E5" stroke-width="1.8" />
+    <text x="586" y="796" class="font-sans card-title">二级叶子子 Agent C (Nested Leaf · Depth 2)</text>
+    <text x="586" y="812" class="font-mono item-text" fill="#4F46E5">Sub-Quota: 8 steps / $0.30 · 距 Max Depth=3 剩 1 层</text>
+    <text x="544" y="838" class="font-sans item-text">• 受嵌套深度硬约束；若触达单步超时或配额耗尽，内核立即熔断并向上回吐残余配额</text>
+  </g>
+
+  
+  <g id="zone-2-primitives">
+    <rect x="984" y="96" width="420" height="784" rx="12" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.5" />
+    <text x="1008" y="122" class="font-sans tier-label" fill="#B45309">ZONE 2 · 多 Agent 协作与治理原语</text>
+
+    
+    <rect x="1008" y="140" width="372" height="164" rx="10" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.5" />
+    <rect x="1024" y="154" width="32" height="32" rx="7" fill="#FEF3C7" />
+    <rect x="1032" y="162" width="16" height="16" rx="2" fill="none" stroke="#D97706" stroke-width="1.8" />
+    <line x1="1036" y1="167" x2="1044" y2="167" stroke="#D97706" stroke-width="1.6" />
+    <line x1="1036" y1="173" x2="1042" y2="173" stroke="#D97706" stroke-width="1.6" />
+    <text x="1066" y="168" class="font-sans card-title">团队共享黑板 (Team Blackboard)</text>
+    <text x="1066" y="184" class="font-mono item-text" fill="#B45309">Shared Run-Tree State Workspace</text>
+
+    <text x="1024" y="210" class="font-sans item-text">• 同一运行树内所有 Agent 共享的结构化事实工作区</text>
+    <text x="1024" y="230" class="font-sans item-text">• 沉淀中间诊断结论、代码切片与全局共享状态</text>
+    <text x="1024" y="250" class="font-sans item-text">• 避免长上下文在 delegate 参数中反复全量拷贝</text>
+    <text x="1024" y="270" class="font-sans item-text">• 每次读写均记录版本与事件归因，支持时间线回放</text>
+    <rect x="1024" y="280" width="340" height="16" rx="4" fill="#FFFBEB" />
+    <text x="1194" y="292" text-anchor="middle" class="font-mono badge-text" fill="#92400E">减少跨 Agent 上下文冗余 Token 消耗</text>
+
+    
+    <rect x="1008" y="324" width="372" height="164" rx="10" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.5" />
+    <rect x="1024" y="338" width="32" height="32" rx="7" fill="#FEF3C7" />
+    <rect x="1032" y="347" width="16" height="14" rx="2" fill="none" stroke="#D97706" stroke-width="1.8" />
+    <path d="M 1032 349 L 1040 355 L 1048 349" fill="none" stroke="#D97706" stroke-width="1.8" stroke-linejoin="round" />
+    <text x="1066" y="352" class="font-sans card-title">私有收件箱 (Private Inbox)</text>
+    <text x="1066" y="368" class="font-mono item-text" fill="#B45309">Isolated Per-Agent Async Mailbox</text>
+
+    <text x="1024" y="394" class="font-sans item-text">• 每个运行实例绑定独立隔离的私有消息队列</text>
+    <text x="1024" y="414" class="font-sans item-text">• 接收异步 delegate 完成回报、协作请求与审批信号</text>
+    <text x="1024" y="434" class="font-sans item-text">• 保障多路并发 Worker 投递结果时互不串台</text>
+    <text x="1024" y="454" class="font-sans item-text">• 随 Checkpoint 持久化，挂起恢复后消息不丢失</text>
+    <rect x="1024" y="464" width="340" height="16" rx="4" fill="#FFFBEB" />
+    <text x="1194" y="476" text-anchor="middle" class="font-mono badge-text" fill="#92400E">解耦异步派发与结果汇聚时序</text>
+
+    
+    <rect x="1008" y="508" width="372" height="164" rx="10" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.5" />
+    <rect x="1024" y="522" width="32" height="32" rx="7" fill="#FEF3C7" />
+    <path d="M 1032 534 L 1048 534 M 1043 529 L 1048 534 L 1043 539 M 1048 543 L 1032 543 M 1037 538 L 1032 543 L 1037 548" fill="none" stroke="#D97706" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="1066" y="536" class="font-sans card-title">类型安全通道 (Typed Channels)</text>
+    <text x="1066" y="552" class="font-mono item-text" fill="#B45309">Schema-Validated Streaming Pipes</text>
+
+    <text x="1024" y="578" class="font-sans item-text">• 基于 contracts 强类型校验的定向数据流管道</text>
+    <text x="1024" y="598" class="font-sans item-text">• 支持子 Agent 边推理边向下游流式推送增量数据</text>
+    <text x="1024" y="618" class="font-sans item-text">• 拦截 Schema 畸形载荷，防止协作链级联解析失败</text>
+    <text x="1024" y="638" class="font-sans item-text">• 通道背压与生命周期由 Rust 内核自动托管清理</text>
+    <rect x="1024" y="648" width="340" height="16" rx="4" fill="#FFFBEB" />
+    <text x="1194" y="660" text-anchor="middle" class="font-mono badge-text" fill="#92400E">强契约约束的多 Agent 流水线通信</text>
+
+    
+    <rect x="1008" y="692" width="372" height="172" rx="10" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.5" />
+    <rect x="1024" y="706" width="32" height="32" rx="7" fill="#FEE2E2" />
+    <path d="M 1040 713 L 1048 717 L 1048 724 C 1048 729 1040 733 1040 733 C 1040 733 1032 729 1032 724 L 1032 717 Z" fill="none" stroke="#DC2626" stroke-width="1.8" />
+    <text x="1066" y="720" class="font-sans card-title">硬熔断与级联取消 (Hard Cap &amp; Cancel)</text>
+    <text x="1066" y="736" class="font-mono item-text" fill="#DC2626">Deterministic Kernel Enforcement</text>
+
+    <text x="1024" y="762" class="font-sans item-text">• 任意分支耗尽步数/时限/Token 触发内核硬拦截</text>
+    <text x="1024" y="782" class="font-sans item-text">• 父节点调用 cancel(handle) 沿运行树向下级联终止</text>
+    <text x="1024" y="802" class="font-sans item-text">• 终止瞬间自动回收所有未消耗配额至父节点余额池</text>
+    <text x="1024" y="822" class="font-sans item-text">• 策略与机制彻底隔离，外部插件代码无法绕过上限</text>
+    <rect x="1024" y="834" width="340" height="18" rx="4" fill="#FEF2F2" />
+    <text x="1194" y="847" text-anchor="middle" class="font-mono badge-text" fill="#B91C1C">彻底杜绝多 Agent 循环对话成本失控</text>
+  </g>
+
+  
+  <g id="zone-3-lifecycle">
+    <rect x="36" y="908" width="1368" height="224" rx="12" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.5" />
+    <text x="60" y="934" class="font-sans tier-label" fill="#047857">ZONE 3 · Rust 微内核预算生命周期四阶段闭环 (Kernel Budget Lifecycle)</text>
+
+    
+    <rect x="60" y="952" width="300" height="160" rx="10" fill="#FFFFFF" stroke="#34D399" stroke-width="1.5" />
+    <rect x="76" y="966" width="28" height="28" rx="6" fill="#D1FAE5" />
+    <text x="90" y="985" text-anchor="middle" class="font-mono card-title" fill="#059669">01</text>
+    <text x="114" y="984" class="font-sans card-title">预算切片授予 (Grant)</text>
+    <text x="76" y="1012" class="font-sans item-text">• 父节点发起 delegate 时显式声明子配额</text>
+    <text x="76" y="1032" class="font-sans item-text">• 内核校验子配额 ≤ 父节点当前可用余额</text>
+    <text x="76" y="1052" class="font-sans item-text">• 原子扣减父可用额并递增 Depth 深度计数</text>
+    <rect x="76" y="1072" width="268" height="24" rx="5" fill="#F0FDF4" stroke="#A7F3D0" stroke-width="1" />
+    <text x="210" y="1088" text-anchor="middle" class="font-mono badge-text" fill="#047857">Parent.avail -= Sub.quota</text>
+
+    
+    <rect x="400" y="952" width="300" height="160" rx="10" fill="#FFFFFF" stroke="#34D399" stroke-width="1.5" />
+    <rect x="416" y="966" width="28" height="28" rx="6" fill="#D1FAE5" />
+    <text x="430" y="985" text-anchor="middle" class="font-mono card-title" fill="#059669">02</text>
+    <text x="454" y="984" class="font-sans card-title">树形实时记账 (Accounting)</text>
+    <text x="416" y="1012" class="font-sans item-text">• 子节点每次推理/工具调用经由 Rust 内核</text>
+    <text x="416" y="1032" class="font-sans item-text">• 同步扣减子配额与根运行树共享总账本</text>
+    <text x="416" y="1052" class="font-sans item-text">• 任一维度触顶立即抛出 BudgetExceeded</text>
+    <rect x="416" y="1072" width="268" height="24" rx="5" fill="#F0FDF4" stroke="#A7F3D0" stroke-width="1" />
+    <text x="550" y="1088" text-anchor="middle" class="font-mono badge-text" fill="#047857">RootTree.used += Step.cost</text>
+
+    
+    <rect x="740" y="952" width="300" height="160" rx="10" fill="#FFFFFF" stroke="#34D399" stroke-width="1.5" />
+    <rect x="756" y="966" width="28" height="28" rx="6" fill="#D1FAE5" />
+    <text x="770" y="985" text-anchor="middle" class="font-mono card-title" fill="#059669">03</text>
+    <text x="794" y="984" class="font-sans card-title">协同与状态落盘 (Sync)</text>
+    <text x="756" y="1012" class="font-sans item-text">• 共享发现写入团队黑板，通知投递收件箱</text>
+    <text x="756" y="1032" class="font-sans item-text">• 关键状态与预算快照写入每步 Checkpoint</text>
+    <text x="756" y="1052" class="font-sans item-text">• 支持整棵运行树挂起审批与断点无缝恢复</text>
+    <rect x="756" y="1072" width="268" height="24" rx="5" fill="#F0FDF4" stroke="#A7F3D0" stroke-width="1" />
+    <text x="890" y="1088" text-anchor="middle" class="font-mono badge-text" fill="#047857">Checkpoint(tree_state, ledger)</text>
+
+    
+    <rect x="1080" y="952" width="300" height="160" rx="10" fill="#FFFFFF" stroke="#34D399" stroke-width="1.5" />
+    <rect x="1096" y="966" width="28" height="28" rx="6" fill="#D1FAE5" />
+    <text x="1110" y="985" text-anchor="middle" class="font-mono card-title" fill="#059669">04</text>
+    <text x="1134" y="984" class="font-sans card-title">余量自动回收 (Reclaim)</text>
+    <text x="1096" y="1012" class="font-sans item-text">• 子任务完成、异常失败或被 Handle 取消</text>
+    <text x="1096" y="1032" class="font-sans item-text">• 内核自动结算未使用配额并回吐父节点</text>
+    <text x="1096" y="1052" class="font-sans item-text">• 释放父节点复用余额以调度后续补救分支</text>
+    <rect x="1096" y="1072" width="268" height="24" rx="5" fill="#F0FDF4" stroke="#A7F3D0" stroke-width="1" />
+    <text x="1230" y="1088" text-anchor="middle" class="font-mono badge-text" fill="#047857">Parent.avail += Sub.unused</text>
+  </g>
+
+  
+  <g id="connectors">
+    
+    <line x1="415" y1="252" x2="415" y2="308" stroke="#2563EB" stroke-width="2" marker-end="url(#arrow-blue)" />
+    <rect x="347" y="270" width="136" height="22" rx="5" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+    <text x="415" y="285" text-anchor="middle" class="font-sans edge-label" fill="#1D4ED8">初始化总预算与句柄</text>
+
+    <line x1="581" y1="312" x2="581" y2="256" stroke="#059669" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-emerald)" />
+    <rect x="513" y="270" width="136" height="22" rx="5" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1" />
+    <text x="581" y="285" text-anchor="middle" class="font-sans edge-label" fill="#047857">全树实时消耗记账</text>
+
+    
+    <line x1="200" y1="442" x2="200" y2="532" stroke="#2563EB" stroke-width="2" marker-end="url(#arrow-blue)" />
+    <rect x="116" y="477" width="168" height="22" rx="5" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+    <text x="200" y="492" text-anchor="middle" class="font-sans edge-label" fill="#1D4ED8">1a. 同步授予 15步/$0.60</text>
+
+    <line x1="380" y1="536" x2="380" y2="446" stroke="#059669" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-emerald)" />
+    <rect x="298" y="477" width="164" height="22" rx="5" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1" />
+    <text x="380" y="492" text-anchor="middle" class="font-sans edge-label" fill="#047857">1b. 回收余量 +6步/$0.28</text>
+
+    
+    <line x1="616" y1="442" x2="616" y2="532" stroke="#2563EB" stroke-width="2" marker-end="url(#arrow-blue)" />
+    <rect x="532" y="477" width="168" height="22" rx="5" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+    <text x="616" y="492" text-anchor="middle" class="font-sans edge-label" fill="#1D4ED8">2a. 异步授予 20步/$0.80</text>
+
+    <line x1="796" y1="536" x2="796" y2="446" stroke="#059669" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-emerald)" />
+    <rect x="714" y="477" width="164" height="22" rx="5" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1" />
+    <text x="796" y="492" text-anchor="middle" class="font-sans edge-label" fill="#047857">2b. 回收余量 +5步/$0.15</text>
+
+    
+    <line x1="616" y1="704" x2="616" y2="764" stroke="#2563EB" stroke-width="2" marker-end="url(#arrow-blue)" />
+    <rect x="536" y="724" width="160" height="22" rx="5" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+    <text x="616" y="739" text-anchor="middle" class="font-sans edge-label" fill="#1D4ED8">3a. 二级授予 8步/$0.30</text>
+
+    <line x1="796" y1="768" x2="796" y2="708" stroke="#059669" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-emerald)" />
+    <rect x="716" y="724" width="160" height="22" rx="5" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1" />
+    <text x="796" y="739" text-anchor="middle" class="font-sans edge-label" fill="#047857">3b. 终止/完成回吐余量</text>
+
+    
+    <line x1="940" y1="382" x2="1004" y2="382" stroke="#D97706" stroke-width="2" marker-start="url(#arrow-amber)" marker-end="url(#arrow-amber)" />
+
+    
+    <line x1="360" y1="1032" x2="396" y2="1032" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)" />
+    <line x1="700" y1="1032" x2="736" y2="1032" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)" />
+    <line x1="1040" y1="1032" x2="1076" y2="1032" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)" />
+  </g>
+</svg>

@@ -46,6 +46,7 @@ class Envelope:
     payload: Any = None
     error: Optional[ErrorBody] = None
     deadline_ms: Optional[int] = None
+    seq: Optional[int] = None
     v: int = VERSION
 
     def to_dict(self) -> Dict[str, Any]:
@@ -62,6 +63,8 @@ class Envelope:
             d["error"] = self.error.to_dict()
         if self.deadline_ms is not None:
             d["deadline_ms"] = self.deadline_ms
+        if self.seq is not None:
+            d["seq"] = self.seq
         return d
 
     @staticmethod
@@ -76,6 +79,7 @@ class Envelope:
             payload=d.get("payload"),
             error=ErrorBody(err["code"], err["message"]) if err else None,
             deadline_ms=d.get("deadline_ms"),
+            seq=d.get("seq"),
             v=d.get("v", VERSION),
         )
 

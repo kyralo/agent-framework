@@ -1,10 +1,10 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::Mutex;
 use std::thread;
 
-use crate::contracts::events::Handler;
+use crate::contracts::events::{Handler, SeqHandler};
 use crate::contracts::{Event, EventSource};
 
 /// 历史日志上限：超出丢弃最旧的事件（`since` 在环绕后只返回仍在日志里的部分）。
@@ -26,7 +26,7 @@ struct Logged {
 pub struct EventBus {
     log: Mutex<VecDeque<Logged>>,
     next_seq: AtomicU64,
-    subscribers: Mutex<Vec<SyncSender<Event>>>,
+    subscribers: Mutex<Vec<SyncSender<(u64, Event)>>>,
     dropped: AtomicU64,
     /// 发布计数(供 Prometheus 共享实例拉取)。
     pub published: AtomicU64,
@@ -49,7 +49,7 @@ impl EventBus {
         if let Ok(mut subs) = self.subscribers.lock() {
             let mut dead = vec![];
             for (i, tx) in subs.iter().enumerate() {
-                match tx.try_send(event.clone()) {
+                match tx.try_send((seq, event.clone())) {
                     Ok(()) => {}
                     Err(TrySendError::Full(_)) => {
                         let n = self.dropped.fetch_add(1, Ordering::SeqCst) + 1;
@@ -116,15 +116,19 @@ impl EventBus {
 
 impl EventSource for EventBus {
     fn subscribe(&self, handler: Handler) {
-        let (tx, rx): (SyncSender<Event>, Receiver<Event>) = sync_channel(SUBSCRIBER_QUEUE);
+        self.subscribe_seq(Box::new(move |event, _| handler(event)));
+    }
+
+    fn subscribe_seq(&self, handler: SeqHandler) {
+        let (tx, rx) = sync_channel::<(u64, Event)>(SUBSCRIBER_QUEUE);
         if let Ok(mut subs) = self.subscribers.lock() {
             subs.push(tx);
         }
         thread::Builder::new()
             .name("agentkit-event-subscriber".to_string())
             .spawn(move || {
-                while let Ok(event) = rx.recv() {
-                    handler(&event);
+                while let Ok((seq, event)) = rx.recv() {
+                    handler(&event, seq);
                 }
             })
             .ok();

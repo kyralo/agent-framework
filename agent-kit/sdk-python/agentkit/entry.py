@@ -74,57 +74,127 @@ class RunResult:
 class ControlClient:
     """控制连接：应用入口经它向基座下发任务。
 
-    与 Rust/TS 控制面一致：读循环按请求 id 分发响应，写端加锁——同一连接上
-    可并发 ``run()``，``cancel(run_id)`` 也可以在 run 等待结果期间送达。
-    这条连接断开，基座会认为入口已不在并退出。
+    读循环按请求 id 分发响应，写端加锁——同一连接上可并发 ``run()``，
+    ``cancel(run_id)`` 也可以在 run 等待结果期间送达。
+
+    断线恢复：hello 带稳定 ``session_id``，连接失败/断开后按指数退避重连，
+    并用**原请求 id + 原 payload** 重放。内核的请求幂等表保证不会重复启动 run；
+    重连后的重放会取回原运行结果（运行中则等待）。旧基座不识别 session_id 时
+    行为不变：断开即失败，由调用方决定是否重试。
     """
 
-    def __init__(self, sock):
-        self._sock = sock
+    def __init__(self, host: str, port: int, token: Optional[str], tls: bool,
+                 tls_insecure: bool, session_id: str):
+        self._host = host
+        self._port = port
+        self._token = token
+        self._tls = tls
+        self._tls_insecure = tls_insecure
+        self._session_id = session_id
+        self._sock = None
+        self._generation = 0
         self._seq = 0
+        self._seq_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._pending_lock = threading.Lock()
+        self._conn_lock = threading.RLock()
         # id -> (唤醒事件, 结果槽)；结果槽由读线程填 response 或 error。
         self._pending: Dict[str, Tuple[threading.Event, Dict[str, Any]]] = {}
-        self._reader = threading.Thread(target=self._read_loop, daemon=True,
-                                        name="agentkit-control")
-        self._reader.start()
+        self._closing = False
+        self._server_info: Dict[str, Any] = {}
+        self._resumable = False
+        self._ensure_connected()
 
     @staticmethod
     def connect(host: str, port: int, token: Optional[str], tls: bool = False,
                 tls_insecure: bool = False) -> "ControlClient":
-        # tls=True 时用语言原生 TLS 包裹（自签名证书可开 tls_insecure）
+        session_id = "s-" + secrets.token_hex(8)
+        return ControlClient(host, port, token, tls, tls_insecure, session_id)
+
+    # -- 连接管理 ---------------------------------------------------------
+
+    def _open_socket(self):
+        """建立一条新连接并完成 control 握手；返回 socket。"""
         import socket as _socket
-        sock = _socket.create_connection((host, port), timeout=3.0)
-        sock.settimeout(None)
+        sock = _socket.create_connection((self._host, self._port), timeout=3.0)
+        # 握手阶段用短超时：重连到“还在 listen 但已无人 accept”的端口时不能永久阻塞。
+        sock.settimeout(5.0)
         sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
-        if tls:
+        if self._tls:
             import ssl as _ssl
             ctx = _ssl.create_default_context()
-            if tls_insecure:
+            if self._tls_insecure:
                 ctx.check_hostname = False
                 ctx.verify_mode = _ssl.CERT_NONE
-            sock = ctx.wrap_socket(sock, server_hostname=host)
-        hello = {"protocol": 1, "role": "control", "plugin": "entry"}
-        if token is not None:
-            hello["token"] = token
-        write_frame(sock, Envelope.hello("hello-control", hello))
-        ack = read_frame(sock)
-        if ack is None or ack.kind is not Kind.HELLO_ACK:
+            sock = ctx.wrap_socket(sock, server_hostname=self._host)
+        hello = {"protocol": 1, "role": "control", "plugin": "entry",
+                 "session_id": self._session_id}
+        if self._token is not None:
+            hello["token"] = self._token
+        try:
+            write_frame(sock, Envelope.hello("hello-control", hello))
+            ack = read_frame(sock)
+        except Exception:
             sock.close()
-            raise ConnectionError("control handshake failed: expected hello_ack")
-        err = (ack.payload or {}).get("error")
+            raise
+        if ack is None:
+            sock.close()
+            raise ConnectionError("control handshake failed: connection closed")
+        if ack.kind is not Kind.HELLO_ACK:
+            sock.close()
+            raise AgentException("handshake_failed", "expected hello_ack")
+        payload = ack.payload or {}
+        if self._closing:
+            sock.close()
+            raise ConnectionError("control connection closed")
+        err = payload.get("error")
         if err:
             sock.close()
-            raise ConnectionError("base refused control connection: %s" % err)
-        return ControlClient(sock)
+            raise AgentException("handshake_failed", "base refused control connection: %s" % err)
+        sock.settimeout(None)  # 长连接：等待响应/事件不设 socket 级超时
+        self._server_info = payload.get("server") or {}
+        self._resumable = bool(payload.get("resumable"))
+        return sock
 
-    def _read_loop(self) -> None:
+    def _connect_locked(self) -> None:
+        """调用方持有 _conn_lock。"""
+        sock = self._open_socket()
+        self._generation += 1
+        generation = self._generation
+        old = self._sock
+        self._sock = sock
+        if old is not None:
+            try:
+                import socket as _socket
+                old.shutdown(_socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                old.close()
+            except OSError:
+                pass
+        threading.Thread(target=self._read_loop, args=(sock, generation), daemon=True,
+                         name="agentkit-control").start()
+
+    def _ensure_connected(self, failed_generation: Optional[int] = None) -> int:
+        """确保有一条可用连接。failed_generation 与当前代次不同说明别的线程已重连。"""
+        with self._conn_lock:
+            if self._closing:
+                raise ConnectionError("control connection closed")
+            if self._sock is not None and (
+                failed_generation is None or self._generation != failed_generation
+            ):
+                return self._generation
+            self._connect_locked()
+            return self._generation
+
+    def _read_loop(self, sock, generation: int) -> None:
         try:
             while True:
-                env = read_frame(self._sock)
+                env = read_frame(sock)
                 if env is None:
-                    self._fail_pending(ConnectionError("base closed the control connection"))
+                    self._fail_pending_if_current(
+                        generation, ConnectionError("base closed the control connection"))
                     return
                 if env.kind is not Kind.RESPONSE:
                     continue  # 事件帧：run 响应 payload 里已带完整事件集
@@ -135,7 +205,19 @@ class ControlClient:
                     slot["response"] = env
                     event.set()
         except Exception as e:  # noqa: BLE001 - 读线程必须唤醒所有等待者
-            self._fail_pending(e if isinstance(e, ConnectionError) else ConnectionError(str(e)))
+            self._fail_pending_if_current(
+                generation, e if isinstance(e, ConnectionError) else ConnectionError(str(e)))
+        finally:
+            # 只清自己这一代的 socket；新连接已替换时不能误清。
+            with self._conn_lock:
+                if self._generation == generation and self._sock is sock:
+                    self._sock = None
+
+    def _fail_pending_if_current(self, generation: int, err: Exception) -> None:
+        # 旧连接的读线程晚于新连接失败时，不能清掉新连接上的等待者。
+        if generation != self._generation:
+            return
+        self._fail_pending(err)
 
     def _fail_pending(self, err: Exception) -> None:
         with self._pending_lock:
@@ -145,28 +227,79 @@ class ControlClient:
             slot["error"] = err
             event.set()
 
+    # -- 请求 -------------------------------------------------------------
+
     def _call(self, method: str, payload: Dict[str, Any]) -> Envelope:
-        event = threading.Event()
-        slot: Dict[str, Any] = {}
-        with self._write_lock:
+        with self._seq_lock:
             self._seq += 1
-            req = Envelope(id="r%d" % self._seq, kind=Kind.REQUEST, slot="agent",
+            req_id = "r%d" % self._seq
+        return self._call_with_id(req_id, method, payload)
+
+    def _call_with_id(self, req_id: str, method: str, payload: Dict[str, Any]) -> Envelope:
+        attempts = 10
+        last: Optional[Exception] = None
+        for attempt in range(attempts):
+            if self._closing:
+                raise ConnectionError("control connection closed")
+            try:
+                generation = self._ensure_connected()
+            except AgentException:
+                raise
+            except OSError as e:
+                last = e
+                if attempt + 1 < attempts and self._resumable:
+                    time.sleep(min(0.1 * (2 ** attempt), 5.0))
+                    continue
+                raise
+            event = threading.Event()
+            slot: Dict[str, Any] = {}
+            req = Envelope(id=req_id, kind=Kind.REQUEST, slot="agent",
                            method=method, payload=payload)
             with self._pending_lock:
-                self._pending[req.id] = (event, slot)
+                self._pending[req_id] = (event, slot)
             try:
-                write_frame(self._sock, req)
-            except OSError:
+                with self._write_lock:
+                    write_frame(self._sock, req)
+            except OSError as e:
                 with self._pending_lock:
-                    self._pending.pop(req.id, None)
+                    self._pending.pop(req_id, None)
+                last = e
+                if attempt + 1 < attempts and self._resumable:
+                    try:
+                        self._ensure_connected(generation)
+                    except OSError:
+                        pass  # 下一轮循环还会再试
+                    time.sleep(min(0.1 * (2 ** attempt), 5.0))
+                    continue
                 raise
-        event.wait()
-        if "error" in slot:
-            raise slot["error"]
-        resp = slot["response"]
-        if resp.error is not None:
-            raise AgentException(resp.error.code, resp.error.message)
-        return resp
+            event.wait()
+            err = slot.get("error")
+            if err is not None:
+                last = err if isinstance(err, Exception) else ConnectionError(str(err))
+                # 连接类错误：重连后原样重放同一个请求 id（内核幂等）。
+                if isinstance(last, OSError) and attempt + 1 < attempts and self._resumable:
+                    try:
+                        self._ensure_connected(generation)
+                    except OSError:
+                        pass
+                    time.sleep(min(0.1 * (2 ** attempt), 5.0))
+                    continue
+                raise last
+            resp = slot["response"]
+            if resp.error is not None:
+                raise AgentException(resp.error.code, resp.error.message)
+            return resp
+        raise ConnectionError("control call failed after retries: %s" % last)
+
+    def server_info(self) -> Dict[str, Any]:
+        """hello_ack 的 server 块（version/protocol/features）；旧基座为空。"""
+        return dict(self._server_info)
+
+    def resumable(self) -> bool:
+        return self._resumable
+
+    def session_id(self) -> str:
+        return self._session_id
 
     def run(self, input_text: str, profile: Optional[str] = None,
             session_id: Optional[str] = None, roles: Optional[List[str]] = None,
@@ -210,15 +343,20 @@ class ControlClient:
     def close(self) -> None:
         # shutdown 先于 close：读线程可能正阻塞在 recv，单纯 close 不会唤醒它
         # （Linux 上已关闭 fd 的阻塞读仍可能等到数据/超时）。
-        try:
-            import socket as _socket
-            self._sock.shutdown(_socket.SHUT_RDWR)
-        except OSError:
-            pass
-        try:
-            self._sock.close()
-        except OSError:
-            pass
+        self._closing = True
+        with self._conn_lock:
+            sock = self._sock
+            self._sock = None
+        if sock is not None:
+            try:
+                import socket as _socket
+                sock.shutdown(_socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
         self._fail_pending(ConnectionError("control connection closed"))
 
 

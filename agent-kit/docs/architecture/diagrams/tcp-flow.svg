@@ -1,0 +1,280 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1412" width="1440" height="1412">
+  <defs>
+    <style>
+      .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+      .font-mono { font-family: "JetBrains Mono", "Fira Code", "SFMono-Regular", Consolas, monospace; }
+      .title-main { font-size: 21px; font-weight: 700; fill: #0F172A; }
+      .title-sub { font-size: 12.5px; font-weight: 400; fill: #475569; }
+      .phase-label { font-size: 12.5px; font-weight: 700; letter-spacing: 0.3px; }
+      .actor-title { font-size: 13.5px; font-weight: 700; fill: #0F172A; }
+      .actor-sub { font-size: 11px; font-weight: 500; fill: #475569; }
+      .msg-text { font-size: 11px; font-weight: 600; }
+      .note-text { font-size: 11px; font-weight: 500; fill: #334155; }
+      .legend-text { font-size: 11px; font-weight: 600; }
+    </style>
+
+    
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2563EB" />
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#D97706" />
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669" />
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569" />
+    </marker>
+  </defs>
+
+  
+  <rect x="0" y="0" width="1440" height="1412" fill="#F8FAFC" />
+
+  
+  <g id="header">
+    
+    <rect x="32" y="22" width="44" height="44" rx="10" fill="#0F172A" />
+    <path d="M 44 37 L 64 37 M 59 32 L 64 37 L 59 42" fill="none" stroke="#38BDF8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M 64 51 L 44 51 M 49 46 L 44 51 L 49 56" fill="none" stroke="#FBBF24" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+
+    <text x="88" y="41" class="font-sans title-main">kyralo/agent-framework (agent-kit) 双通道 TCP 与审批挂起/恢复时序图</text>
+    <text x="88" y="62" class="font-sans title-sub">进程隔离双连接模型 · Control TCP 控制流 · Callback TCP 槽位回调流 · Checkpoint 断点续跑</text>
+
+    
+    <rect x="816" y="22" width="592" height="44" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5" />
+
+    <line x1="832" y1="44" x2="862" y2="44" stroke="#2563EB" stroke-width="2" marker-end="url(#arrow-blue)" />
+    <text x="869" y="48" class="font-sans legend-text" fill="#1E40AF">CH-1 控制连接</text>
+
+    <line x1="964" y1="44" x2="994" y2="44" stroke="#D97706" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-amber)" />
+    <text x="1001" y="48" class="font-sans legend-text" fill="#92400E">CH-2 插件回调</text>
+
+    <line x1="1096" y1="44" x2="1126" y2="44" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)" />
+    <text x="1133" y="48" class="font-sans legend-text" fill="#065F46">检查点 / 事件</text>
+
+    <line x1="1228" y1="44" x2="1258" y2="44" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)" />
+    <text x="1265" y="48" class="font-sans legend-text" fill="#334155">用户交互 / 审批</text>
+  </g>
+
+  
+  <g id="phase-bands">
+    
+    <rect x="32" y="184" width="1376" height="150" rx="10" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1.5" />
+    <text x="48" y="205" class="font-sans phase-label" fill="#334155">PHASE 1 · 子进程拉起、Manifest 静态校验与双通道 TCP 建连</text>
+
+    
+    <rect x="32" y="350" width="1376" height="368" rx="10" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.5" />
+    <text x="48" y="371" class="font-sans phase-label" fill="#1D4ED8">PHASE 2 · 任务执行循环、LLM 推理流式分片与高危命令拦截</text>
+
+    
+    <rect x="32" y="734" width="1376" height="202" rx="10" fill="#FFFBEB" stroke="#FDE68A" stroke-width="1.5" />
+    <text x="48" y="755" class="font-sans phase-label" fill="#B45309">PHASE 3 · 检查点持久化、签发 Resume Token 与运行树挂起 (Suspend)</text>
+
+    
+    <rect x="32" y="952" width="1376" height="376" rx="10" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1.5" />
+    <text x="48" y="973" class="font-sans phase-label" fill="#047857">PHASE 4 · 人工审批确认、携带 Resume Token 断点恢复与工具闭环</text>
+  </g>
+
+  
+  <g id="lifelines">
+    
+    <line x1="156" y1="166" x2="156" y2="1340" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="5,4" />
+    <line x1="438" y1="166" x2="438" y2="1340" stroke="#60A5FA" stroke-width="1.5" stroke-dasharray="5,4" />
+    <line x1="720" y1="166" x2="720" y2="1340" stroke="#34D399" stroke-width="1.5" stroke-dasharray="5,4" />
+    <line x1="1002" y1="166" x2="1002" y2="1340" stroke="#FBBF24" stroke-width="1.5" stroke-dasharray="5,4" />
+    <line x1="1284" y1="166" x2="1284" y2="1340" stroke="#818CF8" stroke-width="1.5" stroke-dasharray="5,4" />
+
+    
+    <rect x="48" y="96" width="216" height="70" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.8" />
+    <rect x="62" y="113" width="34" height="34" rx="7" fill="#F1F5F9" />
+    <circle cx="79" cy="125" r="5" fill="none" stroke="#475569" stroke-width="1.8" />
+    <path d="M 70 139 C 70 134 88 134 88 139" fill="none" stroke="#475569" stroke-width="1.8" stroke-linecap="round" />
+    <text x="106" y="127" class="font-sans actor-title">运维终端 / 审批人</text>
+    <text x="106" y="145" class="font-mono actor-sub">Operator &amp; Approver</text>
+
+    
+    <rect x="330" y="96" width="216" height="70" rx="10" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.8" />
+    <rect x="344" y="113" width="34" height="34" rx="7" fill="#DBEAFE" />
+    <path d="M 361 120 L 371 125 L 361 130 L 351 125 Z M 351 131 L 361 136 L 371 131" fill="none" stroke="#2563EB" stroke-width="1.8" stroke-linejoin="round" />
+    <text x="388" y="127" class="font-sans actor-title">SDK 入口进程</text>
+    <text x="388" y="145" class="font-mono actor-sub">ops-agent (Py/Java/TS)</text>
+
+    
+    <rect x="612" y="96" width="216" height="70" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="2" />
+    <rect x="626" y="113" width="34" height="34" rx="7" fill="#D1FAE5" />
+    <circle cx="643" cy="130" r="8" fill="none" stroke="#059669" stroke-width="2" />
+    <circle cx="643" cy="130" r="2.5" fill="#059669" />
+    <text x="670" y="127" class="font-sans actor-title">Rust 微内核基座</text>
+    <text x="670" y="145" class="font-mono actor-sub">agent-kit serve (Core)</text>
+
+    
+    <rect x="894" y="96" width="216" height="70" rx="10" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.8" />
+    <rect x="908" y="113" width="34" height="34" rx="7" fill="#FEF3C7" />
+    <rect x="918" y="123" width="14" height="14" rx="3" fill="none" stroke="#D97706" stroke-width="1.8" />
+    <line x1="925" y1="119" x2="925" y2="123" stroke="#D97706" stroke-width="1.8" />
+    <line x1="925" y1="137" x2="925" y2="141" stroke="#D97706" stroke-width="1.8" />
+    <text x="952" y="127" class="font-sans actor-title">进程外插件槽位</text>
+    <text x="952" y="145" class="font-mono actor-sub">llm · permission · tools</text>
+
+    
+    <rect x="1176" y="96" width="216" height="70" rx="10" fill="#FFFFFF" stroke="#6366F1" stroke-width="1.8" />
+    <rect x="1190" y="113" width="34" height="34" rx="7" fill="#EEF2FF" />
+    <ellipse cx="1207" cy="123" rx="8" ry="3.5" fill="none" stroke="#4F46E5" stroke-width="1.8" />
+    <path d="M 1199 123 L 1199 136 C 1199 138 1215 138 1215 136 L 1215 123" fill="none" stroke="#4F46E5" stroke-width="1.8" />
+    <text x="1234" y="127" class="font-sans actor-title">检查点与事件存储</text>
+    <text x="1234" y="145" class="font-mono actor-sub">SQLite/File · 15 Events</text>
+  </g>
+
+  
+  <g id="activations">
+    
+    <rect x="432" y="222" width="12" height="96" rx="3" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.2" />
+    <rect x="432" y="392" width="12" height="480" rx="3" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.2" />
+    <rect x="432" y="994" width="12" height="312" rx="3" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.2" />
+
+    
+    <rect x="714" y="226" width="12" height="92" rx="3" fill="#D1FAE5" stroke="#059669" stroke-width="1.2" />
+    <rect x="714" y="436" width="12" height="392" rx="3" fill="#D1FAE5" stroke="#059669" stroke-width="1.2" />
+    
+    <rect x="714" y="828" width="12" height="210" rx="3" fill="#FEF3C7" stroke="#D97706" stroke-width="1.2" stroke-dasharray="3,2" />
+    <rect x="714" y="1038" width="12" height="224" rx="3" fill="#D1FAE5" stroke="#059669" stroke-width="1.2" />
+
+    
+    <rect x="996" y="524" width="12" height="48" rx="3" fill="#FEF3C7" stroke="#D97706" stroke-width="1.2" />
+    <rect x="996" y="656" width="12" height="48" rx="3" fill="#FEF3C7" stroke="#D97706" stroke-width="1.2" />
+    <rect x="996" y="1126" width="12" height="48" rx="3" fill="#FEF3C7" stroke="#D97706" stroke-width="1.2" />
+  </g>
+
+  
+  <g id="messages">
+    
+    
+    <line x1="444" y1="226" x2="710" y2="226" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)" />
+    <rect x="454" y="207" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1" />
+    <text x="579" y="221" text-anchor="middle" class="font-sans msg-text" fill="#334155">1. spawn agent-kit serve (stdin绑定+校验)</text>
+
+    
+    <line x1="448" y1="270" x2="710" y2="270" stroke="#2563EB" stroke-width="2" marker-start="url(#arrow-blue)" marker-end="url(#arrow-blue)" />
+    <rect x="454" y="251" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+    <text x="579" y="265" text-anchor="middle" class="font-sans msg-text" fill="#1D4ED8">2. [CH-1] 建立 Control TCP 控制连接</text>
+
+    
+    <line x1="998" y1="314" x2="730" y2="314" stroke="#D97706" stroke-width="2" stroke-dasharray="5,3" marker-start="url(#arrow-amber)" marker-end="url(#arrow-amber)" />
+    <rect x="736" y="295" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1" />
+    <text x="861" y="309" text-anchor="middle" class="font-sans msg-text" fill="#B45309">3. [CH-2] 注册 Callback TCP 多路复用连接</text>
+
+    
+    
+    <line x1="156" y1="392" x2="428" y2="392" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)" />
+    <rect x="172" y="373" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1" />
+    <text x="297" y="387" text-anchor="middle" class="font-sans msg-text" fill="#334155">4. 提交运维工单 (清理生产临时目录)</text>
+
+    
+    <line x1="444" y1="436" x2="710" y2="436" stroke="#2563EB" stroke-width="2" marker-end="url(#arrow-blue)" />
+    <rect x="454" y="417" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+    <text x="579" y="431" text-anchor="middle" class="font-mono msg-text" fill="#1D4ED8">5. [CH-1] agent.run(task, budget_tree)</text>
+
+    
+    <line x1="726" y1="480" x2="1280" y2="480" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)" />
+    <rect x="1018" y="461" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1" />
+    <text x="1143" y="475" text-anchor="middle" class="font-sans msg-text" fill="#047857">6. 落盘 Checkpoint #0 + RunStarted</text>
+
+    
+    <line x1="726" y1="524" x2="992" y2="524" stroke="#D97706" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-amber)" />
+    <rect x="736" y="505" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1" />
+    <text x="861" y="519" text-anchor="middle" class="font-mono msg-text" fill="#B45309">7. [CH-2] 回调 llm: chat_stream()</text>
+
+    
+    <line x1="996" y1="568" x2="730" y2="568" stroke="#D97706" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-amber)" />
+    <rect x="736" y="549" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1" />
+    <text x="861" y="563" text-anchor="middle" class="font-mono msg-text" fill="#B45309">8. [CH-2] 流式返回 tool_call(rm -rf)</text>
+
+    
+    <line x1="714" y1="612" x2="448" y2="612" stroke="#2563EB" stroke-width="2" marker-end="url(#arrow-blue)" />
+    <rect x="454" y="593" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+    <text x="579" y="607" text-anchor="middle" class="font-sans msg-text" fill="#1D4ED8">9. [CH-1] 增量推送 Delta 思维链分片</text>
+
+    
+    <line x1="726" y1="656" x2="992" y2="656" stroke="#D97706" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-amber)" />
+    <rect x="736" y="637" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1" />
+    <text x="861" y="651" text-anchor="middle" class="font-mono msg-text" fill="#B45309">10. [CH-2] 回调 permission 槽位校验</text>
+
+    
+    <line x1="996" y1="700" x2="730" y2="700" stroke="#D97706" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-amber)" />
+    <rect x="736" y="681" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1" />
+    <text x="861" y="695" text-anchor="middle" class="font-mono msg-text" fill="#B45309">11. [CH-2] 返回 RequireApproval 拦截</text>
+
+    
+    
+    <line x1="726" y1="782" x2="1280" y2="782" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)" />
+    <rect x="1018" y="763" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1" />
+    <text x="1143" y="777" text-anchor="middle" class="font-sans msg-text" fill="#047857">12. 落盘 Checkpoint #1 + RunSuspended</text>
+
+    
+    <line x1="714" y1="828" x2="448" y2="828" stroke="#2563EB" stroke-width="2" marker-end="url(#arrow-blue)" />
+    <rect x="454" y="809" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+    <text x="579" y="823" text-anchor="middle" class="font-mono msg-text" fill="#1D4ED8">13. [CH-1] Suspended(resume_token)</text>
+
+    
+    <line x1="432" y1="872" x2="160" y2="872" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)" />
+    <rect x="172" y="853" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1" />
+    <text x="297" y="867" text-anchor="middle" class="font-sans msg-text" fill="#334155">14. 推送高危命令审批单 (冻结运行树)</text>
+
+    
+    <rect x="554" y="892" width="332" height="32" rx="6" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.2" />
+    <text x="720" y="912" text-anchor="middle" class="font-sans note-text" fill="#92400E">内核进入挂起态：释放计算等待，预算树计数冻结，支持断线后凭 Token 恢复</text>
+
+    
+    
+    <line x1="156" y1="994" x2="428" y2="994" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)" />
+    <rect x="172" y="975" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1" />
+    <text x="297" y="989" text-anchor="middle" class="font-sans msg-text" fill="#334155">15. 审批人确认批准 (Approve + 身份签注)</text>
+
+    
+    <line x1="444" y1="1038" x2="710" y2="1038" stroke="#2563EB" stroke-width="2" marker-end="url(#arrow-blue)" />
+    <rect x="454" y="1019" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+    <text x="579" y="1033" text-anchor="middle" class="font-mono msg-text" fill="#1D4ED8">16. [CH-1] agent.resume(resume_token)</text>
+
+    
+    <line x1="1284" y1="1082" x2="730" y2="1082" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)" />
+    <rect x="1018" y="1063" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1" />
+    <text x="1143" y="1077" text-anchor="middle" class="font-sans msg-text" fill="#047857">17. 恢复 Checkpoint #1 &amp; 校验剩余预算</text>
+
+    
+    <line x1="726" y1="1126" x2="992" y2="1126" stroke="#D97706" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-amber)" />
+    <rect x="736" y="1107" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1" />
+    <text x="861" y="1121" text-anchor="middle" class="font-mono msg-text" fill="#B45309">18. [CH-2] 回调 tools: execute(rm -rf)</text>
+
+    
+    <line x1="996" y1="1170" x2="730" y2="1170" stroke="#D97706" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-amber)" />
+    <rect x="736" y="1151" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1" />
+    <text x="861" y="1165" text-anchor="middle" class="font-sans msg-text" fill="#B45309">19. [CH-2] 返回执行结果 &amp; 扣减预算树</text>
+
+    
+    <line x1="726" y1="1214" x2="1280" y2="1214" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)" />
+    <rect x="1018" y="1195" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1" />
+    <text x="1143" y="1209" text-anchor="middle" class="font-sans msg-text" fill="#047857">20. 落盘 Checkpoint #2 · 审计 · 评测门</text>
+
+    
+    <line x1="714" y1="1258" x2="448" y2="1258" stroke="#2563EB" stroke-width="2" marker-end="url(#arrow-blue)" />
+    <rect x="454" y="1239" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+    <text x="579" y="1253" text-anchor="middle" class="font-mono msg-text" fill="#1D4ED8">21. [CH-1] RunCompleted(result, usage)</text>
+
+    
+    <line x1="432" y1="1302" x2="160" y2="1302" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)" />
+    <rect x="172" y="1283" width="250" height="20" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1" />
+    <text x="297" y="1297" text-anchor="middle" class="font-sans msg-text" fill="#334155">22. 输出最终运维报告与审计摘要</text>
+  </g>
+
+  
+  <g id="footer-notes">
+    <rect x="32" y="1352" width="1376" height="42" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="48" y="1377" class="font-sans note-text" fill="#334155">
+      <tspan font-weight="700" fill="#0F172A">关键运行机制与已知边界：</tspan>
+      ① 启用 TLS 时，因读流不可克隆，CH-1 与 CH-2 并发度自动降级为串行 (max_in_flight = 1)；
+      ② CH-1 控制连接断开或入口 stdin 关闭时，基座自动退出防止孤儿进程；
+      ③ 内置 local 沙箱仅做超时/输出截断，高危命令需依赖 permission 槽位与外部隔离沙箱。
+    </text>
+  </g>
+</svg>

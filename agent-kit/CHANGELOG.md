@@ -7,6 +7,23 @@ All notable changes to agent-kit are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Recoverable control sessions: control `hello` may carry a stable `session_id`;
+  `hello_ack` returns `session_id` / `resumable` / `server { version, protocol,
+  features }`. `agent.run` and `agent.resume` are idempotent by request id +
+  payload hash; completed responses are cached (bounded 256 entries) and the
+  base keeps a configurable grace window (`AGENT_KIT_CONTROL_GRACE_MS`, default
+  30s) so Python/Java/TypeScript SDKs can reconnect with exponential backoff and
+  replay the same request without re-running it. New `agent.attach` returns the
+  cached result and replays events by `last_event_seq`; event frames carry an
+  optional `seq`. Clients without `session_id` keep the legacy
+  disconnect-shuts-down-base behavior.
+- P0 process-level drills and baselines (`scripts/p0/`): `kill9_resume.py`
+  SIGKILLs the base during an approval suspension and resumes from the sqlite
+  checkpoint after restart; `control_blip_15s.py` cuts the control link for 15s
+  through a userspace TCP proxy and verifies reconnect + same-request replay;
+  `p0_baseline.py` measures 64 concurrent runs on one control connection
+  (plaintext/TLS), a 10MiB tool result spilled to a blob reference, and a 1s
+  control disconnect. `run_all.sh` runs all of them.
 - Transport hardening: TLS plugin connections on Unix run through a split I/O
   driver (non-blocking socket + `poll` + rustls read/write halves), enabling
   `max_in_flight > 1` instead of forced serial mode; `ping`/`pong` heartbeat

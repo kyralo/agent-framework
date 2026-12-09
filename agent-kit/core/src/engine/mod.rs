@@ -16,6 +16,7 @@ pub mod blobs;
 pub mod circuit;
 pub mod channels;
 pub mod coding;
+pub mod control;
 pub mod events;
 pub mod exec;
 pub mod experience;

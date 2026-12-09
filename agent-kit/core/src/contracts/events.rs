@@ -71,9 +71,48 @@ pub enum Event {
     RunFailed { run_id: String, reason: String },
 }
 
+impl Event {
+    /// 事件所属运行 id。所有事件都带 `run_id`，UI/日志/重放按它归属。
+    pub fn run_id(&self) -> &str {
+        match self {
+            Event::RunStarted { run_id, .. }
+            | Event::LlmDelta { run_id, .. }
+            | Event::ContextCompressed { run_id, .. }
+            | Event::TodoUpdated { run_id, .. }
+            | Event::ReviewLooped { run_id, .. }
+            | Event::EvalCompleted { run_id, .. }
+            | Event::DelegateStarted { run_id, .. }
+            | Event::LlmUsage { run_id, .. }
+            | Event::LlmResponded { run_id, .. }
+            | Event::ToolStarted { run_id, .. }
+            | Event::ToolFinished { run_id, .. }
+            | Event::RunSuspended { run_id, .. }
+            | Event::RunResumed { run_id, .. }
+            | Event::RunFinished { run_id, .. }
+            | Event::RunFailed { run_id, .. } => run_id,
+        }
+    }
+
+    /// 子运行的父运行 id（仅 `run_started` 携带）；用于按运行树过滤重放事件。
+    pub fn parent_run_id(&self) -> Option<&str> {
+        match self {
+            Event::RunStarted { parent_run_id, .. } => parent_run_id.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 pub type Handler = Box<dyn Fn(&Event) + Send + Sync>;
+/// 带总线序号的订阅者。序号用于断线重放（`EventSource::subscribe_seq`）。
+pub type SeqHandler = Box<dyn Fn(&Event, u64) + Send + Sync>;
 
 /// 前端等订阅方看到的事件来源（具体实现是引擎的事件总线）。
 pub trait EventSource {
     fn subscribe(&self, handler: Handler);
+
+    /// 带序号订阅。默认实现把序号置 0——只有维护历史日志的事件源（`EventBus`）
+    /// 才能提供真实序号；控制连接用它做断线重放。
+    fn subscribe_seq(&self, handler: SeqHandler) {
+        self.subscribe(Box::new(move |e| handler(e, 0)));
+    }
 }

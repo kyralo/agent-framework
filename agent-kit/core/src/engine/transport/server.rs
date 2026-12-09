@@ -589,6 +589,8 @@ pub struct PipelineServer {
     /// 插件连接心跳间隔（零 = 关闭）。只有声明 heartbeat 能力的插件参与。
     heartbeat: Duration,
     pub supervisor_state: Arc<crate::engine::supervisor::ShutdownState>,
+    /// 控制会话中心：Runtime 跨控制连接复用，承载请求幂等/结果缓存/宽限期。
+    control: Arc<crate::engine::control::ControlHub>,
 }
 
 impl PipelineServer {
@@ -654,6 +656,7 @@ impl PipelineServer {
             shutdown: Arc::new((Mutex::new(false), Condvar::new())),
             heartbeat,
             supervisor_state: Arc::new(crate::engine::supervisor::ShutdownState::new()),
+            control: Arc::new(crate::engine::control::ControlHub::new()),
         };
         let handle = server.clone();
         thread::spawn(move || {
@@ -711,6 +714,11 @@ impl PipelineServer {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// 控制会话中心（Runtime 装配、请求幂等、断线宽限）。
+    pub fn control_hub(&self) -> Arc<crate::engine::control::ControlHub> {
+        self.control.clone()
     }
 
     pub fn plugin(&self, name: &str) -> Option<Arc<PluginConn>> {
@@ -783,6 +791,13 @@ fn handle_connection(
     match hello.role.as_str() {
         "" | "plugin" => {}
         "control" => {
+            // 控制面也做协议版本门禁：不匹配时直接拒绝，避免运行到一半才发现字段语义不同。
+            if hello.protocol != manifest.protocol_version {
+                return refuse(
+                    &mut stream,
+                    &format!("protocol mismatch: client={} core={}", hello.protocol, manifest.protocol_version),
+                );
+            }
             return crate::engine::supervisor::serve_control(stream, &first, manifest, server, &server.supervisor_state);
         }
         other => return refuse(&mut stream, &format!("unknown role '{other}'")),

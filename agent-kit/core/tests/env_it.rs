@@ -19,7 +19,7 @@ use serde_json::json;
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn envelope(kind: Kind, id: &str, payload: serde_json::Value) -> Envelope {
-    Envelope { v: 1, id: id.into(), kind, slot: String::new(), method: String::new(), trace_id: String::new(), payload, error: None, deadline_ms: None }
+    Envelope { v: 1, id: id.into(), kind, slot: String::new(), method: String::new(), trace_id: String::new(), payload, error: None, deadline_ms: None, seq: None }
 }
 
 fn connect(addr: SocketAddr, hello: serde_json::Value) -> (TcpStream, serde_json::Value) {

@@ -32,6 +32,7 @@ Rust 基座与对外扩展层（各语言 SDK）之间的通信约定。协议�
 | `payload` | object | 方法入参/出参 |
 | `error` | `{code, message}` | 仅响应使用；存在即失败 |
 | `deadline_ms` | long | 请求的绝对截止时间（Unix 纪元毫秒），内核按调用类型设置；缺省表示不限制 |
+| `seq` | long | 仅 `event` 帧：事件总线单调序号。客户端断线重连后按它去重/补发；旧客户端忽略 |
 
 ## 握手与能力协商
 
@@ -67,7 +68,7 @@ Rust 基座与对外扩展层（各语言 SDK）之间的通信约定。协议�
 
 ## 控制连接（`role = "control"`）
 
-`hello` 只需 `protocol`、`role`、`token`。成功的 `hello_ack` 不含 `error`；清单要求的插件缺失等装配失败会带 `error`。之后入口在这条连接上发请求，基座串行处理（slot 均为 `agent`）：
+`hello` 只需 `protocol`、`role`、`token`，可选 `session_id`。`protocol` 必须与清单的 `protocol_version` 一致，否则回 `error` 并关闭（与插件连接同一门禁）。成功的 `hello_ack` 不含 `error`；清单要求的插件缺失等装配失败会带 `error`。回执带 `session_id`、`resumable` 与 `server: { version, protocol, features }`，入口据此判断能否重连。之后入口在这条连接上发请求（slot 均为 `agent`）；拆分连接上 `run`/`resume` 并发执行，串行流上顺序执行：
 
 | method | 请求 payload | 响应 payload |
 | --- | --- | --- |
@@ -76,6 +77,7 @@ Rust 基座与对外扩展层（各语言 SDK）之间的通信约定。协议�
 | `status` | 无 | `{ status: "ready"/"draining", in_flight, events_total, uptime_secs, version }`（健康检查 / readiness 探针） |
 | `list_runs` | 无 | `{ runs: [{ run_id, profile, depth, parent_run_id, session_id, status: "running"/"suspended", steps, started_at_ms }] }`——本基座进程内全部活跃运行（多 Agent 寻址入口） |
 | `cancel` | `{ run_id }` | `{ cancelled: bool, run_id }`——协作式取消：下一步边界检查生效；已开始的工具调用不中断 |
+| `attach` | `{ request_id?, run_id?, last_event_seq? }` | `{ request_id, run_id, status, events, truncated, result, error }`——断线重连后补发结果/事件；非阻塞，运行中返回 `status: "running"` |
 | `scratch_put` | `{ session_id, namespace, value }` | `{}` |
 | `scratch_get` | `{ session_id, namespace }` | `{ value }`，不存在为 `null` |
 | `shutdown` | 无 | `{}`，随后基座退出 |
@@ -84,13 +86,21 @@ Rust 基座与对外扩展层（各语言 SDK）之间的通信约定。协议�
 
 - `status`：`finished`、`suspended`、`failed`；挂起时 `answer` 为 `null`，`resume_token` 有值，令牌只能用一次。
 - `events`：这一次调用期间发布的事件，含子运行。每个事件带 `run_id`；`run_started` 另带 `parent_run_id`、`session_id`、`profile`。类型（15 种）：`run_started`、`llm_delta`、`context_compressed`、`todo_updated`、`review_looped`、`eval_completed`、`delegate_started`、`llm_usage`、`llm_responded`、`tool_started`、`tool_finished`、`run_suspended`、`run_resumed`、`run_finished`、`run_failed`。
-- **实时事件推送**：run/resume 期间产生的每个事件会作为 `event` 帧（`id` 为空，`payload` 即事件本身）立即写到控制连接——入口在等待响应期间就能看到 `llm_delta` 等增量。旧入口按 id 匹配响应、跳过事件帧即可，完全向后兼容；响应的 `events` 字段仍带完整集合。
+- **实时事件推送**：run/resume 期间产生的每个事件会作为 `event` 帧（`id` 为空，`payload` 即事件本身，`seq` 为总线序号）立即写到控制连接——入口在等待响应期间就能看到 `llm_delta` 等增量。旧入口按 id 匹配响应、跳过事件帧即可，完全向后兼容；响应的 `events` 字段仍带完整集合。
 - `llm_delta`：模型输出的流式增量（带 `step` 与 `text`）。非流式的模型层也会发一条完整文本，前端订阅同一种事件即可。**启用 guardrails 或结构化输出时增量会先缓冲**，`llm_output` 检查/JSON Schema 校验通过后才放行——被拦截或无效的内容不会先到前端（代价是首 token 延迟）。
 - `llm_usage`：`{ run_id, step, total_tokens, duration_ms, prompt_tokens, completion_tokens, cached_tokens, cost_micros }`；旧事件日志缺省新字段为 0。`cost_micros` 按 `profile.pricing` 计算，未配置计价为 0。
 - `run` 的 `profile` 缺省为 `default`；`session_id` 缺省为新会话，给定则接入已有会话（共享草稿区）。
 - **会话历史**：`continue_session=true` 时，启动先加载该 session 的 `SessionSnapshot.messages`，追加本轮 input；成功结束把本轮完整 messages 写回。v1 不加载上一轮检查点/预算，也不做并发会话锁或分叉；`state_store` 未实现会话快照时该请求 fail-closed（明确报错，不静默丢历史）。
 
-**错误**（响应的 `error.code`）：`bad_request`、`run_failed`（含预算耗尽、模型出错、未知 profile）、`resume_failed`（令牌无效或运行不在挂起状态）、`scratch_limit`（超出 64 KiB 或 32 个命名空间）、`scratch_failed`、`unsupported`。
+**断线重连与请求幂等**：
+
+- hello 带 `session_id` 的入口进入可恢复模式；`hello_ack` 回 `resumable: true` 与 `server: { version, protocol, features }`。旧入口不带 `session_id`，基座保持旧语义：控制连接断开即退出。
+- 客户端重连后，用**原 `Envelope.id` + 原 payload** 重放 `run`/`resume`。内核按请求 id 记录 payload 哈希：相同则返回原结果（运行中则等待），不同则拒绝 `duplicate_request`。请求表上限 256 条，只淘汰已完成条目。
+- 新请求的响应只回请求到达时的那一代连接；断线后不误发给新连接。重放请求的响应发当前连接。
+- `agent.attach`：`{ request_id?, run_id?, last_event_seq? }` → `{ request_id, run_id, status, events, truncated, result, error }`。非阻塞：运行中返回 `status: "running"`（只给 `request_id` 时 `run_id` 可能为空，可从 `run_started` 事件取）；`events` 按运行树（root + delegate 子运行）过滤并补发 `last_event_seq`（含）起的事件，客户端按 `seq` 去重；历史已环绕时 `truncated: true`，以最终 `events` 为准。未知 id 返回 `not_found`。
+- 宽限期：`AGENT_KIT_CONTROL_GRACE_MS`（缺省 30000，0 = 关闭）。可恢复会话断开后，**在途运行会钉住基座直到运行结束**（宽限不是运行超时）；运行结束后结果进缓存，再按宽限等待客户端重连取回。无待取回工作时立即退出。
+
+**错误**（响应的 `error.code`）：`bad_request`、`run_failed`（含预算耗尽、模型出错、未知 profile）、`resume_failed`（令牌无效或运行不在挂起状态）、`scratch_limit`（超出 64 KiB 或 32 个命名空间）、`scratch_failed`、`duplicate_request`（同一请求 id 不同 payload）、`too_many_requests`（请求表满且无已完成条目可淘汰）、`request_timeout`（重放等待原运行超时）、`not_found`（attach 的 request_id/run_id 未知）、`unsupported`。
 
 **挂起**：运行中遇到需要审批的工具调用（权限策略返回"询问"）时，控制连接上的运行挂起，已完成的工具调用不会重复执行；`resume` 带 `approve: true` 则执行该工具并继续，`false` 则该次调用以"未获批准"收场并继续。子运行不能挂起，里面需要审批的调用按拒绝处理。
 
@@ -146,7 +156,7 @@ hook 六类挂点整体 fail-open（传输故障不阻断主流程），仅 `int
 - **规划（待办板）**：引擎内置 `todo_write` 工具（只读副作用，按 run 隔离）让模型自我规划/重规划；当前计划在每次模型调用前注入 system 提示（`## Current plan` 复选框列表）；Planner 槽位的任务分解结果（多于一步时）作为初始待办种子化（plan-then-execute）；待办随检查点保存，挂起/恢复后计划不丢；变更发布 `todo_updated` 事件（pending/in_progress/done 计数）。
 - **RBAC（角色权限）**：清单顶层 `roles` 声明角色表（每个角色 allow/ask/deny 三个清单，条目为工具名、副作用等级 `read`/`write`/`dangerous` 或通配 `*`）；`profile.roles` 指派角色，`run` 请求的 `roles` 声明主体角色（两者取并集，随检查点保存并沿 delegate 运行树传播）。清单选 `policy.permission` 的内置 `rbac` 后按此表裁决：显式工具名 > 副作用等级 > 通配，同级取最严（deny > ask > allow），无规则默认拒绝；被 Deny 的工具不会出现在发给模型的工具清单里。工具调用的 payload 带 `roles` 数组供扩展自行校验（扩展侧校验不可省，引擎只是第一道闸）。
 - **失败语义**：`idempotency_key` = `run_id:调用 id`，有副作用的工具用它去重；`llm` 失败按 manifest 的 `fallback` 回退内置实现或报错；`tools` 的错误转成错误结果回给模型。
-- 心跳/重连仅覆盖插件连接；控制连接的生命周期与入口进程一致（控制连接断开即基座退出）。控制面并发在普通 TCP 与 Unix TLS 上生效，无法拆分的流仍串行。大负载二进制编码未做（见协议演进）。
+- **控制连接重连（v1 已落地）**：hello 带 `session_id` 的入口进入可恢复模式。控制连接断开后基座进入宽限期（`AGENT_KIT_CONTROL_GRACE_MS`，缺省 30s；0 = 关闭），期间 Runtime/运行树继续执行；入口用同一 `session_id` 重连，并以**原 `Envelope.id` + 原 payload** 重放 `run`/`resume`，内核按请求幂等表返回原结果（运行中则等待）。不同 payload 复用同一 id 返回 `duplicate_request`。非可恢复入口（无 `session_id`）保持旧语义：控制连接断开即基座退出。事件帧新增可选 `seq`（总线单调序号），`agent.attach` 可按 `last_event_seq` 补发；`truncated=true` 表示历史已环绕，需以最终 `events` 为准。控制面并发在普通 TCP 与 Unix TLS 上生效，无法拆分的流仍串行。大负载二进制编码未做（见协议演进）。
 
 ## 版本与兼容
 

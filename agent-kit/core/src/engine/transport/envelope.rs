@@ -42,6 +42,10 @@ pub struct Envelope {
     /// 请求的绝对截止时间（Unix 纪元毫秒）。内核按调用类型设置，插件据此提前放弃长任务。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<u64>,
+    /// 事件帧的总线单调序号（仅 `kind = event`）。客户端断线重连后用它做补发去重；
+    /// 非事件帧缺省不序列化，旧客户端忽略未知字段即可。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 impl Envelope {
@@ -56,6 +60,7 @@ impl Envelope {
             payload,
             error: None,
             deadline_ms: None,
+            seq: None,
         }
     }
 
@@ -109,6 +114,11 @@ impl Envelope {
         }
     }
 
+    /// 带总线序号的事件帧：客户端按 `seq` 去重/补发。
+    pub fn event_seq(id: &str, method: &str, payload: Value, seq: u64) -> Self {
+        Envelope { seq: Some(seq), ..Self::event(id, method, payload) }
+    }
+
     pub fn response(id: &str, payload: Value) -> Self {
         Envelope {
             v: 1,
@@ -120,6 +130,7 @@ impl Envelope {
             payload,
             error: None,
             deadline_ms: None,
+            seq: None,
         }
     }
 

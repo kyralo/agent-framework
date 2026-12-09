@@ -29,7 +29,7 @@ const MANIFEST: &str = r#"{
 }"#;
 
 fn envelope(kind: Kind, id: &str, payload: Value) -> Envelope {
-    Envelope { v: 1, id: id.into(), kind, slot: String::new(), method: String::new(), trace_id: String::new(), payload, error: None, deadline_ms: None }
+    Envelope { v: 1, id: id.into(), kind, slot: String::new(), method: String::new(), trace_id: String::new(), payload, error: None, deadline_ms: None, seq: None }
 }
 
 fn connect(addr: SocketAddr, hello: Value) -> (TcpStream, Value) {

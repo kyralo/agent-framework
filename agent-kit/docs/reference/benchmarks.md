@@ -28,6 +28,51 @@
 
 该 driver 已生产化接入 `PluginConn`（Unix）：TLS 插件连接可多路复用，`tls_it` 覆盖双在途重叠；跨平台 poll（mio/WSAPoll）仍是后续项，非 Unix TLS 退回串行；心跳/重连已落地（见协议参考 / `AGENT_KIT_HEARTBEAT_MS`）。
 
+## P0-3 混沌演练（脚本）
+
+| 演练 | 通过判据 | 实测（2026-12-09，release） |
+|---|---|---|
+| `kill -9` 基座 + 检查点恢复 | 重启后 `resume` 成功，工具恰好执行一次 | PASS；`tool_calls=1`，note=`['hello']` |
+| 15s 控制链路闪断 | 重连重放，run 只执行一次 | PASS；总耗时 24.3s，`llm_calls=1` |
+
+复现：`scripts/p0/kill9_resume.py`、`scripts/p0/control_blip_15s.py`；参数与拓扑见
+[scripts/p0/README.md](../../scripts/p0/README.md)。15s 演练用用户态 TCP 代理，
+不需要 root/iptables；插件链路不受影响，测的是控制面恢复。
+
+## P0-4 基线（64 并发 / TLS / 10MB / 断连）
+
+> 端到端路径：Python SDK → 控制连接 → Rust 基座 → Python 插件（真实进程）。
+> 脚本：`scripts/p0/p0_baseline.py`。下表为开发机 release 构建示例，随机器/负载变化，
+> 以脚本输出为准；`--json` 便于入库对比。
+
+| 案例 | 口径 | release 实测（示例） |
+|---|---|---|
+| 64 并发（明文） | 单控制连接上 64 个并发 `agent.run`；5ms 模型延迟 | 1000–1120 rps；p50 33–46ms，p99 54–62ms |
+| 64 并发（内核侧） | `bench_control_concurrency_64`；无 SDK 开销，插件 1ms 并发回复 | 79–92ms；693–807 req/s |
+| 64 并发（TLS） | 同上；基座/插件/控制全 TLS（自签名） | 1100–1290 rps；p50 37–49ms，p99 47–89ms |
+| 10MB 工具结果（blob） | 10MiB 工具结果；`result_ref_bytes=65536` | run 0.109–0.117s；第二次模型调用上下文 181 字符；工具消息 154B |
+| 1s 控制断连 | 代理切断 1s；SDK 重连重放 | 恢复约 2.05s；`llm_calls=1` |
+
+复现：
+
+```bash
+cargo build --release --locked
+scripts/p0/p0_baseline.py --base core/target/release/agent-kit
+# 一次跑完 P0-3/P0-4：
+scripts/p0/run_all.sh
+```
+
+解读：
+
+- 64 并发是**单控制连接**的多路复用，不是 64 条连接；包含 Python SDK/插件开销，
+  不是纯内核微基准（内核微基准见 `core/tests/bench.rs`）。
+- TLS 组不承诺“与明文持平”：本组 TLS 有时反而略快，属于小样本/调度噪声；
+  稳定结论应看多次运行的 p99 与吞吐区间。
+- 10MB 组验证生产路径：工具结果溢盘为引用，第二次模型调用只看到 154B 摘要，
+  避免 10MiB 内联进上下文/检查点。
+- 断连组验证控制面恢复：模型只执行一次，SDK 用原请求 id 重放；15s 版本见
+  `scripts/p0/control_blip_15s.py`。
+
 ## 与同类框架量级对比
 
 编排开销微秒级 vs LangChain/LangGraph 毫秒级(第三方 RAG 基准 ~10/14ms,量级参考)。优势:开销低、延迟稳、故障隔离(插件崩溃不影响内核)、语言无关(单内核+薄 SDK);劣势在生态与能力完整度,而非速度。
@@ -36,7 +81,7 @@
 
 ```bash
 cd core
-cargo test --release --test bench -- --ignored --nocapture     # 5 个回归基准(纳入退化检测)
+cargo test --release --test bench -- --ignored --nocapture     # 6 个回归基准(纳入退化检测)
 cargo run --release --example full_bench > results.json        # 12 维度完整报告(JSON)
 ```
 

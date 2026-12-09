@@ -21,7 +21,7 @@ const MANIFEST: &str = r#"{
 }"#;
 
 fn env(kind: Kind, id: &str, payload: Value) -> Envelope {
-    Envelope { v: 1, id: id.into(), kind, slot: String::new(), method: String::new(), trace_id: String::new(), payload, error: None, deadline_ms: None }
+    Envelope { v: 1, id: id.into(), kind, slot: String::new(), method: String::new(), trace_id: String::new(), payload, error: None, deadline_ms: None, seq: None }
 }
 
 fn hello(addr: SocketAddr, payload: Value) -> (TcpStream, Envelope) {
@@ -65,6 +65,7 @@ fn read_response(c: &mut TcpStream, id: &str) -> (Envelope, usize) {
     loop {
         let env = read_frame(c).unwrap().unwrap();
         if env.kind == Kind::Event {
+            assert!(env.seq.is_some(), "控制连接的事件帧必须带总线序号（断线重放去重）");
             events += 1;
             continue;
         }
@@ -153,6 +154,17 @@ fn control_disconnect_shuts_the_base_down() {
     let t = thread::spawn(move || waiter.wait_shutdown());
     drop(c);
     t.join().unwrap();
+}
+
+#[test]
+fn control_protocol_mismatch_is_refused() {
+    let server = start_server(None);
+    let (_c, ack) = hello(
+        server.local_addr(),
+        json!({ "protocol": 99, "role": "control", "session_id": "s-proto" }),
+    );
+    let err = ack.payload["error"].as_str().unwrap_or("");
+    assert!(err.contains("protocol mismatch"), "{:?}", ack.payload);
 }
 
 #[test]
@@ -435,4 +447,193 @@ fn control_continue_session_loads_prior_messages() {
     let answer = second.payload["answer"].as_str().unwrap();
     assert!(answer.contains("first"), "第二轮应加载第一轮历史: {answer}");
     assert!(answer.contains("second"));
+}
+
+// ---------------------------------------------------------------- 控制连接重连 / 请求幂等 / attach
+
+/// 计数版假插件：记录模型调用次数；delay 用于制造“运行中控制连接断开”的窗口。
+fn start_counting_plugin(addr: SocketAddr, delay: Duration) -> Arc<AtomicUsize> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let (mut s, ack) = hello(
+        addr,
+        json!({ "protocol": 1, "plugin": "fake", "implements": [ { "slot": "llm", "mode": "replace" } ] }),
+    );
+    assert_eq!(ack.payload["accepted"].as_array().unwrap().len(), 1);
+    thread::spawn(move || {
+        while let Ok(Some(req)) = read_frame(&mut s) {
+            counter.fetch_add(1, Ordering::SeqCst);
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            let msgs = req.payload["messages"].as_array().unwrap();
+            let last = msgs
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "user" || m["role"] == "tool")
+                .map(|m| m["content"].as_str().unwrap_or(""))
+                .unwrap_or("");
+            let payload = json!({ "message": { "role": "assistant", "content": format!("fake: {last}") } });
+            write_frame(&mut s, &env(Kind::Response, &req.id, payload)).unwrap();
+        }
+    });
+    calls
+}
+
+#[test]
+fn duplicate_run_request_is_idempotent() {
+    let server = start_server(None);
+    let calls = start_counting_plugin(server.local_addr(), Duration::ZERO);
+    let (mut c, _) = hello(
+        server.local_addr(),
+        json!({ "protocol": 1, "role": "control", "session_id": "s-dup" }),
+    );
+    let payload = json!({ "input": "hello" });
+    write_frame(&mut c, &request("r1", "run", payload.clone())).unwrap();
+    let (first, _) = read_response(&mut c, "r1");
+    assert!(first.error.is_none(), "{:?}", first.error);
+
+    // 同一连接上原样重放：必须返回同一 run/answer，且不重新调用模型。
+    write_frame(&mut c, &request("r1", "run", payload)).unwrap();
+    let (second, _) = read_response(&mut c, "r1");
+    assert!(second.error.is_none(), "{:?}", second.error);
+    assert_eq!(second.payload["answer"], first.payload["answer"]);
+    assert_eq!(second.payload["run_id"], first.payload["run_id"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "重放请求不得重复执行模型调用");
+}
+
+#[test]
+fn conflicting_duplicate_request_is_rejected() {
+    let server = start_server(None);
+    let calls = start_counting_plugin(server.local_addr(), Duration::ZERO);
+    let (mut c, _) = hello(
+        server.local_addr(),
+        json!({ "protocol": 1, "role": "control", "session_id": "s-conflict" }),
+    );
+    write_frame(&mut c, &request("r1", "run", json!({ "input": "hello" }))).unwrap();
+    assert!(read_response(&mut c, "r1").0.error.is_none());
+
+    write_frame(&mut c, &request("r1", "run", json!({ "input": "different" }))).unwrap();
+    let (resp, _) = read_response(&mut c, "r1");
+    assert_eq!(resp.error.unwrap().code, "duplicate_request");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn control_reconnect_reattaches_inflight_run_without_duplicate_execution() {
+    let server = start_server(None);
+    server.control_hub().set_grace(Duration::from_secs(3));
+    let calls = start_counting_plugin(server.local_addr(), Duration::from_millis(300));
+
+    let (mut c1, ack1) = hello(
+        server.local_addr(),
+        json!({ "protocol": 1, "role": "control", "session_id": "s-reconnect" }),
+    );
+    assert_eq!(ack1.payload["resumable"], true);
+    let payload = json!({ "input": "hello" });
+    write_frame(&mut c1, &request("r1", "run", payload.clone())).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    drop(c1); // 模拟控制连接闪断：运行线程继续，基座进入宽限
+
+    thread::sleep(Duration::from_millis(50));
+    let (mut c2, ack2) = hello(
+        server.local_addr(),
+        json!({ "protocol": 1, "role": "control", "session_id": "s-reconnect" }),
+    );
+    assert!(ack2.payload.get("error").is_none(), "{:?}", ack2.payload);
+    // 入口用原请求 id + 原 payload 重放；内核应等待原运行而不是再起一个。
+    write_frame(&mut c2, &request("r1", "run", payload)).unwrap();
+    let (resp, _) = read_response(&mut c2, "r1");
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+    assert_eq!(resp.payload["answer"], "fake: hello");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "重连重放不得重复执行模型调用");
+
+    write_frame(&mut c2, &request("s", "shutdown", json!({}))).unwrap();
+    assert!(read_response(&mut c2, "s").0.error.is_none());
+}
+
+#[test]
+fn two_control_connections_do_not_cross_responses() {
+    let server = start_server(None);
+    start_fake_plugin(server.local_addr(), "");
+    let (mut c1, _) = hello(
+        server.local_addr(),
+        json!({ "protocol": 1, "role": "control", "session_id": "s-c1" }),
+    );
+    let (mut c2, _) = hello(
+        server.local_addr(),
+        json!({ "protocol": 1, "role": "control", "session_id": "s-c2" }),
+    );
+
+    // 非 run 响应：必须回到发起请求的那条连接（共享 link 写端会串线）。
+    write_frame(&mut c1, &request("a1", "status", json!({}))).unwrap();
+    write_frame(&mut c2, &request("b1", "status", json!({}))).unwrap();
+    assert!(read_response(&mut c1, "a1").0.error.is_none());
+    assert!(read_response(&mut c2, "b1").0.error.is_none());
+
+    // 并发 run：响应同样按连接归属。
+    write_frame(&mut c1, &request("r1", "run", json!({ "input": "one" }))).unwrap();
+    write_frame(&mut c2, &request("r2", "run", json!({ "input": "two" }))).unwrap();
+    let (resp1, _) = read_response(&mut c1, "r1");
+    let (resp2, _) = read_response(&mut c2, "r2");
+    assert!(resp1.error.is_none(), "{:?}", resp1.error);
+    assert!(resp2.error.is_none(), "{:?}", resp2.error);
+    assert_eq!(resp1.payload["answer"], "fake: one");
+    assert_eq!(resp2.payload["answer"], "fake: two");
+}
+
+#[test]
+fn attach_by_request_id_while_running_reports_running() {
+    let server = start_server(None);
+    let calls = start_counting_plugin(server.local_addr(), Duration::from_millis(300));
+    let (mut c, _) = hello(
+        server.local_addr(),
+        json!({ "protocol": 1, "role": "control", "session_id": "s-attach-running" }),
+    );
+    write_frame(&mut c, &request("r1", "run", json!({ "input": "hello" }))).unwrap();
+    thread::sleep(Duration::from_millis(30));
+    // 只知道请求 id、运行还没结束：attach 应返回 running + 已产生的事件，而不是报错。
+    write_frame(
+        &mut c,
+        &request("a1", "attach", json!({ "request_id": "r1", "last_event_seq": 0 })),
+    )
+    .unwrap();
+    let (attach, _) = read_response(&mut c, "a1");
+    assert!(attach.error.is_none(), "{:?}", attach.error);
+    assert_eq!(attach.payload["status"], "running");
+    assert!(!attach.payload["events"].as_array().unwrap().is_empty());
+
+    let (run, _) = read_response(&mut c, "r1");
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert_eq!(run.payload["answer"], "fake: hello");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn attach_returns_cached_result_and_replays_events() {
+    let server = start_server(None);
+    let calls = start_counting_plugin(server.local_addr(), Duration::ZERO);
+    let (mut c, _) = hello(
+        server.local_addr(),
+        json!({ "protocol": 1, "role": "control", "session_id": "s-attach" }),
+    );
+    write_frame(&mut c, &request("r1", "run", json!({ "input": "hello" }))).unwrap();
+    let (run, _) = read_response(&mut c, "r1");
+    assert!(run.error.is_none());
+
+    write_frame(
+        &mut c,
+        &request("a1", "attach", json!({ "request_id": "r1", "last_event_seq": 0 })),
+    )
+    .unwrap();
+    let (attach, _) = read_response(&mut c, "a1");
+    assert!(attach.error.is_none(), "{:?}", attach.error);
+    assert_eq!(attach.payload["status"], "finished");
+    assert_eq!(attach.payload["result"]["answer"], "fake: hello");
+    assert_eq!(attach.payload["truncated"], false);
+    let events = attach.payload["events"].as_array().unwrap();
+    assert!(events.len() >= 2, "attach 应重放 run_started..run_finished，实际 {}", events.len());
+    assert_eq!(events.first().unwrap()["type"], "run_started");
+    assert_eq!(events.last().unwrap()["type"], "run_finished");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

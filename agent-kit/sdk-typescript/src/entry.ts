@@ -45,20 +45,73 @@ export interface RunOptions {
   continueSession?: boolean;
 }
 
-/** 控制连接：应用入口经它向基座下发任务。请求串行（同一时刻一个在途任务）。
- * 这条连接断开，基座会认为入口已不在并退出。 */
+class CallTimeout extends Error {}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function backoffMs(attempt: number): number {
+  return Math.min(100 * 2 ** Math.min(attempt, 6), 5000);
+}
+
+/** 控制连接：应用入口经它向基座下发任务。
+ *
+ * 断线恢复：hello 带稳定 `session_id`；连接失败后按指数退避重连，并用
+ * 原请求 id + 原 payload 重放。基座按请求幂等表返回原结果（运行中则等待），
+ * 不会重复启动 run。旧基座回执没有 `resumable` 时保持旧语义：连接断了直接失败。 */
 export class ControlClient {
   private sock?: net.Socket;
-  private reader = new FrameReader();
-  private pending = new Map<string, { resolve: (e: Envelope) => void; reject: (e: Error) => void }>();
+  private pending = new Map<string, {
+    resolve: (e: Envelope) => void;
+    reject: (e: Error) => void;
+    generation: number;
+  }>();
   private seq = 0;
+  private host = "127.0.0.1";
+  private port = 0;
+  private token?: string;
+  private tls = false;
+  private tlsInsecure = false;
+  private sessionId = "";
+  private generation = 0;
+  private connecting: Promise<void> | null = null;
+  private closing = false;
+  private serverInfoValue: unknown = null;
+  private resumableValue = false;
 
   static async connect(host: string, port: number, token?: string, tls = false, tlsInsecure = false): Promise<ControlClient> {
     const client = new ControlClient();
-    client.sock = await new Promise<net.Socket>((resolve, reject) => {
+    client.host = host;
+    client.port = port;
+    client.token = token;
+    client.tls = tls;
+    client.tlsInsecure = tlsInsecure;
+    client.sessionId = `s-${crypto.randomUUID().replace(/-/g, "")}`;
+    await client.open();
+    return client;
+  }
+
+  /** hello_ack 的 server 块（version/protocol/features）；旧基座为 null。 */
+  serverInfo(): unknown {
+    return this.serverInfoValue;
+  }
+
+  resumable(): boolean {
+    return this.resumableValue;
+  }
+
+  sessionIdValue(): string {
+    return this.sessionId;
+  }
+
+  private createSocket(): Promise<net.Socket> {
+    return new Promise<net.Socket>((resolve, reject) => {
       // tls=true 时用 node 原生 TLS 包裹（自签名证书可开 tlsInsecure）
-      const make = tls ? (insecure: boolean) => tlsLib.connect({ host, port, rejectUnauthorized: !insecure }) : null;
-      const s = tls ? make!(tlsInsecure) : net.connect({ host, port });
+      const make = this.tls
+        ? (insecure: boolean) => tlsLib.connect({ host: this.host, port: this.port, rejectUnauthorized: !insecure })
+        : null;
+      const s = this.tls ? make!(this.tlsInsecure) : net.connect({ host: this.host, port: this.port });
       const timer = setTimeout(() => {
         s.destroy();
         reject(new Error("control connect timeout"));
@@ -73,31 +126,125 @@ export class ControlClient {
         reject(e);
       });
     });
-
-    const hello: any = { protocol: 1, role: "control", plugin: "entry" };
-    if (token !== undefined) {
-      hello.token = token;
-    }
-    client.startReading();
-    // 基座在回 hello_ack 前会等清单声明的插件到齐（connect_timeout_ms，缺省 15s，
-    // 可选插件缺失会等满）——超时必须大于基座侧等待窗口，否则"optional 插件降级"
-    // 场景在 TS 入口侧先超时。
-    const ack = await client.call(helloEnvelope("hello-control", hello), 30000);
-    const payload = (ack.payload ?? {}) as any;
-    if (payload.error) {
-      client.close();
-      throw new Error(`base refused control connection: ${payload.error}`);
-    }
-    return client;
   }
 
-  private call(env: Envelope, timeoutMs = 120000): Promise<Envelope> {
+  /** 建立一条新连接并完成 control 握手。 */
+  private async open(): Promise<void> {
+    const s = await this.createSocket();
+    const old = this.sock;
+    const generation = ++this.generation;
+    this.sock = s;
+    const reader = new FrameReader();
+    this.startReading(s, reader, generation);
+    if (old && old !== s) {
+      old.destroy();
+    }
+    try {
+      const hello: any = {
+        protocol: 1, role: "control", plugin: "entry", session_id: this.sessionId,
+      };
+      if (this.token !== undefined) {
+        hello.token = this.token;
+      }
+      // 基座在回 hello_ack 前会等清单声明的插件到齐（connect_timeout_ms，缺省 15s，
+      // 可选插件缺失会等满）——超时必须大于基座侧等待窗口。
+      const ack = await this.callOnce(helloEnvelope("hello-control", hello), 30000);
+      const payload = (ack.payload ?? {}) as any;
+      if (payload.error) {
+        throw new AgentException("handshake_failed", `base refused control connection: ${payload.error}`);
+      }
+      if (this.closing) {
+        throw new Error("control connection closed");
+      }
+      this.serverInfoValue = payload.server ?? null;
+      this.resumableValue = Boolean(payload.resumable);
+    } catch (e) {
+      if (this.sock === s) {
+        this.sock = undefined;
+      }
+      s.destroy();
+      throw e;
+    }
+  }
+
+  private startReading(sock: net.Socket, reader: FrameReader, generation: number): void {
+    sock.on("data", (chunk: Buffer) => {
+      let frames: Envelope[];
+      try {
+        frames = reader.push(chunk);
+      } catch {
+        sock.destroy();
+        return;
+      }
+      for (const env of frames) {
+        const entry = this.pending.get(env.id);
+        if (entry && entry.generation === generation) {
+          this.pending.delete(env.id);
+          if (env.error) {
+            entry.reject(new AgentException(env.error.code, env.error.message));
+          } else {
+            entry.resolve(env);
+          }
+        }
+      }
+    });
+    sock.on("close", () => {
+      this.failPendingIfCurrent(generation, new Error("base closed the control connection"));
+    });
+    sock.on("error", (e) => {
+      this.failPendingIfCurrent(generation, e);
+    });
+  }
+
+  private failPendingIfCurrent(generation: number, error: Error): void {
+    if (generation !== this.generation) {
+      return; // 旧连接晚于新连接关闭：不能清掉新连接上的等待者
+    }
+    for (const [id, entry] of this.pending) {
+      if (entry.generation !== generation) {
+        continue;
+      }
+      this.pending.delete(id);
+      entry.reject(error);
+    }
+  }
+
+  private async ensureConnected(): Promise<void> {
+    if (this.closing) {
+      throw new Error("control connection closed");
+    }
+    if (this.sock && !this.sock.destroyed) {
+      return;
+    }
+    if (!this.connecting) {
+      this.connecting = this.open().finally(() => {
+        this.connecting = null;
+      });
+    }
+    await this.connecting;
+  }
+
+  private async reconnect(generation: number): Promise<void> {
+    if (this.generation !== generation) {
+      return; // 别的调用已经重连
+    }
+    if (!this.connecting) {
+      this.connecting = this.open().finally(() => {
+        this.connecting = null;
+      });
+    }
+    await this.connecting;
+  }
+
+  private callOnce(env: Envelope, timeoutMs: number): Promise<Envelope> {
     return new Promise((resolve, reject) => {
+      const generation = this.generation;
       const timer = setTimeout(() => {
         this.pending.delete(env.id);
-        reject(new Error(`control call timeout: ${env.method}`));
+        reject(new CallTimeout(`control call timeout: ${env.method}`));
       }, timeoutMs);
       this.pending.set(env.id, {
+        generation,
         resolve: (e) => {
           clearTimeout(timer);
           resolve(e);
@@ -126,35 +273,47 @@ export class ControlClient {
     });
   }
 
-  /** 挂上帧处理；由 connect 之后调用。 */
-  startReading(): void {
-    const sock = this.sock!;
-    sock.on("data", (chunk: Buffer) => {
-      let frames: Envelope[];
+  private call(env: Envelope, timeoutMs = 120000): Promise<Envelope> {
+    return this.callWithAttempts(env, timeoutMs, 10);
+  }
+
+  private async callWithAttempts(env: Envelope, timeoutMs: number, attempts: number): Promise<Envelope> {
+    let last: Error | null = null;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (this.closing) {
+        throw new Error("control connection closed");
+      }
       try {
-        frames = this.reader.push(chunk);
-      } catch {
-        sock.destroy();
-        return;
-      }
-      for (const env of frames) {
-        const entry = this.pending.get(env.id);
-        if (entry) {
-          this.pending.delete(env.id);
-          if (env.error) {
-            entry.reject(new AgentException(env.error.code, env.error.message));
-          } else {
-            entry.resolve(env);
-          }
+        await this.ensureConnected();
+      } catch (e) {
+        last = e as Error;
+        if (e instanceof AgentException || !this.resumableValue || attempt + 1 >= attempts) {
+          throw last;
         }
+        await sleep(backoffMs(attempt));
+        continue;
       }
-    });
-    sock.on("close", () => {
-      for (const [, entry] of this.pending) {
-        entry.reject(new Error("base closed the control connection"));
+      const generation = this.generation;
+      try {
+        return await this.callOnce(env, timeoutMs);
+      } catch (e) {
+        // 服务端错误/本地超时不重试；连接类错误才重连重放（同一 env.id + payload）。
+        if (e instanceof AgentException || e instanceof CallTimeout) {
+          throw e;
+        }
+        last = e as Error;
+        if (!this.resumableValue || attempt + 1 >= attempts) {
+          throw last;
+        }
+        try {
+          await this.reconnect(generation);
+        } catch {
+          // 下一轮 ensureConnected 会再试
+        }
+        await sleep(backoffMs(attempt));
       }
-      this.pending.clear();
-    });
+    }
+    throw last ?? new Error("control call failed after retries");
   }
 
   async run(input: string, options?: RunOptions): Promise<RunResult> {
@@ -221,15 +380,24 @@ export class ControlClient {
   async shutdown(): Promise<void> {
     try {
       this.seq += 1;
-      await this.call(requestEnvelope(`r${this.seq}`, "agent", "shutdown", "", {}), 3000);
+      // shutdown 不重试：基座可能已经退出，重放没有意义。
+      await this.callWithAttempts(
+        requestEnvelope(`r${this.seq}`, "agent", "shutdown", "", {}), 3000, 1);
     } catch {
       // 基座可能已退出
     }
   }
 
   close(): void {
-    this.sock?.destroy();
+    this.closing = true;
+    const sock = this.sock;
     this.sock = undefined;
+    sock?.destroy();
+    const error = new Error("control connection closed");
+    for (const [id, entry] of this.pending) {
+      this.pending.delete(id);
+      entry.reject(error);
+    }
   }
 }
 

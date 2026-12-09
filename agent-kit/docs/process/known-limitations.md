@@ -13,7 +13,7 @@
 | 不提供进程内 FFI 嵌入 | 不能把 Rust 引擎作为库链进 Python/Java/TS 进程 | Rust 薄模式（`agent-kit run`）覆盖无需扩展的场景；需要扩展时走本机回环 | 永久边界（崩溃隔离/语言中立/ABI 稳定） |
 | TLS 插件多路复用仅 Unix | Unix 上 TLS 连接由 split I/O driver（非阻塞 socket + `poll` + rustls 读写分端）支撑 `max_in_flight > 1`；非 Unix（Windows）没有该 driver，TLS 插件连接退回串行（multiplex 降级为 1） | Linux/macOS 生产走多路复用；Windows 走明文连接或接受串行吞吐 | 后续：跨平台 poll（mio/WSAPoll） |
 | 控制面并发在无法拆分的流上仍为串行 | 普通 TCP 与 Unix TLS 控制连接支持并发 `agent.run`/`agent.resume` 与 `agent.cancel`；Boxed/非 Unix TLS 读端不可拆分，run 仍在控制循环内同步执行 | 需要并发时用普通 TCP 或 Unix TLS；预算/步数上限兜底 | 后续：跨平台 poll（mio/WSAPoll） |
-| 心跳/重连只覆盖插件连接 | 控制连接断开（含空闲异常）基座仍退出；自动重连只针对同一基座地址，基座进程重启需入口重建；槽位/能力声明以首次握手为准，变更需重启基座 | 入口进程与基座同生命周期（本机部署语义）；插件进程重启由外部守护进程拉起 | 跨机部署/热升级需求触发 |
+| 控制连接重连依赖客户端主动重放，且无控制面心跳 | 带 `session_id` 的可恢复会话在断开后进入宽限期（缺省 30s）；在途运行会钉住基座直到结束，随后再按宽限等 SDK 重连并用原请求 id 重放 `run`/`resume` 取回结果；无 `session_id` 的旧客户端断开仍立即退出。请求结果缓存上限 256 条，基座进程重启会丢失内存中的未完成运行（可从检查点 resume）。控制面空闲半开检测仍依赖 TCP/客户端调用，没有独立心跳。多控制连接并存时实时事件只推最新连接（请求响应按连接隔离；最终 run 响应仍含完整 events） | `AGENT_KIT_CONTROL_GRACE_MS` 调宽限；SDK 指数退避重连（100ms→5s）；槽位/能力声明以首次握手为准，变更需重启基座 | 后续：控制面心跳/半开检测、跨机重连、多控制会话的事件分发 |
 | Python ControlClient 的 TLS 读写共享一个 SSLSocket | 控制面并发依赖读线程与调用线程分别读/写同一个 `ssl.SSLSocket`；常规数据帧场景可用，但 TLS KeyUpdate/重协商时 OpenSSL `SSL*` 的跨线程并发安全取决于 Python/OpenSSL 实现 | 需要严格并发 + TLS 时用 Java/TS 入口，或让 Python 入口走本机明文回环 | 后续：Python 侧拆分 TLS 读写或用独立连接 |
 | 委派恢复/收件箱跨重启依赖持久化 state_store | `in_memory` 后端重启即失（委派条目、草稿区、run_index） | 清单选 file/sqlite/远端后端 | 随跨进程 agent 再评估 |
 | 会话快照 v1 是整体覆盖写 | 每轮成功结束把完整 messages 写回（O(历史) 写放大）；同一 session 并发 `continue_session` run 无锁，后写者覆盖；无 fork/time travel | 长会话后续做消息级增量与会话锁；并发场景由应用串行化 | 后续版本（v2）；自定义 state_store 需实现 `load_session/save_session`，否则 `continue_session` fail-closed |

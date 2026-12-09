@@ -9,10 +9,10 @@
 
 | 目标 | 数量 | 命令 |
 |---|---|---|
-| Rust | 345 个 `#[test]`（src 158 + tests 187，其中 5 个 bench 默认 ignored，实跑 340 with test-tls；默认 features 由 CI 单独跑） | `cd core && cargo test --all-features --features test-tls` |
-| Python SDK | 44（1 个可选 PG 测试在无 `PG_DSN` 时跳过） | `cd sdk-python && python -m unittest discover -s tests` |
-| TypeScript SDK | 28 | `cd sdk-typescript && npm test` |
-| Java SDK | 40 | `cd sdk-java && mvn test` |
+| Rust | 359 个 `#[test]`（src 164 + tests 195，其中 6 个 bench 默认 ignored，实跑 353 with test-tls；默认 features 由 CI 单独跑） | `cd core && cargo test --all-features --features test-tls` |
+| Python SDK | 45（1 个可选 PG 测试在无 `PG_DSN` 时跳过） | `cd sdk-python && python -m unittest discover -s tests` |
+| TypeScript SDK | 29 | `cd sdk-typescript && npm test` |
+| Java SDK | 41 | `cd sdk-java && mvn test` |
 
 > 此前口头/文档自述的“177”“26/25/35”都是旧快照；以本表与 CI 实际输出为准（CI：`.github/workflows/ci.yml`）。性能数字以 [benchmarks](docs/reference/benchmarks.md) 为唯一权威来源。
 
@@ -21,7 +21,7 @@
 | 类别 | 项 |
 |---|---|
 | 目标（需求触发） | 内置 embeddings API · 成本聚合报表 · Maven/npm/多平台 CI · 插件脚手架 CLI · Cursor token 基准验证 · Anthropic/Gemini 的 TS/Java 原生适配 |
-| 已交付（近期） | 层 4 归档摘要 · delegate 结果验证 · BM25/RRF · budget_reclaim · PostgreSQL state_store 扩展示例 · TLS 插件多路复用 · 插件心跳/断线重连 · 控制面并发与单 run 取消 |
+| 已交付（近期） | 层 4 归档摘要 · delegate 结果验证 · BM25/RRF · budget_reclaim · PostgreSQL state_store 扩展示例 · TLS 插件多路复用 · 插件心跳/断线重连 · 控制面并发与单 run 取消 · 控制连接重连 + 请求幂等 + `agent.attach` 事件补发（三语言 SDK） · P0-3 kill -9/15s 闪断演练 + P0-4 四组基线（`scripts/p0/`） |
 | 延期/边界 | 非 Unix TLS 插件/控制面串行回退（known-limitations） · 插件进程沙箱 · 跨进程 agent · 管线二进制编码 · 前端多实现（Web UI 契约） |
 | 非目标（product-overview 边界） | 多实例水平扩展 · 多租户隔离与计费 · K8s Operator/Helm · Web 监控面板实现 · 异步运行时迁移 |
 
@@ -55,9 +55,9 @@
 ### SDK 层
 | 语言 | 测试 | OpenAI adapter | 状态 |
 |---|---|---|---|
-| Java | 37 | ✅ | ✅（含 TLS 插件握手测试） |
-| Python | 37 | ✅ 零依赖（另含 Anthropic / Gemini 原生适配器） | ✅ + wheel 打包（含 TLS 插件握手 + PG 可选集成测试） |
-| TypeScript | 26 | ✅ | ✅（含 TLS 插件握手测试） |
+| Java | 41 | ✅ | ✅（含 TLS 插件握手 + 控制连接重连测试） |
+| Python | 45 | ✅ 零依赖（另含 Anthropic / Gemini 原生适配器） | ✅ + wheel 打包（含 TLS 插件握手 + 控制重连 + PG 可选集成测试） |
+| TypeScript | 29 | ✅ | ✅（含 TLS 插件握手 + 控制连接重连测试） |
 
 ### 基础设施
 | 项 | 状态 |

@@ -1,0 +1,371 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1248" width="1440" height="1248">
+  <defs>
+    <style>
+      .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+      .font-mono { font-family: "JetBrains Mono", "Fira Code", "SFMono-Regular", Consolas, monospace; }
+      .title-main { font-size: 21px; font-weight: 700; fill: #0F172A; }
+      .title-sub { font-size: 12.5px; font-weight: 400; fill: #475569; }
+      .tier-label { font-size: 13px; font-weight: 700; letter-spacing: 0.3px; }
+      .card-title { font-size: 14px; font-weight: 700; fill: #0F172A; }
+      .card-sub { font-size: 12px; font-weight: 600; fill: #334155; }
+      .item-text { font-size: 11.5px; font-weight: 400; fill: #475569; }
+      .badge-text { font-size: 11px; font-weight: 600; }
+      .edge-label { font-size: 11px; font-weight: 600; }
+      .opt-title { font-size: 11.5px; font-weight: 700; fill: #DC2626; }
+      .opt-text { font-size: 11px; font-weight: 600; fill: #B91C1C; }
+    </style>
+
+    
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2563EB" />
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#D97706" />
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669" />
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569" />
+    </marker>
+  </defs>
+
+  
+  <rect x="0" y="0" width="1440" height="1248" fill="#F8FAFC" />
+
+  
+  <g id="header">
+    <rect x="36" y="24" width="44" height="44" rx="10" fill="#0F172A" />
+    <rect x="46" y="34" width="10" height="10" rx="2" fill="#38BDF8" />
+    <rect x="60" y="34" width="10" height="10" rx="2" fill="#34D399" />
+    <rect x="46" y="48" width="10" height="10" rx="2" fill="#FBBF24" />
+    <rect x="60" y="48" width="10" height="10" rx="2" fill="#F87171" />
+
+    <text x="94" y="43" class="font-sans title-main">kyralo/agent-framework (agent-kit) 架构评估与商业化演进标注图</text>
+    <text x="94" y="64" class="font-sans title-sub">现有微内核架构基线 + 面向生产与市场环境的 8 项核心优化标注 ([OPT-1] ~ [OPT-8])</text>
+
+    
+    <rect x="810" y="24" width="594" height="44" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5" />
+
+    <line x1="826" y1="46" x2="854" y2="46" stroke="#2563EB" stroke-width="2" marker-end="url(#arrow-blue)" />
+    <text x="860" y="50" class="font-sans badge-text" fill="#1E40AF">控制指令流</text>
+
+    <line x1="934" y1="46" x2="962" y2="46" stroke="#D97706" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-amber)" />
+    <text x="968" y="50" class="font-sans badge-text" fill="#92400E">插件回调流</text>
+
+    <line x1="1042" y1="46" x2="1070" y2="46" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)" />
+    <text x="1076" y="50" class="font-sans badge-text" fill="#334155">契约/兜底</text>
+
+    
+    <rect x="1146" y="34" width="244" height="24" rx="6" fill="#FEF2F2" stroke="#F87171" stroke-width="1.2" stroke-dasharray="4,2" />
+    <text x="1268" y="50" text-anchor="middle" class="font-sans opt-title">红字标注：生产与市场化待优化项</text>
+  </g>
+
+  
+  <g id="tier-1-entry-plugins">
+    <rect x="36" y="96" width="1368" height="284" rx="12" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5" />
+    <text x="60" y="122" class="font-sans tier-label" fill="#1D4ED8">LAYER 1 · 入口与进程外扩展层 (Entry &amp; Out-of-Process Plugin Layer — 策略层 Policy)</text>
+    <rect x="1156" y="106" width="224" height="22" rx="6" fill="#DBEAFE" />
+    <text x="1268" y="121" text-anchor="middle" class="font-sans badge-text" fill="#1E40AF">进程隔离：插件崩溃不拖垮 Rust 基座</text>
+
+    
+    <rect x="60" y="138" width="410" height="224" rx="10" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.5" />
+    <rect x="76" y="152" width="32" height="32" rx="7" fill="#DBEAFE" />
+    <path d="M 92 159 L 102 164 L 92 169 L 82 164 Z M 82 169 L 92 174 L 102 169 M 82 174 L 92 179 L 102 174" fill="none" stroke="#2563EB" stroke-width="1.8" stroke-linejoin="round" />
+    <text x="118" y="166" class="font-sans card-title">多语言对等 SDK 入口进程</text>
+    <text x="118" y="182" class="font-mono item-text" fill="#2563EB">sdk-java · sdk-python · sdk-typescript</text>
+
+    
+    <rect x="76" y="196" width="118" height="36" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="135" y="212" text-anchor="middle" class="font-mono card-sub">Java SDK</text>
+    <text x="135" y="226" text-anchor="middle" class="font-sans item-text">ops-agent-demo</text>
+
+    <rect x="206" y="196" width="118" height="36" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="265" y="212" text-anchor="middle" class="font-mono card-sub">Python SDK</text>
+    <text x="265" y="226" text-anchor="middle" class="font-sans item-text">Anthropic/Gemini原生</text>
+
+    <rect x="336" y="196" width="118" height="36" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="395" y="212" text-anchor="middle" class="font-mono card-sub">TS SDK</text>
+    <text x="395" y="226" text-anchor="middle" class="font-sans item-text">ops-agent-ts</text>
+
+    <text x="76" y="252" class="font-sans item-text">• 统一 OpenAI 兼容适配器与 SDK evaluate() 评测接口</text>
+    <text x="76" y="270" class="font-sans item-text">• 拉起 agent-kit serve 子进程，stdin 关闭即回收</text>
+
+    
+    <rect x="76" y="282" width="378" height="68" rx="6" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.2" stroke-dasharray="4,2" />
+    <text x="86" y="299" class="font-sans opt-title">[OPT-5] 补齐 Java/TS 原生 Claude/Gemini 适配器与图工作流 DSL</text>
+    <text x="86" y="317" class="font-sans opt-text">[OPT-6] 内嵌多平台 Rust 二进制至 Wheel/npm/Maven 一键发版</text>
+    <text x="86" y="335" class="font-sans opt-text">消除源码编译门槛，实现三端原生模型特性 100% 对齐</text>
+
+    
+    <rect x="510" y="138" width="870" height="224" rx="10" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.5" />
+    <rect x="526" y="152" width="32" height="32" rx="7" fill="#DBEAFE" />
+    <rect x="535" y="161" width="14" height="14" rx="3" fill="none" stroke="#2563EB" stroke-width="1.8" />
+    <line x1="542" y1="157" x2="542" y2="161" stroke="#2563EB" stroke-width="1.8" />
+    <line x1="542" y1="175" x2="542" y2="179" stroke="#2563EB" stroke-width="1.8" />
+    <text x="568" y="166" class="font-sans card-title">12 个标准化进程外插件槽位 (Out-of-Process Extension Slots)</text>
+    <text x="568" y="182" class="font-sans item-text">按槽位语义隔离与优雅降级 · 业务策略完全驻留入口进程，引擎零业务逻辑</text>
+
+    <rect x="1116" y="154" width="76" height="22" rx="5" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1" />
+    <text x="1154" y="169" text-anchor="middle" class="font-mono badge-text" fill="#1D4ED8">replace</text>
+    <rect x="1200" y="154" width="64" height="22" rx="5" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1" />
+    <text x="1232" y="169" text-anchor="middle" class="font-mono badge-text" fill="#047857">add</text>
+    <rect x="1272" y="154" width="90" height="22" rx="5" fill="#FEF3C7" stroke="#FCD34D" stroke-width="1" />
+    <text x="1317" y="169" text-anchor="middle" class="font-mono badge-text" fill="#B45309">intercept</text>
+
+    
+    <rect x="526" y="196" width="268" height="96" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="540" y="214" class="font-sans card-sub">① 推理、上下文与规划 (4 槽位)</text>
+    <text x="540" y="232" class="font-mono item-text" fill="#1E40AF">llm · context · memory · planner</text>
+    <text x="540" y="250" class="font-sans item-text">• 模型推理路由与采样参数覆盖</text>
+    <text x="540" y="268" class="font-sans item-text">• 上下文裁剪、长期记忆与规划器</text>
+
+    
+    <rect x="811" y="196" width="268" height="96" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="825" y="214" class="font-sans card-sub">② 工具、执行与存储 (4 槽位)</text>
+    <text x="825" y="232" class="font-mono item-text" fill="#1E40AF">tools · sandbox · state_store · permission</text>
+    <text x="825" y="250" class="font-sans item-text">• File/Git/CodeSearch · RAG · Skills</text>
+    <text x="825" y="268" class="font-sans item-text">• MCP (stdio / Streamable HTTP)</text>
+
+    
+    <rect x="1096" y="196" width="268" height="96" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="1110" y="214" class="font-sans card-sub">③ 治理、钩子与评测 (4 槽位)</text>
+    <text x="1110" y="232" class="font-mono item-text" fill="#1E40AF">guardrails · hooks · tracer · evals</text>
+    <text x="1110" y="250" class="font-sans item-text">• 自定义安全护栏与输入/输出拦截</text>
+    <text x="1110" y="268" class="font-sans item-text">• judge: LLM-as-Judge 评测插件</text>
+
+    
+    <rect x="526" y="302" width="838" height="48" rx="6" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.2" stroke-dasharray="4,2" />
+    <text x="538" y="321" class="font-sans opt-title">[OPT-4] 单槽位独立背压、三态熔断器与商业生态桥接器：</text>
+    <text x="538" y="339" class="font-sans opt-text">为每个槽位增加令牌桶背压与超时自动旁路（防 tracer/hooks 拖慢 llm 主链路）；补齐 LangChain 工具适配器与 Google A2A 协议网关</text>
+  </g>
+
+  
+  <g id="tier-2-ipc-pipeline">
+    <rect x="36" y="432" width="1368" height="172" rx="12" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.5" />
+    <text x="60" y="456" class="font-sans tier-label" fill="#B45309">LAYER 2 · 双通道消息管线 (Dual-Channel TCP IPC &amp; Frame Pipeline)</text>
+    <rect x="1028" y="440" width="352" height="22" rx="6" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1" />
+    <text x="1204" y="455" text-anchor="middle" class="font-sans opt-title">核心瓶颈：TLS 串行降级、缺心跳重连与 JSON 序列化开销</text>
+
+    
+    <rect x="60" y="470" width="300" height="118" rx="8" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.5" />
+    <text x="76" y="490" class="font-sans card-title">控制连接 (Control TCP)</text>
+    <text x="76" y="508" class="font-mono item-text" fill="#B45309">agent.run · agent.cancel · resume</text>
+    <text x="76" y="526" class="font-sans item-text">明文支持并发控制；断连即退出基座</text>
+    <rect x="74" y="536" width="272" height="42" rx="5" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1" stroke-dasharray="3,2" />
+    <text x="82" y="553" class="font-sans opt-title">[OPT-2] 增加 Ping/Pong 心跳保活</text>
+    <text x="82" y="570" class="font-sans opt-text">支持指数退避断线重连，防抖动误杀任务</text>
+
+    
+    <rect x="400" y="470" width="330" height="118" rx="8" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.5" />
+    <text x="416" y="490" class="font-sans card-title">TCP 帧多路复用管线 (Frame Mux)</text>
+    <text x="416" y="508" class="font-mono item-text" fill="#B45309">Multiplex · Stream · Cancel · Delta</text>
+    <text x="416" y="526" class="font-sans item-text">流式分片推送 · 增量历史 · 句柄级取消</text>
+    <rect x="414" y="536" width="302" height="42" rx="5" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1" stroke-dasharray="3,2" />
+    <text x="422" y="553" class="font-sans opt-title">[OPT-1] tokio::io::split 解除 TLS 串行瓶颈</text>
+    <text x="422" y="570" class="font-sans opt-text">[OPT-3] 协商 MsgPack 二进制帧 + 大载荷 shm 传递</text>
+
+    
+    <rect x="770" y="470" width="330" height="118" rx="8" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.5" />
+    <text x="786" y="490" class="font-sans card-title">插件回调连接 (Callback Mux)</text>
+    <text x="786" y="508" class="font-mono item-text" fill="#B45309">Core → SDK Plugin RPC 反向调度</text>
+    <text x="786" y="526" class="font-sans item-text">槽位超时断开不崩溃；调用端降级</text>
+    <rect x="784" y="536" width="302" height="42" rx="5" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1" stroke-dasharray="3,2" />
+    <text x="792" y="553" class="font-sans opt-title">[OPT-1/2] TLS 全双工复用 + 幂等续传</text>
+    <text x="792" y="570" class="font-sans opt-text">分配递增 request_id，重连后基于 Checkpoint 续传</text>
+
+    
+    <rect x="1140" y="470" width="240" height="118" rx="8" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="4,3" />
+    <text x="1156" y="490" class="font-sans card-title">纯 Rust 运行模式 (CLI)</text>
+    <text x="1156" y="508" class="font-mono item-text" fill="#475569">agent-kit run / eval</text>
+    <text x="1156" y="526" class="font-sans item-text">强绑定 stdin 生命周期</text>
+    <rect x="1152" y="536" width="216" height="42" rx="5" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1" stroke-dasharray="3,2" />
+    <text x="1160" y="553" class="font-sans opt-title">[OPT-6] 独立 Daemon 模式</text>
+    <text x="1160" y="570" class="font-sans opt-text">支持 K8s 探针与 SIGTERM 优雅排水</text>
+
+    
+    <line x1="360" y1="528" x2="396" y2="528" stroke="#D97706" stroke-width="2" marker-start="url(#arrow-amber)" marker-end="url(#arrow-amber)" />
+    <line x1="730" y1="528" x2="766" y2="528" stroke="#D97706" stroke-width="2" marker-start="url(#arrow-amber)" marker-end="url(#arrow-amber)" />
+  </g>
+
+  
+  <g id="tier-3-rust-kernel">
+    <rect x="36" y="656" width="1368" height="332" rx="12" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.5" />
+    <text x="60" y="682" class="font-sans tier-label" fill="#047857">LAYER 3 · Rust 微内核引擎 (agent-kit/core — 确定性机制层 Mechanism)</text>
+    <rect x="1152" y="666" width="228" height="22" rx="6" fill="#D1FAE5" />
+    <text x="1266" y="681" text-anchor="middle" class="font-mono badge-text" fill="#065F46">cargo build --release · 339 Tests</text>
+
+    
+    <rect x="60" y="698" width="300" height="272" rx="10" fill="#FFFFFF" stroke="#34D399" stroke-width="1.5" />
+    <rect x="76" y="712" width="32" height="32" rx="7" fill="#D1FAE5" />
+    <circle cx="92" cy="728" r="8" fill="none" stroke="#059669" stroke-width="2" />
+    <path d="M 92 720 L 96 724 L 92 728" fill="none" stroke="#059669" stroke-width="1.8" />
+    <text x="118" y="726" class="font-sans card-title">运行循环与多 Agent 原语</text>
+    <text x="118" y="742" class="font-mono item-text" fill="#059669">Run Loop &amp; Coordination</text>
+
+    <text x="76" y="766" class="font-sans item-text">• 确定性状态机与流式调度循环</text>
+    <text x="76" y="784" class="font-sans item-text">• 同步 / 异步 delegate 子任务委派</text>
+    <text x="76" y="802" class="font-sans item-text">• 团队黑板 + 私有收件箱 + Typed Channels</text>
+    <text x="76" y="820" class="font-sans item-text">• 全局运行注册表与 Handle 级取消</text>
+
+    
+    <rect x="74" y="834" width="272" height="122" rx="6" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.2" stroke-dasharray="4,2" />
+    <text x="84" y="853" class="font-sans opt-title">[OPT-7] 分布式运行状态与水平扩展：</text>
+    <text x="84" y="872" class="font-sans opt-text">• 解除单机内存限制，将运行注册表、</text>
+    <text x="84" y="889" class="font-sans opt-text">  团队黑板与私有收件箱下沉至 Redis/PG</text>
+    <text x="84" y="908" class="font-sans opt-text">• 支持多节点无状态集群部署，任意实例</text>
+    <text x="84" y="925" class="font-sans opt-text">  均可凭 resume_token 接管恢复运行树</text>
+    <text x="84" y="944" class="font-sans opt-text">• 补齐跨节点分布式锁与事件广播机制</text>
+
+    
+    <rect x="400" y="698" width="300" height="272" rx="10" fill="#FFFFFF" stroke="#34D399" stroke-width="1.5" />
+    <rect x="416" y="712" width="32" height="32" rx="7" fill="#D1FAE5" />
+    <path d="M 432 719 L 441 723 L 441 730 C 441 735 432 739 432 739 C 432 739 423 735 423 730 L 423 723 Z" fill="none" stroke="#059669" stroke-width="1.8" />
+    <text x="458" y="726" class="font-sans card-title">治理权限与树形预算控制</text>
+    <text x="458" y="742" class="font-mono item-text" fill="#059669">RBAC &amp; Shared Budget Tree</text>
+
+    <text x="416" y="766" class="font-sans item-text">• 运行树共享预算 (步数/时限/深度/成本)</text>
+    <text x="416" y="784" class="font-sans item-text">• 预算授予/回收原子账本防跑飞</text>
+    <text x="416" y="802" class="font-sans item-text">• 细粒度 RBAC 权限与危险操作拦截</text>
+    <text x="416" y="820" class="font-sans item-text">• 内置 Guardrails 策略与审计日志</text>
+
+    
+    <rect x="414" y="834" width="272" height="122" rx="6" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.2" stroke-dasharray="4,2" />
+    <text x="424" y="853" class="font-sans opt-title">[OPT-7] 企业级多租户隔离与合规安全：</text>
+    <text x="424" y="872" class="font-sans opt-text">• 内核账本、注册表与存储强制注入</text>
+    <text x="424" y="889" class="font-sans opt-text">  tenant_id 命名空间，实现租户配额隔离</text>
+    <text x="424" y="908" class="font-sans opt-text">• 内置 PII 敏感信息脱敏中间件（防密钥</text>
+    <text x="424" y="925" class="font-sans opt-text">  与隐私泄露）与 Vault/KMS 动态凭证注入</text>
+    <text x="424" y="944" class="font-sans opt-text">• 不可篡改的合规审计归档导出接口</text>
+
+    
+    <rect x="740" y="698" width="300" height="272" rx="10" fill="#FFFFFF" stroke="#34D399" stroke-width="1.5" />
+    <rect x="756" y="712" width="32" height="32" rx="7" fill="#D1FAE5" />
+    <ellipse cx="772" cy="722" rx="8" ry="3.5" fill="none" stroke="#059669" stroke-width="1.8" />
+    <path d="M 764 722 L 764 734 C 764 736 780 736 780 734 L 780 722" fill="none" stroke="#059669" stroke-width="1.8" />
+    <text x="798" y="726" class="font-sans card-title">状态检查点与挂起恢复</text>
+    <text x="798" y="742" class="font-mono item-text" fill="#059669">Checkpoints &amp; Resume Token</text>
+
+    <text x="756" y="766" class="font-sans item-text">• 每步自动落盘状态检查点 (Checkpoint)</text>
+    <text x="756" y="784" class="font-sans item-text">• 人工审批挂起与 Resume Token 恢复</text>
+    <text x="756" y="802" class="font-sans item-text">• 存储后端：File / SQLite / 远端存储</text>
+    <text x="756" y="820" class="font-sans item-text">• output_schema 校验 + 一次自动纠正</text>
+
+    
+    <rect x="754" y="834" width="272" height="122" rx="6" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.2" stroke-dasharray="4,2" />
+    <text x="764" y="853" class="font-sans opt-title">[OPT-7] 生产级强隔离代码执行沙箱：</text>
+    <text x="764" y="872" class="font-sans opt-text">• 替换仅限超时截断的 local 弱沙箱</text>
+    <text x="764" y="889" class="font-sans opt-text">• 提供 Firecracker 微虚机、gVisor 与</text>
+    <text x="764" y="908" class="font-sans opt-text">  Rootless K8s Job 官方隔离沙箱实现</text>
+    <text x="764" y="925" class="font-sans opt-text">• 强制网络白名单、只读文件系统与</text>
+    <text x="764" y="944" class="font-sans opt-text">  cgroup CPU/内存硬限制，防代码逃逸</text>
+
+    
+    <rect x="1080" y="698" width="300" height="272" rx="10" fill="#FFFFFF" stroke="#34D399" stroke-width="1.5" />
+    <rect x="1096" y="712" width="32" height="32" rx="7" fill="#D1FAE5" />
+    <polyline points="1102,732 1108,726 1113,730 1122,720" fill="none" stroke="#059669" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="1138" y="726" class="font-sans card-title">可观测性与三层评测门</text>
+    <text x="1138" y="742" class="font-mono item-text" fill="#059669">Telemetry, Replay &amp; Eval Gate</text>
+
+    <text x="1096" y="766" class="font-sans item-text">• 15 种结构化事件总线与完整 usage 明细</text>
+    <text x="1096" y="784" class="font-sans item-text">• inspect 时间线回放 + attribute 归因</text>
+    <text x="1096" y="802" class="font-sans item-text">• Prometheus /metrics · /healthz · OTLP</text>
+    <text x="1096" y="820" class="font-sans item-text">• 运行门 / CLI / SDK 三层同语义评测</text>
+
+    
+    <rect x="1094" y="834" width="272" height="122" rx="6" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.2" stroke-dasharray="4,2" />
+    <text x="1104" y="853" class="font-sans opt-title">[OPT-8] Web 可视化控制面 (Control UI)：</text>
+    <text x="1104" y="872" class="font-sans opt-text">• 实时可视化多 Agent 运行树拓扑结构</text>
+    <text x="1104" y="889" class="font-sans opt-text">• 展示每步 Token/美元成本燃烧进度条</text>
+    <text x="1104" y="908" class="font-sans opt-text">• 内置高危操作人工审批工作台 (Inbox)</text>
+    <text x="1104" y="925" class="font-sans opt-text">• 提供基于 15 种事件的单步时间旅行</text>
+    <text x="1104" y="944" class="font-sans opt-text">  调试器，降低企业运维与排障门槛</text>
+
+    
+    <line x1="360" y1="784" x2="396" y2="784" stroke="#059669" stroke-width="1.8" marker-start="url(#arrow-emerald)" marker-end="url(#arrow-emerald)" />
+    <line x1="700" y1="784" x2="736" y2="784" stroke="#059669" stroke-width="1.8" marker-start="url(#arrow-emerald)" marker-end="url(#arrow-emerald)" />
+    <line x1="1040" y1="784" x2="1076" y2="784" stroke="#059669" stroke-width="1.8" marker-start="url(#arrow-emerald)" marker-end="url(#arrow-emerald)" />
+  </g>
+
+  
+  <g id="tier-4-contracts-defaults">
+    <rect x="36" y="1040" width="1368" height="184" rx="12" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1.5" />
+    <text x="60" y="1064" class="font-sans tier-label" fill="#334155">LAYER 4 · 契约规范与内置默认层 (Declarative Manifest, Contracts &amp; Built-in Defaults)</text>
+
+    
+    <rect x="60" y="1078" width="426" height="130" rx="8" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.5" />
+    <rect x="76" y="1090" width="28" height="28" rx="6" fill="#E2E8F0" />
+    <path d="M 84 1097 L 96 1097 M 84 1104 L 96 1104 M 84 1111 L 92 1111" stroke="#334155" stroke-width="1.8" stroke-linecap="round" />
+    <text x="114" y="1104" class="font-sans card-title">声明式能力清单 (manifest.toml / .json)</text>
+    <text x="114" y="1120" class="font-mono item-text" fill="#475569">agent-kit validate --manifest manifest.toml</text>
+    <text x="76" y="1142" class="font-sans item-text">• 声明 12 个槽位挂载端点、能力范围与降级策略，启动一次性校验</text>
+    <rect x="74" y="1154" width="398" height="44" rx="5" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1" stroke-dasharray="3,2" />
+    <text x="82" y="1171" class="font-sans opt-title">[OPT-8] 运行期配置热更新与模型灰度切流</text>
+    <text x="82" y="1188" class="font-sans opt-text">支持不重启基座动态下发新 manifest，实现模型故障秒级权重切流</text>
+
+    
+    <rect x="526" y="1078" width="388" height="130" rx="8" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.5" />
+    <rect x="542" y="1090" width="28" height="28" rx="6" fill="#E2E8F0" />
+    <rect x="549" y="1097" width="14" height="14" rx="2" fill="none" stroke="#334155" stroke-width="1.8" />
+    <text x="580" y="1104" class="font-sans card-title">跨语言统一契约 (contracts)</text>
+    <text x="580" y="1120" class="font-mono item-text" fill="#475569">Single Source of Truth · Frame &amp; Schema</text>
+    <text x="542" y="1142" class="font-sans item-text">• 定义 Rust 内核与三语言 SDK 的唯一类型真源与帧协议</text>
+    <rect x="540" y="1154" width="360" height="44" rx="5" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1" stroke-dasharray="3,2" />
+    <text x="548" y="1171" class="font-sans opt-title">[OPT-2/3/7] 扩展协议契约定义</text>
+    <text x="548" y="1188" class="font-sans opt-text">补充心跳帧、MsgPack 协商头、request_id 与 tenant_id 字段</text>
+
+    
+    <rect x="954" y="1078" width="426" height="130" rx="8" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.5" />
+    <rect x="970" y="1090" width="28" height="28" rx="6" fill="#E2E8F0" />
+    <polygon points="984,1096 992,1104 984,1112 976,1104" fill="none" stroke="#334155" stroke-width="1.8" />
+    <text x="1008" y="1104" class="font-sans card-title">内置默认实例与兜底 (defaults)</text>
+    <text x="1008" y="1120" class="font-mono item-text" fill="#475569">Deterministic Model · Local Sandbox · Tools</text>
+    <text x="970" y="1142" class="font-sans item-text">• 内置确定性模型、基础工具与本地沙箱，外部故障自动兜底</text>
+    <rect x="968" y="1154" width="398" height="44" rx="5" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1" stroke-dasharray="3,2" />
+    <text x="976" y="1171" class="font-sans opt-title">[OPT-7] 补齐企业级持久化存储默认后端</text>
+    <text x="976" y="1188" class="font-sans opt-text">在 File/SQLite 之外内建 PostgreSQL 与 Redis 生产级状态驱动</text>
+  </g>
+
+  
+  <g id="connectors">
+    
+    <line x1="210" y1="362" x2="210" y2="466" stroke="#2563EB" stroke-width="2" marker-end="url(#arrow-blue)" />
+    <rect x="134" y="395" width="152" height="22" rx="5" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+    <text x="210" y="410" text-anchor="middle" class="font-sans edge-label" fill="#1D4ED8">下发任务 / 生命周期绑定</text>
+
+    
+    <line x1="935" y1="470" x2="935" y2="366" stroke="#D97706" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-amber)" />
+    <rect x="853" y="395" width="164" height="22" rx="5" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1" />
+    <text x="935" y="410" text-anchor="middle" class="font-sans edge-label" fill="#B45309">回调 12 槽位扩展实现</text>
+
+    
+    <line x1="210" y1="588" x2="210" y2="694" stroke="#2563EB" stroke-width="2" marker-end="url(#arrow-blue)" />
+    <rect x="136" y="619" width="148" height="22" rx="5" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+    <text x="210" y="634" text-anchor="middle" class="font-sans edge-label" fill="#1D4ED8">触发运行循环与审批</text>
+
+    
+    <line x1="935" y1="698" x2="935" y2="592" stroke="#D97706" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-amber)" />
+    <rect x="851" y="619" width="168" height="22" rx="5" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1" />
+    <text x="935" y="634" text-anchor="middle" class="font-sans edge-label" fill="#B45309">按槽位语义发起反向调用</text>
+
+    
+    <line x1="1260" y1="588" x2="1260" y2="694" stroke="#475569" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arrow-slate)" />
+    <rect x="1194" y="619" width="132" height="22" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1" />
+    <text x="1260" y="634" text-anchor="middle" class="font-sans edge-label" fill="#334155">CLI / Daemon 入口</text>
+
+    
+    <line x1="273" y1="1078" x2="273" y2="992" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)" />
+    <rect x="195" y="1003" width="156" height="22" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1" />
+    <text x="273" y="1018" text-anchor="middle" class="font-sans edge-label" fill="#334155">启动校验与运行期热更新</text>
+
+    
+    <line x1="720" y1="1074" x2="720" y2="992" stroke="#475569" stroke-width="2" marker-start="url(#arrow-slate)" marker-end="url(#arrow-slate)" />
+    <rect x="642" y="1003" width="156" height="22" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1" />
+    <text x="720" y="1018" text-anchor="middle" class="font-sans edge-label" fill="#334155">统一帧协议与类型契约</text>
+
+    
+    <line x1="1167" y1="1078" x2="1167" y2="992" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)" />
+    <rect x="1089" y="1003" width="156" height="22" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1" />
+    <text x="1167" y="1018" text-anchor="middle" class="font-sans edge-label" fill="#334155">内置实现与分布式存储</text>
+  </g>
+</svg>

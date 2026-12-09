@@ -186,6 +186,73 @@ class ControlConcurrencyTest(unittest.TestCase):
             done.wait(3)
 
 
+class ControlReconnectTest(unittest.TestCase):
+    def test_disconnect_replays_same_request_id_and_session(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(2)
+        port = listener.getsockname()[1]
+        hellos = []
+        requests = []
+        failures = []
+        done = threading.Event()
+
+        def serve():
+            try:
+                # 第一条连接：收下 run 后直接断开，不回响应（模拟控制连接闪断）
+                conn, _ = listener.accept()
+                conn.settimeout(5)
+                hello = read_frame(conn)
+                hellos.append(hello.payload)
+                write_frame(conn, Envelope.hello_ack(hello.id, {
+                    "accepted": [], "resumable": True,
+                    "server": {"version": "test", "protocol": 1,
+                               "features": ["event_seq", "control_resume"]},
+                }))
+                requests.append(read_frame(conn))
+                conn.close()
+
+                # 第二条连接：同一 session_id，客户端用原请求 id + payload 重放
+                conn2, _ = listener.accept()
+                conn2.settimeout(5)
+                hello2 = read_frame(conn2)
+                hellos.append(hello2.payload)
+                write_frame(conn2, Envelope.hello_ack(hello2.id, {
+                    "accepted": [], "resumable": True,
+                    "server": {"version": "test", "protocol": 1,
+                               "features": ["event_seq", "control_resume"]},
+                }))
+                req2 = read_frame(conn2)
+                requests.append(req2)
+                write_frame(conn2, run_result_reply(req2))
+                while read_frame(conn2) is not None:
+                    pass
+            except Exception as e:  # noqa: BLE001
+                failures.append(e)
+            finally:
+                done.set()
+                listener.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        client = ControlClient.connect("127.0.0.1", port, None)
+        try:
+            r = client.run("hello")
+            self.assertEqual(r.answer, "hello back")
+            self.assertEqual([req.id for req in requests], ["r1", "r1"],
+                             "重连必须复用原请求 id")
+            self.assertEqual(requests[0].payload, requests[1].payload,
+                             "重连必须复用原 payload")
+            self.assertEqual(hellos[0]["session_id"], hellos[1]["session_id"],
+                             "重连必须复用同一控制会话 id")
+            self.assertTrue(hellos[0]["session_id"])
+            self.assertTrue(client.resumable())
+            self.assertEqual(client.server_info()["features"], ["event_seq", "control_resume"])
+            self.assertEqual(failures, [])
+        finally:
+            client.close()
+            done.wait(3)
+
+
 class AgentKitEvaluateTest(unittest.TestCase):
     """AgentKit.evaluate：入口侧评测编排（不拉起基座，run 打桩）。"""
 

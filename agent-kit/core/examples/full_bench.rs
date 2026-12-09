@@ -99,7 +99,7 @@ fn connect_fake(addr: SocketAddr, hello: Value) -> TcpStream {
     s.set_nodelay(true).unwrap();
     let env = Envelope {
         v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(),
-        trace_id: String::new(), payload: hello, error: None, deadline_ms: None,
+        trace_id: String::new(), payload: hello, error: None, deadline_ms: None, seq: None,
     };
     write_frame(&mut s, &env).unwrap();
     let _ack = read_frame(&mut s).unwrap().unwrap();
@@ -108,7 +108,7 @@ fn connect_fake(addr: SocketAddr, hello: Value) -> TcpStream {
 
 fn envelope(kind: Kind, id: &str, payload: Value) -> Envelope {
     Envelope { v: 1, id: id.into(), kind, slot: String::new(), method: String::new(),
-               trace_id: String::new(), payload, error: None, deadline_ms: None }
+               trace_id: String::new(), payload, error: None, deadline_ms: None, seq: None }
 }
 
 fn hello_json(caps: Value) -> Value {

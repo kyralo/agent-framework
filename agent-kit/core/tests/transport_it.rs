@@ -28,7 +28,7 @@ const MANIFEST: &str = r#"{
 }"#;
 
 fn env(kind: Kind, id: &str, payload: Value) -> Envelope {
-    Envelope { v: 1, id: id.into(), kind, slot: String::new(), method: String::new(), trace_id: String::new(), payload, error: None, deadline_ms: None }
+    Envelope { v: 1, id: id.into(), kind, slot: String::new(), method: String::new(), trace_id: String::new(), payload, error: None, deadline_ms: None, seq: None }
 }
 
 fn hello(addr: SocketAddr, payload: Value) -> (TcpStream, Envelope) {

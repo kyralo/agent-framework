@@ -44,6 +44,55 @@ fn bench_pipeline_roundtrip() {
     println!("[bench] 管线往返 100B×200：p50={:.1}µs p99={:.1}µs", p(0.5), p(0.99));
 }
 
+// ---------------------------------------------------------------- 控制面：64 并发 run（内核侧）
+
+#[test]
+#[ignore]
+fn bench_control_concurrency_64() {
+    const N: usize = 64;
+    let (_manifest, server, addr) = start_bench();
+    let (stream, _) = connect_plugin(addr, hello_bench(false));
+    thread::spawn(move || serve_bench_llm(stream));
+    server.wait_for(&["bench".to_string()], Duration::from_secs(2));
+
+    let mut control = std::net::TcpStream::connect(addr).unwrap();
+    control.set_nodelay(true).unwrap();
+    let control_hello = Envelope {
+        kind: Kind::Hello,
+        ..Envelope::request("h-control", "", "", "", json!({
+            "protocol": 1, "role": "control", "session_id": "bench-c64"
+        }))
+    };
+    write_frame(&mut control, &control_hello).unwrap();
+    let ack = read_frame(&mut control).unwrap().unwrap();
+    assert!(ack.payload.get("error").is_none(), "{:?}", ack.payload);
+
+    let t0 = Instant::now();
+    for i in 0..N {
+        let req = Envelope::request(
+            &format!("c{i}"), "agent", "run", "", json!({ "input": format!("task-{i}") }),
+        );
+        write_frame(&mut control, &req).unwrap();
+    }
+    let mut done = 0;
+    while done < N {
+        let env = read_frame(&mut control).unwrap().unwrap();
+        if env.kind == Kind::Event {
+            continue;
+        }
+        assert_eq!(env.kind, Kind::Response);
+        assert!(env.error.is_none(), "{:?}", env.error);
+        assert_eq!(env.payload["status"], "finished");
+        done += 1;
+    }
+    let dt = t0.elapsed();
+    println!(
+        "[bench] 单控制连接 64 并发 run（内核侧，无 SDK 开销）：{:?}，{:.0} req/s",
+        dt,
+        N as f64 / dt.as_secs_f64()
+    );
+}
+
 // ---------------------------------------------------------------- 线上字节：增量历史开/关
 
 fn bench_wire_bytes(incremental: bool) -> u64 {
@@ -228,7 +277,7 @@ fn start_bench() -> (Arc<Manifest>, PipelineServer, SocketAddr) {
 fn hello_bench(incremental: bool) -> Value {
     json!({ "protocol": 1, "plugin": "bench", "version": "0",
         "capabilities": { "multiplex": true, "incremental_history": incremental },
-        "max_in_flight": 16,
+        "max_in_flight": 128,
         "implements": [
           { "slot": "llm", "mode": "replace" },
           { "slot": "tools", "mode": "add",
@@ -238,7 +287,7 @@ fn hello_bench(incremental: bool) -> Value {
 fn connect_plugin(addr: SocketAddr, hello: Value) -> (std::net::TcpStream, Value) {
     let mut s = std::net::TcpStream::connect(addr).unwrap();
     s.set_nodelay(true).unwrap();
-    let env = Envelope { v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload: hello, error: None, deadline_ms: None };
+    let env = Envelope { v: 1, id: "h1".into(), kind: Kind::Hello, slot: String::new(), method: String::new(), trace_id: String::new(), payload: hello, error: None, deadline_ms: None, seq: None };
     write_frame(&mut s, &env).unwrap();
     let ack = read_frame(&mut s).unwrap().unwrap();
     (s, ack.payload)
@@ -248,5 +297,25 @@ fn serve_echo(mut s: std::net::TcpStream) {
     while let Ok(Some(req)) = read_frame(&mut s) {
         let payload = json!({ "message": { "role": "assistant", "content": "ok" } });
         let _ = write_frame(&mut s, &Envelope::response(&req.id, payload));
+    }
+}
+
+/// 64 并发 run 用的最小模型层：每个请求独立线程 + 1ms 延迟后回 "ok"。
+/// 串行回复会让 64 个 run 在插件侧排队，测不出控制面并发。
+fn serve_bench_llm(s: std::net::TcpStream) {
+    let mut reader = s.try_clone().unwrap();
+    let writer = Arc::new(Mutex::new(s));
+    while let Ok(Some(req)) = read_frame(&mut reader) {
+        if req.kind != Kind::Request {
+            continue;
+        }
+        let writer = writer.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1));
+            let payload = json!({ "message": { "role": "assistant", "content": "ok" } });
+            if let Ok(mut out) = writer.lock() {
+                let _ = write_frame(&mut *out, &Envelope::response(&req.id, payload));
+            }
+        });
     }
 }
