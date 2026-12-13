@@ -228,12 +228,10 @@ class PluginRuntime:
             except OSError:
                 pass  # 连接已关闭
 
-    def _rebuild_history(self, env: Envelope) -> LlmRequest:
-        """增量历史传输：带 history_base 时 messages 只是基准之后的新增后缀，
-        用缓存重建全量再交给模型层（业务实现零感知）。定义性全量发送建立基准；
-        缓存未命中抛 history_miss，内核会全量重发。"""
-        payload = env.payload or {}
-        sent = LlmRequest.from_dict(payload)
+    def _rebuild_messages(self, payload, sent):
+        """增量历史传输的公共重建：带 history_base 时 sent 只是基准之后的新增后缀，
+        用缓存拼出全量。定义性全量发送建立基准；缓存未命中抛 history_miss，
+        内核会全量重发。llm 与 context 共用同一套缓存键（内核已按槽位命名空间隔离）。"""
         base = payload.get("history_base")
         if not isinstance(base, dict) or not base.get("id"):
             return sent
@@ -243,15 +241,22 @@ class PluginRuntime:
         with self._history_lock:
             cached = self._history.get(bid)
             if defining:
-                full = sent.messages  # 定义性全量：messages 即基准
+                full = list(sent)  # 定义性全量：messages 即基准
             elif cached is not None and len(cached) == count:
-                full = list(cached) + sent.messages
+                full = list(cached) + list(sent)
             else:
                 raise RuntimeError("history_miss: unknown history base %s" % bid)
             self._history[bid] = full
             self._history.move_to_end(bid)
             while len(self._history) > 8:
                 self._history.popitem(last=False)
+        return full
+
+    def _rebuild_history(self, env: Envelope) -> LlmRequest:
+        """llm 的增量历史：重建 messages 后保留 tools/status_bar/params/response_format。"""
+        payload = env.payload or {}
+        sent = LlmRequest.from_dict(payload)
+        full = self._rebuild_messages(payload, sent.messages)
         # status_bar/params/response_format 不进历史缓存：它们是每步独立字段，重建时原样带上。
         return LlmRequest(messages=full, tools=sent.tools, status_bar=sent.status_bar,
                           params=sent.params, response_format=sent.response_format)
@@ -341,8 +346,9 @@ class PluginRuntime:
                 h.on_resume(ctx, bool(payload.get("approved")))
             return Envelope.response(env.id, env.trace_id, {"ok": True})
         if env.slot == "context" and env.method == "assemble":
+            history = self._rebuild_messages(payload, payload.get("messages") or [])
             msgs = self.context.assemble(
-                payload.get("system"), payload.get("messages") or [],
+                payload.get("system"), history,
                 payload.get("memory_notes") or [], int(payload.get("budget_chars") or 0))
             return Envelope.response(env.id, env.trace_id, {"messages": msgs})
         if env.slot == "planner" and env.method == "plan":

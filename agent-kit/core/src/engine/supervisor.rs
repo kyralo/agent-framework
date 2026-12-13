@@ -559,6 +559,10 @@ fn handle_attach(rt: &Runtime, link: &ControlLink, req: &Envelope) -> Envelope {
     let requested_run = str_field(req, "run_id").unwrap_or("");
     let last_seq = req.payload.get("last_event_seq").and_then(Value::as_u64).unwrap_or(0);
 
+    // run 在独立线程里登记请求；attach 可能先到，给它一个短窗口而不是误报 not_found。
+    if !request_id.is_empty() {
+        link.wait_registered(request_id, Duration::from_millis(500));
+    }
     let cached = if request_id.is_empty() { None } else { link.cached_request(request_id) };
     let known_request = !request_id.is_empty() && link.has_request(request_id);
     let run_id = if !requested_run.is_empty() {

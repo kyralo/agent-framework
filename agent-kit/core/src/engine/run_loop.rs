@@ -1260,7 +1260,8 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                 // 非 layered 实现走普通 assemble。组装失败 = 该 run 失败(required 扩展的
                 // fail-closed 语义在这里落地)。
                 let assembled = if let Some(ta) = rt.task_context.as_ref() {
-                    match ta.assemble_for_task(
+                    match ta.assemble_for_task_with_ctx(
+                        &ctx,
                         profile.system_prompt.as_deref(),
                         &state.messages,
                         &notes,
@@ -1271,7 +1272,8 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                         Err(e) => return fail(rt, state, e),
                     }
                 } else {
-                    match rt.context.assemble(
+                    match rt.context.assemble_with_ctx(
+                        &ctx,
                         profile.system_prompt.as_deref(),
                         &state.messages,
                         &notes,

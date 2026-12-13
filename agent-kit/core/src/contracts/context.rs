@@ -1,4 +1,4 @@
-use crate::contracts::model::Message;
+use crate::contracts::model::{CallCtx, Message};
 
 /// 一次组装的结果：发给模型的消息，加上压缩报告（用于事件与观测）。
 pub struct Assembled {
@@ -52,6 +52,19 @@ pub trait ContextAssembler: Send + Sync {
         memory_notes: &[String],
         budget_chars: usize,
     ) -> crate::error::Result<Assembled>;
+
+    /// 带运行上下文（run_id/trace_id）的组装。默认忽略上下文，调用 [`assemble`]。
+    /// 远端增量历史用它按 run 维护基准线；内置实现无需覆盖。
+    fn assemble_with_ctx(
+        &self,
+        _ctx: &CallCtx,
+        system: Option<&str>,
+        history: &[Message],
+        memory_notes: &[String],
+        budget_chars: usize,
+    ) -> crate::error::Result<Assembled> {
+        self.assemble(system, history, memory_notes, budget_chars)
+    }
 }
 
 /// 组装上下文：带任务目标的完整参数（上下文感知压缩需要知道"为什么压缩"）。
@@ -64,4 +77,17 @@ pub trait TaskAwareAssembler: Send + Sync {
         budget_chars: usize,
         task_query: &str,
     ) -> crate::error::Result<Assembled>;
+
+    /// 带运行上下文的版本；默认转调 [`assemble_for_task`]。
+    fn assemble_for_task_with_ctx(
+        &self,
+        _ctx: &CallCtx,
+        system: Option<&str>,
+        history: &[Message],
+        memory_notes: &[String],
+        budget_chars: usize,
+        task_query: &str,
+    ) -> crate::error::Result<Assembled> {
+        self.assemble_for_task(system, history, memory_notes, budget_chars, task_query)
+    }
 }

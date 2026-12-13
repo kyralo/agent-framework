@@ -245,7 +245,7 @@ agent-kit 的差异化不在“功能更多”，而在**故障隔离、语言�
 - **协议**：control hello 支持 `session_id`；`hello_ack` 回 `session_id` / `resumable` / `server: { version, protocol, features }`。新增 `agent.attach`（按 `request_id`/`run_id` 补发结果与事件）与事件帧 `seq`。
 - **内核**：新增 `engine/control.rs`（`ControlHub` / `ControlLink`）——Runtime 跨控制连接复用；请求按 `Envelope.id` + payload 哈希幂等；结果缓存上限 256 条；可恢复会话断开后按 `AGENT_KIT_CONTROL_GRACE_MS`（缺省 30s）等待重连。无 `session_id` 的旧客户端保持“断开即退出”。
 - **SDK**：Python / Java / TypeScript 控制客户端均带稳定 `session_id`、指数退避（100ms→5s）重连，并用原请求 id + payload 重放；旧基座无 `resumable` 能力时保持 fail-fast。
-- **测试**：Rust 359（实跑 353，6 个 bench ignored）；Python 45；TypeScript 29；Java 41。新增用例覆盖：同连接重复请求幂等、冲突请求拒绝、运行中断线重连不重复执行、`agent.attach` 结果/事件补发、双控制连接响应不串线、控制协议版本门禁、三语言重连复用请求 id/session id。
+- **测试**：Rust 363（实跑 357，6 个 bench ignored）；Python 46；TypeScript 30；Java 42。新增用例覆盖：同连接重复请求幂等、冲突请求拒绝、运行中断线重连不重复执行、`agent.attach` 结果/事件补发、双控制连接响应不串线、控制协议版本门禁、三语言重连复用请求 id/session id。
 - **兼容性**：协议只增字段（`seq`/`session_id`/`server`/`resumable`），旧 SDK/旧基座可继续工作；`AGENT_KIT_CONTROL_GRACE_MS=0` 可恢复旧语义。
 - **混沌演练（`scripts/p0/`）**：
   - `kill9_resume.py`：写工具审批挂起 → `SIGKILL` 基座 → 同 state dir 重启 → `resume_token` 恢复；PASS，工具恰好执行一次。
@@ -263,6 +263,58 @@ agent-kit 的差异化不在“功能更多”，而在**故障隔离、语言�
 - 口径：64 并发是单连接多路复用，不是 64 条连接；包含 Python 开销，不是纯内核微基准。数字以脚本输出为准，`--json` 入库对比。
 
 **Phase 0 剩余**：P0-1 真实负载（待定场景/模型供应商）、P0-2 PyPI/npm/Maven 预编译包与首个 tag。
+
+---
+
+## 9. 进程外 IPC / 大上下文优化评估（2026-12-13）
+
+> 评估对象：UDS/RTT、`context_view`、blob/tmpfs、`batch_invoke`、增量历史、异步观测方案。
+> 结论先行：P0-4 基线中端到端 p50 为 33–46ms，而 IPC 管线 RTT p50 为 27–54µs（占比 <0.2%）。
+> 当前值得做的是 blob 目录与 state 分离、远端 tracer 异步化（均已实施）；UDS/batch/context_view
+> 在现有代码上没有提案假设的收益，先不做。
+
+### 9.1 逐条核对
+
+| 提案项 | 代码事实 | 判断 / 处置 |
+|---|---|---|
+| `TCP_NODELAY`（P0） | 内核 `server.rs:669`、`tls.rs:138`、`tls_split.rs:88`；Python `entry.py:122`/`runtime.py:106`；Java `ControlClient.java:96`/`PluginRuntime.java:238`；TS `entry.ts:121`/`runtime.ts:110` 均已设置 | **已落地，无需改动** |
+| UDS（P0） | 仅 TCP 监听；`Conn` 有 `Boxed` 但没有 Unix split；Windows 需命名管道；TLS 绑定 `TcpStream` | **延后**：不是“极低”。需 `Conn::Unix` + `try_clone` 拆分、三语言客户端、Windows 分支、TLS 约束；先测量再决定 |
+| `context_view`（P0） | `RemotePermission::check` 只发 `{tool, side_effect, args, roles, run_id}`；guardrail 四阶段 payload 分别是 `{input}` / `{text, tool_calls}` / `{tool, arguments}` / `{tool, content, is_error}`，都不含历史；只有 hook `on_llm`/`on_context` 发完整 messages | **对 permission/guardrails 无效**；hook 投影需要只读 hook 标记，否则改写响应会截断历史。暂不做 |
+| blob 64KiB + 引用（P1） | `run_loop.rs::maybe_spill` 默认 65536；`BlobStore` + `read_reference`；10MB 实测工具消息 154B、第二次上下文 181 字符 | **已落地**；本次新增 `AGENT_KIT_BLOB_DIR` 支持 tmpfs，不改 state/sqlite |
+| 中间槽位透传引用、llm 自动解引用（P1） | 引用只对工具结果生效；治理槽位 payload 本来没有大载荷；llm 请求的 messages 已由增量历史控制 | **不做自动解引用**：会把大结果重新塞进模型上下文，违背 `read_reference` 按需读取的设计 |
+| `batch_invoke`（P1） | guardrails 已用 scoped thread 并行；permission 顺序、hooks 顺序是语义要求；只有同连接相邻调用可合并 | **延后**：收益约 2×30µs/步，相对 p50 33ms 可忽略；短路/改写语义复杂，三端 SDK 成本高 |
+| 增量历史/`msg_seq`/ack（P2） | `RemoteLlm` 已有 `history_base {id, count}`、前缀匹配、`history_miss` 全量回退；本次把同一协议接到 `RemoteContextAssembler`（`ctx:h*` 命名空间隔离） | **llm + context 已落地**；`msg_seq/last_acked` 冗余。剩余真正未解决的是 `state_store.save_run`（整 `RunState`，8MiB 上限）与 hook `on_llm/on_context` 的全量上下文 |
+| 观测异步（P2） | `RemoteTracer` 原来同步 `call_timeout`（1s 超时，fail-open）；after/notify hooks 可异步，before/intercept 必须同步 | **tracer 已实施**：有界队列 + 后台线程 + 丢帧计数；hooks 异步需要显式只读/顺序语义，后续 |
+| 动静分离 | rbac/rules/file/git/code_search/clock/todo/retrieval 均内置核内；外部槽位只放模型/业务工具 | **已是现状**，无新工作 |
+
+### 9.2 本次实施
+
+1. **`AGENT_KIT_BLOB_DIR`**（`core/src/engine/blobs.rs`）：blob 目录可与 state 分离；
+   `/dev/shm/agent-kit-blobs` 只加速大载荷，sqlite/事件日志仍留在持久磁盘。新增纯函数解析测试。
+2. **远端 tracer 异步化**（`core/src/engine/remote.rs`）：`span` 只入有界队列
+   （`AGENT_KIT_TRACER_QUEUE`，缺省 1024），后台线程串行调用插件；满队丢最新，
+   `agent_kit_tracer_dropped_total` 计数。新增慢插件测试：5000 span <200ms，`dropped > 0`。
+3. **`context.assemble` 增量历史**：`ContextAssembler`/`TaskAwareAssembler` 增加带 `CallCtx`
+   的默认方法；`RemoteContextAssembler` 按 `ctx.run_id` 维护 `history_base`/`history_miss`
+   基准线（命名空间 `ctx:`，与 llm 缓存隔离）。三语言 SDK 在 context 分发前重建全量；
+   新增 core 集成测试与 Python/TS/Java 各一条重建测试。
+
+### 9.3 不建议现在做
+
+- **UDS**：当前端到端 p50 33–46ms，IPC RTT 27–54µs，占比 <0.2%；UDS 的 10–20µs 收益被
+  run loop/Python 开销淹没。若做，先以 Unix-only 明文、`Conn::Unix` + `try_clone` 拆分、
+  Python/TS 先行验证，再评估 Java `SocketChannel` 与 Windows 命名管道。
+- **`batch_invoke` / `context_view` / 自动解引用**：前提与现有协议不符（payload 已最小、
+  guardrails 已并行、大载荷已引用）；先补测量再立项。
+- **通用 delta**：llm 增量已落地；推广到 `context.assemble`/`hooks`/`state_store` 需要每槽位
+  的缓存/改写语义与失配回退，属于独立项目。
+
+### 9.4 真正的下一优先级
+
+1. 远端 `state_store.save_run` 的大载荷/全量重传（长会话 + 远端后端最痛；`context` 已解决）。
+2. 只读 hook 声明 + 异步观测（保留 before/intercept 同步）；hook `on_llm/on_context` 的
+   全量上下文可按只读标记做投影/增量。
+3. P0-2 分发（PyPI/npm/Maven + 首个 tag）；UDS 等有真实部署需求再做。
 
 ---
 

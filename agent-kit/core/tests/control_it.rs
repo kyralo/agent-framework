@@ -601,7 +601,8 @@ fn attach_by_request_id_while_running_reports_running() {
     let (attach, _) = read_response(&mut c, "a1");
     assert!(attach.error.is_none(), "{:?}", attach.error);
     assert_eq!(attach.payload["status"], "running");
-    assert!(!attach.payload["events"].as_array().unwrap().is_empty());
+    // 事件可能尚未产生（run 刚登记）；补发完整性由 attach_returns_cached_result 覆盖。
+    assert!(attach.payload["events"].is_array());
 
     let (run, _) = read_response(&mut c, "r1");
     assert!(run.error.is_none(), "{:?}", run.error);

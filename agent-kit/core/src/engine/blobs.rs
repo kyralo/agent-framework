@@ -32,12 +32,22 @@ impl BlobStore {
         BlobStore { dir: dir.into() }
     }
 
-    /// 目录来自 `AGENT_KIT_STATE_DIR`（缺省 `./.agent-kit-state`）下的 `blobs/`。
+    /// 目录优先级：
+    /// 1. `AGENT_KIT_BLOB_DIR`（显式目录，可直接指向 tmpfs，如 `/dev/shm/agent-kit-blobs`）；
+    /// 2. `AGENT_KIT_STATE_DIR`（缺省 `./.agent-kit-state`）下的 `blobs/`。
+    ///
+    /// 把 blob 目录与 state 目录分开，才能只把易失的大载荷放到内存盘，
+    /// 而 sqlite 检查点/事件日志仍留在持久磁盘。
     pub fn from_env() -> Self {
-        let root: PathBuf = Self::TEST_DIR.with(|t| t.borrow().clone()).unwrap_or_else(|| {
-            PathBuf::from(std::env::var("AGENT_KIT_STATE_DIR").unwrap_or_else(|_| ".agent-kit-state".to_string()))
-        });
-        Self::new(root.join("blobs"))
+        // 测试注入的是 state 根（与原语义一致），仍追加 blobs/ 子目录。
+        if let Some(root) = Self::TEST_DIR.with(|t| t.borrow().clone()) {
+            return Self::new(root.join("blobs"));
+        }
+        let state_dir = PathBuf::from(
+            std::env::var("AGENT_KIT_STATE_DIR").unwrap_or_else(|_| ".agent-kit-state".to_string()),
+        );
+        let blob_dir = std::env::var("AGENT_KIT_BLOB_DIR").ok();
+        Self::new(resolve_blob_dir(&state_dir, blob_dir.as_deref()))
     }
 
     fn path_of(&self, id: &str) -> Result<PathBuf> {
@@ -115,6 +125,14 @@ impl BlobStore {
     }
 }
 
+/// 纯函数：解析 blob 目录（显式目录优先；空白值视为未设置）。
+fn resolve_blob_dir(state_dir: &std::path::Path, blob_dir: Option<&str>) -> PathBuf {
+    match blob_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => state_dir.join("blobs"),
+    }
+}
+
 /// 历史摘要文本：模型据此知道有大结果可按需读取。
 pub fn summary_text(reference: &ResultRef) -> String {
     format!(
@@ -179,5 +197,25 @@ mod tests {
         assert!(text.len() < MAX_READ + 200, "{}", text.len());
         assert!(text.contains("bytes shown"), "{}", &text[text.len().saturating_sub(120)..]);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn blob_dir_override_is_used_verbatim() {
+        let state = std::path::Path::new("/var/lib/agent-kit");
+        assert_eq!(
+            resolve_blob_dir(state, Some("/dev/shm/agent-kit-blobs")),
+            std::path::PathBuf::from("/dev/shm/agent-kit-blobs")
+        );
+    }
+
+    #[test]
+    fn blob_dir_defaults_to_state_subdir() {
+        let state = std::path::Path::new("/var/lib/agent-kit");
+        assert_eq!(resolve_blob_dir(state, None), std::path::PathBuf::from("/var/lib/agent-kit/blobs"));
+        assert_eq!(
+            resolve_blob_dir(state, Some("   ")),
+            std::path::PathBuf::from("/var/lib/agent-kit/blobs"),
+            "blank override must fall back to the durable state dir"
+        );
     }
 }

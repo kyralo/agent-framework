@@ -97,6 +97,9 @@ pub struct Assembled { pub messages: Vec<Message>,
 pub trait ContextAssembler: Send + Sync {
     fn assemble(&self, system: Option<&str>, history: &[Message],
                 memory_notes: &[String], budget_chars: usize) -> Assembled;
+    // 默认转调 assemble；远端增量历史用 ctx.run_id 维护每 run 基准线。
+    fn assemble_with_ctx(&self, ctx: &CallCtx, system: Option<&str>, history: &[Message],
+                         memory_notes: &[String], budget_chars: usize) -> Assembled;
 }
 ```
 
@@ -105,6 +108,7 @@ pub trait ContextAssembler: Send + Sync {
 - **内置 `simple`**：不看预算，全量组装。
 - **内置 `layered`**：分层管线——噪声删除 → 截断旧工具结果 → LLM 摘要 → 滚动窗口；摘要器经 `summarizer` 选项选择：`echo`（默认，抽取首行的确定性占位）或 `llm`（经当前模型层真实摘要，输出封顶 800 字符），如 `"context": {"builtin": "layered", "summarizer": "llm"}`。
 - **Java**：`spi/ContextAssembler`（经管线接通，`assemble` 带 `budgetChars`）。
+- **增量历史**：远端 `context` 插件声明 `incremental_history` 时，追加式历史只发后缀 `{history_base, messages}`；SDK 用 `ctx:h*`/`llm:h*` 隔离的缓存重建全量再交给业务组装器。缓存失配回 `history_miss`，内核全量重发一次。
 
 ## capability.memory — `MemoryStore`
 
@@ -185,6 +189,7 @@ pub trait Tracer: Send + Sync {
 ```
 
 - **内置 `stderr`**：`[trace <epoch_ms> <trace_id> run <run_id>] name: detail`。
+- **远端 `tracer` 扩展**：`span` 只入有界异步队列（`AGENT_KIT_TRACER_QUEUE`，缺省 1024），后台线程串行调用插件；队列满丢最新并累加 `agent_kit_tracer_dropped_total`，调用失败 fail-open。慢观测插件不会阻塞模型/工具主链路。
 - **内置 `otlp`**：OpenTelemetry OTLP/HTTP JSON 导出（`POST /v1/traces`），后台批量、非阻塞，队列满丢弃并告警一次。选择方式：`builtin = "otlp"`，或设置 `OTEL_EXPORTER_OTLP_ENDPOINT`（默认 `http://127.0.0.1:4318`）后自动启用；`OTEL_SERVICE_NAME`（默认 `agent-kit`）、`OTEL_EXPORTER_OTLP_HEADERS`（`k=v,k2=v2`）可选。仅支持 `http://`——HTTPS 由本地 Collector 终止（sidecar 部署）；导出失败只告警，不影响运行。span 带 `agent_kit.*` 属性，llm/tool 额外映射 `gen_ai.operation.name`/`gen_ai.provider.name`/`gen_ai.tool.name`（能解析时）。
 
 ## policy.evals — `Evaluator`

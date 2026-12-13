@@ -414,9 +414,8 @@ public final class PluginRuntime {
      * 用缓存重建全量再交给模型层（业务实现零感知）。定义性全量发送（count == messages.len）
      * 建立基准；缓存未命中回 {@code history_miss}，内核会全量重发。
      */
-    private LlmRequest rebuildHistory(Envelope req) throws IOException {
-        LlmRequest sent = Json.MAPPER.treeToValue(req.payload(), LlmRequest.class);
-        JsonNode hb = req.payload().path("history_base");
+    private List<Message> rebuildMessages(JsonNode payload, List<Message> sent) throws IOException {
+        JsonNode hb = payload.path("history_base");
         if (!hb.isObject() || !hb.hasNonNull("id")) {
             return sent;
         }
@@ -427,17 +426,23 @@ public final class PluginRuntime {
             List<Message> base = historyCache.get(id);
             List<Message> full;
             if (defining) {
-                full = sent.messages(); // 定义性全量：messages 即基准
+                full = sent; // 定义性全量：messages 即基准
             } else if (base != null && base.size() == count) {
                 full = new ArrayList<>(base);
-                full.addAll(sent.messages());
+                full.addAll(sent);
             } else {
                 throw new AgentException("history_miss", "unknown history base " + id);
             }
             historyCache.put(id, full);
-            // status_bar/params/response_format 不进历史缓存：它们是每步独立字段，重建时原样带上。
-            return new LlmRequest(full, sent.tools(), sent.statusBar(), sent.params(), sent.responseFormat());
+            return full;
         }
+    }
+
+    private LlmRequest rebuildHistory(Envelope req) throws IOException {
+        LlmRequest sent = Json.MAPPER.treeToValue(req.payload(), LlmRequest.class);
+        List<Message> full = rebuildMessages(req.payload(), sent.messages());
+        // status_bar/params/response_format 不进历史缓存：它们是每步独立字段，重建时原样带上。
+        return new LlmRequest(full, sent.tools(), sent.statusBar(), sent.params(), sent.responseFormat());
     }
 
     private Envelope dispatch(Envelope req, CallContext ctx, java.io.OutputStream connOut) throws Exception {
@@ -539,8 +544,9 @@ public final class PluginRuntime {
         }
         if ("context".equals(req.slot()) && "assemble".equals(req.method())) {
             JsonNode hp = req.payload();
-            List<Message> history = new java.util.ArrayList<>();
-            hp.path("messages").forEach(n -> history.add(Json.MAPPER.convertValue(n, Message.class)));
+            List<Message> rawHistory = new java.util.ArrayList<>();
+            hp.path("messages").forEach(n -> rawHistory.add(Json.MAPPER.convertValue(n, Message.class)));
+            List<Message> history = rebuildMessages(hp, rawHistory);
             List<String> notes = new java.util.ArrayList<>();
             hp.path("memory_notes").forEach(n -> notes.add(n.asText("")));
             String system = hp.path("system").isTextual() ? hp.path("system").asText() : null;

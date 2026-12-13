@@ -297,8 +297,7 @@ export class PluginRuntime {
    * 用缓存重建全量再交给模型层（业务实现零感知）。定义性全量发送建立基准；
    * 缓存未命中抛错（消息里含 history_miss），内核会全量重发。
    */
-  private rebuildHistory(payload: any): import("./model").LlmRequest {
-    const sent = parseLlmRequest(payload);
+  private rebuildMessages(payload: any, sent: Message[]): Message[] {
     const base = payload?.history_base;
     if (!base || typeof base.id !== "string") {
       return sent;
@@ -306,9 +305,9 @@ export class PluginRuntime {
     const cached = this.historyCache.get(base.id);
     let full: Message[];
     if (base.defining === true) {
-      full = sent.messages; // 定义性全量：messages 即基准
+      full = sent; // 定义性全量：messages 即基准
     } else if (cached && cached.length === base.count) {
-      full = [...cached, ...sent.messages];
+      full = [...cached, ...sent];
     } else {
       throw new Error(`history_miss: unknown history base ${base.id}`);
     }
@@ -317,6 +316,12 @@ export class PluginRuntime {
     while (this.historyCache.size > 8) {
       this.historyCache.delete(this.historyCache.keys().next().value as string);
     }
+    return full;
+  }
+
+  private rebuildHistory(payload: any): import("./model").LlmRequest {
+    const sent = parseLlmRequest(payload);
+    const full = this.rebuildMessages(payload, sent.messages);
     // status_bar/params/response_format 不进历史缓存：它们是每步独立字段，重建时原样带上。
     return {
       messages: full,
@@ -376,8 +381,9 @@ export class PluginRuntime {
       });
     }
     if (env.slot === "context" && env.method === "assemble" && this.context) {
+      const history = this.rebuildMessages(payload, payload.messages ?? []);
       const messages = this.context.assemble(
-        payload.system ?? null, payload.messages ?? [], payload.memory_notes ?? [],
+        payload.system ?? null, history, payload.memory_notes ?? [],
         Number(payload.budget_chars ?? 0));
       return responseEnvelope(env.id, env.trace_id, { messages });
     }

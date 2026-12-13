@@ -24,6 +24,22 @@ All notable changes to agent-kit are documented here. The format follows
   `p0_baseline.py` measures 64 concurrent runs on one control connection
   (plaintext/TLS), a 10MiB tool result spilled to a blob reference, and a 1s
   control disconnect. `run_all.sh` runs all of them.
+- Incremental history for remote `context.assemble`: when the context plugin
+  declares `incremental_history`, appended history is sent as a `history_base` +
+  suffix (namespaced `ctx:h*`, isolated from `llm:h*`); the SDK reconstructs the
+  full list before invoking the business assembler. A cache miss returns
+  `history_miss` and the engine resends one full snapshot. `ContextAssembler` /
+  `TaskAwareAssembler` gained ctx-aware default methods; direct calls without a
+  run id keep the full-history behavior.
+- Blob storage can use a separate directory via `AGENT_KIT_BLOB_DIR` (default
+  `<AGENT_KIT_STATE_DIR>/blobs`). This allows putting only large, disposable
+  tool-result blobs on tmpfs (e.g. `/dev/shm/agent-kit-blobs`) while sqlite
+  checkpoints and event logs stay on durable storage.
+- Remote `tracer` spans are now asynchronous: `span()` enqueues into a bounded
+  queue (`AGENT_KIT_TRACER_QUEUE`, default 1024) and a background thread calls
+  the plugin; a full queue drops the newest span and increments
+  `agent_kit_tracer_dropped_total`. Slow observability plugins no longer block
+  the model/tool hot path. The existing `stderr`/`otlp` tracers are unchanged.
 - Transport hardening: TLS plugin connections on Unix run through a split I/O
   driver (non-blocking socket + `poll` + rustls read/write halves), enabling
   `max_in_flight > 1` instead of forced serial mode; `ping`/`pong` heartbeat

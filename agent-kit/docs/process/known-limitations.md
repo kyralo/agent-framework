@@ -29,10 +29,12 @@
 | 模型采样参数按 provider 尽力映射 | 不支持的字段被 adapter 忽略（如 Anthropic 无 `parallel_tool_calls`）；不同 provider 的 `max_tokens` 语义不完全一致 | 以各 adapter 文档为准；关键参数在评测中锁定 | 永久边界（provider 差异） |
 | 事件持久化是有界异步队列 | run 结束后立即 `inspect` 可能暂缺尾部事件（秒级最终一致）；队列满（4096）丢弃新事件；基座被强杀最多丢失队列尾部——回放/归因尽力而为 | 队列满/写线程退出有一次告警；run_index 由检查点同步维护，不受影响 | 设计取舍：发布线程零磁盘 IO（同步 fsync 曾拖慢运行延迟） |
 | 审计日志同步写 | 开启 `AGENT_KIT_AUDIT_LOG` 后，事件发布线程在热路径执行文件追加（无 fsync）；高频工具事件会放大写延迟 | 审计按大小滚动；生产高吞吐建议外置采集/异步 | 需求触发：审计写异步化 |
+| 远端 tracer 异步队列 | `span` 入队非阻塞；队列满（缺省 1024）丢最新，后台调用失败静默（fail-open） | 增大 `AGENT_KIT_TRACER_QUEUE`；高可靠观测走 OTLP/collector | 设计取舍：观测不阻塞主链路（计数 `agent_kit_tracer_dropped_total`） |
 | OTLP 导出仅 HTTP/JSON | 内建 `otlp` 不直接支持 HTTPS/gRPC；队列满或 collector 不可用时 span 丢弃（只告警一次） | 本地/同 Pod OTel Collector 接收后走 TLS/gRPC 到后端（sidecar 模式）；高可靠链路由 collector 负责重试 | 永久边界：引擎不做网络重试队列 |
 
 ## 存储
 
+| blob 目录可指向 tmpfs | `AGENT_KIT_BLOB_DIR=/dev/shm/...` 时大结果在内存盘，重启后文件丢失；检查点里的旧引用会读取失败 | 只把可重取的大工具结果放 tmpfs；关键结果留在 `AGENT_KIT_STATE_DIR/blobs` | 运维选择（用速度换持久性） |
 | 限制 | 影响 | 缓解 | 去向 |
 |---|---|---|---|
 | 远端 blob GC 依赖本地 journal | 基座从未保存过的溢盘引用（外部直写插件）不被 GC 识别 | 溢盘只经引擎写入，外部写入不在威胁模型内 | 永久边界 |

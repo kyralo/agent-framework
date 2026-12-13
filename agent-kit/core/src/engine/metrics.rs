@@ -22,6 +22,7 @@ pub struct Metrics {
     pub tool_errors_total: AtomicU64,
     pub pipeline_messages_total: AtomicU64,
     pub events_published_total: AtomicU64,
+    pub tracer_dropped_total: AtomicU64,
     pub connections_active: AtomicU64,
     pub in_flight: AtomicU64,
 }
@@ -58,6 +59,7 @@ impl Metrics {
         m("agent_kit_tool_errors_total", "Total tool errors", "counter", self.tool_errors_total.load(Ordering::Relaxed));
         m("agent_kit_pipeline_messages_total", "Total pipeline messages", "counter", self.pipeline_messages_total.load(Ordering::Relaxed));
         m("agent_kit_events_published_total", "Total events published", "counter", self.events_published_total.load(Ordering::Relaxed));
+        m("agent_kit_tracer_dropped_total", "Total tracer spans dropped because the async queue was full", "counter", self.tracer_dropped_total.load(Ordering::Relaxed));
         m("agent_kit_connections_active", "Active connections", "gauge", self.connections_active.load(Ordering::Relaxed));
         m("agent_kit_in_flight", "In-flight runs", "gauge", self.in_flight.load(Ordering::Relaxed));
         out

@@ -121,7 +121,7 @@ Rust 基座与对外扩展层（各语言 SDK）之间的通信约定。协议�
 | `hooks` | intercept | `on_memory_write` | `{ event:"memory", phase:"write", source:"model"/"engine"/"experience", key, value, run_id }` | `{ intercept? }` 或 `{ ok: true }` |
 | `hooks` | intercept | `on_memory_read` | `{ event:"memory", phase:"read", query, results, run_id }` | `{ results }`(整体替换) 或忽略 |
 | `hooks` | intercept | `on_suspend` / `on_resume` | `{ event:"suspension", phase, reason?/approved?, run_id }` | 忽略(仅通知) |
-| `context` | replace | `assemble` | `{ system: string\|null, messages: [Message], memory_notes: [string], budget_chars: int, task_query? }` | `{ messages: [Message], trimmed_tool_results?, dropped_messages?, dropped?: [Message], pruned_noise?, summarized? }`（fail-open：失败回退**清单内置**组装器；`required: true` 时 fail-closed；`dropped` 原文由内核溢盘保全） |
+| `context` | replace | `assemble` | `{ system: string\|null, messages: [Message], memory_notes: [string], budget_chars: int, task_query?, history_base? }`（`history_base` 仅在插件声明 `incremental_history` 时出现） | `{ messages: [Message], trimmed_tool_results?, dropped_messages?, dropped?: [Message], pruned_noise?, summarized? }`（fail-open：失败回退**清单内置**组装器；`required: true` 时 fail-closed；`dropped` 原文由内核溢盘保全） |
 | `planner` | replace | `plan` | `{ goal }` | `{ steps: [string] }`（错误透传） |
 | `tracer` | replace | `span` | `{ name, detail, run_id }` | 忽略（fail-open） |
 | `evals` | replace | `evaluate` | `{ expected, actual }` | `{ passed: bool, detail }`（fail-closed） |
@@ -147,7 +147,7 @@ hook 六类挂点整体 fail-open（传输故障不阻断主流程），仅 `int
 - **内容块**：`Message.parts` / `ToolResult.parts` 承载 `text/image/document/audio/reasoning`；`content` 始终是文本投影，旧插件忽略 parts 仍可工作。reasoning 的 `signature` 必须在工具循环中原样回传。
 - **采样参数与结构化输出**：`profile.model_params` 经请求 `params` 透传给 adapter；`profile.output_schema` 经 `response_format` 透传。引擎在**最终答案**上按 schema 校验：无效时给模型一次纠正轮（把 schema 错误与上次输出回填），再次无效则 `structured output` 失败。启用结构化输出时 `llm_delta` 先缓冲，校验通过后才放行。
 - **用量明细**：adapter 回传 `usage {prompt_tokens, completion_tokens, total_tokens, cached_tokens}` 与 `finish_reason`；引擎优先使用 `usage.total_tokens`，并发布带明细的 `llm_usage` 事件（旧事件日志缺省 0）。
-- **增量历史传输**（`incremental_history`）：内核为每个插件连接维护消息快照。追加式增长时 `llm.complete` 请求只发新增后缀：`{ "history_base": {"id": "<基准线id>", "count": <基准条数>}, "messages": [仅新增…] }`；定义性全量发送同样带 `history_base`（`count == messages.length`），SDK 据此建缓存并透明重建全量交给业务模型层。前缀不再匹配（上下文被压缩改写、换运行）时内核自动开新基准线全量重发；SDK 缓存未命中回错误码 `history_miss`，内核全量重发一次。
+- **增量历史传输**（`incremental_history`）：内核为每个插件连接维护消息快照，按槽位命名空间（`llm:<plugin>` / `ctx`）隔离基准 id。追加式增长时 `llm.complete` 与 `context.assemble` 请求只发新增后缀：`{ "history_base": {"id": "<基准线id>", "count": <基准条数>}, "messages": [仅新增…] }`；定义性全量发送同样带 `history_base`（`count == messages.length`），SDK 据此建缓存并透明重建全量交给业务模型层。前缀不再匹配（上下文被压缩改写、换运行）时内核自动开新基准线全量重发；SDK 缓存未命中回错误码 `history_miss`，内核全量重发一次。`context.assemble` 的 `history_base` 只在运行时带 `run_id` 的内部路径出现；直接调用组装器（无 run_id）保持全量。
 - **并行工具**：同一步的多个工具调用，权限检查与 hooks 的前置阶段按顺序执行（审批顺序确定）；副作用为只读的工具按 `limits.parallel_tools`（缺省 4）并行执行；写类工具与引擎内置的 `delegate` 串行，且作为批次边界。结果一律按调用顺序写回历史。
 - **大结果传引用**：工具结果超过 `limits.result_ref_bytes`（缺省 64 KiB，0 关闭）时，内核把内容溢盘到 `<AGENT_KIT_STATE_DIR>/blobs/`，历史里只留摘要与引用 id，并注册内置的 `read_reference` 工具（只读）供模型按需读取；`ToolResult` 增加可选 `reference` 字段（id/size/checksum/kind）。落盘失败保留原文（fail-open）。
 - **上下文预算**：组装接口带 `limits.context_budget`（字符，缺省 24000，0 不限）；超限依次裁剪旧工具结果、滚动窗口，并发布 `context_compressed` 事件（trimmed/dropped 计数）。

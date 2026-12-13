@@ -184,7 +184,27 @@ impl ControlLink {
             RequestEntry { payload_hash, response: None, run_id: None },
         );
         table.order.push_back(id.to_string());
+        // 唤醒 attach：控制循环先读 run、后读 attach，但 run 在独立线程里登记；
+        // attach 可能先到，短暂等登记而不是误报 not_found。
+        self.cv.notify_all();
         BeginRequest::New
+    }
+
+    /// 等待请求 id 出现在表中（attach 与并发 run 登记的竞态窗口）。
+    pub fn wait_registered(&self, id: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut table) = self.requests.lock() else { return false };
+        loop {
+            if table.entries.contains_key(id) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let Ok((next, _)) = self.cv.wait_timeout(table, deadline - now) else { return false };
+            table = next;
+        }
     }
 
     /// 运行结束：缓存完整响应并唤醒等待同一请求的重复调用。

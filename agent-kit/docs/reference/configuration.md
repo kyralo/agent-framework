@@ -174,7 +174,8 @@ llm_output 拒绝 → run Failed；tool_args / tool_result 拒绝 → 该工具�
 |---|---|---|
 | `AGENT_KIT_TOKEN` | 无 | 启动口令(所有连接握手必带) |
 | `AGENT_KIT_BASE` | 自动发现 | 基座二进制路径(SDK 用) |
-| `AGENT_KIT_STATE_DIR` | `./.agent-kit-state` | sqlite/file/memory/RAG/blobs 存储根 |
+| `AGENT_KIT_STATE_DIR` | `./.agent-kit-state` | sqlite/file/memory/RAG 存储根；blob 默认在其 `blobs/` 下 |
+| `AGENT_KIT_BLOB_DIR` | `<state_dir>/blobs` | 大结果溢盘目录（覆盖默认值）。可指向 tmpfs（如 `/dev/shm/agent-kit-blobs`）只为大载荷提速，sqlite/事件日志仍留在持久磁盘；tmpfs 易失，重启后旧引用不可读（只放可重取的大结果） |
 | `AGENT_KIT_WORKDIR` | 当前目录 | 文件三件套工作区根(拒绝越界) |
 | `AGENT_KIT_RAG` | off | `on` 注册检索工具 |
 | `AGENT_KIT_MEMORY` | off | `on` 注册记忆工具 |
@@ -185,6 +186,7 @@ llm_output 拒绝 → run Failed；tool_args / tool_result 拒绝 → 该工具�
 | `AGENT_KIT_TLS_CERT` / `AGENT_KIT_TLS_KEY` | 不启用 | TLS 证书/私钥 PEM 路径——设置后监听升级为 TLS（SDK 用 tls 选项连接）；配置无效时基座启动失败（fail-closed） |
 | `AGENT_KIT_HEARTBEAT_MS` | 30000 | 插件连接心跳间隔（毫秒；0 关闭）。仅对握手声明 `heartbeat` 能力的插件生效；连续两个间隔无任何入站帧即断开 |
 | `AGENT_KIT_CONTROL_GRACE_MS` | 30000 | 可恢复控制会话（hello 带 `session_id`）断开后的宽限期（毫秒；0 = 关闭，断开即退出）。宽限内 SDK 可重连并用原请求 id 取回未完成结果 |
+| `AGENT_KIT_TRACER_QUEUE` | 1024 | 远端 tracer 异步队列长度（1..65536；0/非法按 1024）。满队丢最新，计数见 `agent_kit_tracer_dropped_total` |
 | `AGENT_KIT_BLOB_TTL_MS` | 604800000（7 天） | blob GC 的引用存活窗口（全后端） |
 | `AGENT_KIT_BLOB_GC_INTERVAL_SECS` | 3600 | blob GC 周期（0 = 仅启动一次） |
 | `AGENT_KIT_EVENT_RETENTION_DAYS` | 30 | 本地事件日志保留天数（0 = 永久） |

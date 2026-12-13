@@ -1,6 +1,8 @@
 //! 经消息管线转发给扩展实现的槽位代理。超时由引擎强制执行。
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +38,10 @@ pub struct RemoteLlm {
     history: Mutex<HistoryCache>,
 }
 
+/// 同一插件上可能挂多个命名模型（各自一个 RemoteLlm/HistoryCache）；
+/// 基准 id 必须带实例号，否则 SDK 的缓存键会跨模型碰撞。
+static NEXT_HISTORY_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
 /// 增量历史的基准线：epoch 单调递增组成基准 id，snapshot 是已发给插件的完整消息。
 #[derive(Default)]
 struct HistoryLine {
@@ -44,13 +50,20 @@ struct HistoryLine {
 }
 
 impl HistoryLine {
-    fn id(&self) -> String {
-        format!("h{}", self.epoch)
+    fn id(&self, namespace: &str) -> String {
+        if namespace.is_empty() {
+            format!("h{}", self.epoch)
+        } else {
+            format!("{namespace}:h{}", self.epoch)
+        }
     }
 }
 
 #[derive(Default)]
 struct HistoryCache {
+    /// 基准 id 命名空间：llm/context 共用同一 SDK 缓存时不能碰撞
+    /// （各自的 epoch 都从 0 开始）。
+    namespace: String,
     order: Vec<String>,
     lines: BTreeMap<String, HistoryLine>,
     /// 连接级全局单调计数：基准 id 在整条连接上唯一（并行子运行互不碰撞）。
@@ -58,6 +71,10 @@ struct HistoryCache {
 }
 
 impl HistoryCache {
+    fn with_namespace(namespace: impl Into<String>) -> Self {
+        Self { namespace: namespace.into(), ..Self::default() }
+    }
+
     fn touch(&mut self, run_id: &str) -> &mut HistoryLine {
         if !self.lines.contains_key(run_id) {
             self.order.push(run_id.to_string());
@@ -92,6 +109,39 @@ fn prefix_match_skipping_head(req: &[Message], snapshot: &[Message]) -> bool {
     req[1..snapshot.len()] == snapshot[1..]
 }
 
+/// 返回 (基准 id, 基准条数, 本次消息条数)；None 表示需要全量发送。
+fn history_base(cache: &mut HistoryCache, run_id: &str, messages: &[Message]) -> Option<(String, usize, usize)> {
+    let namespace = cache.namespace.clone();
+    let line = cache.touch(run_id);
+    if line.snapshot.is_empty() || messages.len() < line.snapshot.len() {
+        return None;
+    }
+    if !prefix_match_skipping_head(messages, &line.snapshot) {
+        return None;
+    }
+    Some((line.id(&namespace), line.snapshot.len(), messages.len()))
+}
+
+fn history_remember_full(cache: &mut HistoryCache, run_id: &str, messages: &[Message]) -> String {
+    let namespace = cache.namespace.clone();
+    let line = cache.open_line(run_id);
+    line.snapshot = messages.to_vec();
+    line.id(&namespace)
+}
+
+fn history_remember_suffix(cache: &mut HistoryCache, run_id: &str, messages: &[Message]) {
+    let line = cache.touch(run_id);
+    line.snapshot = messages.to_vec();
+}
+
+/// 插件缓存未命中（可能被逐出）：内核全量重发一次并开新基准线。
+fn is_history_miss(err: &AgentError) -> bool {
+    match err {
+        AgentError::Remote(code, _) => code == "history_miss",
+        _ => err.to_string().contains("history_miss"),
+    }
+}
+
 impl RemoteLlm {
     pub fn new(plugin: Arc<PluginConn>, fallback: Option<Arc<dyn LlmProvider>>, timeout: Duration) -> Self {
         let chain = fallback.into_iter().collect();
@@ -106,40 +156,26 @@ impl RemoteLlm {
     /// 降级链构造:chain 非空时逐层降级(主插件 → chain[0] → chain[1] → …)。
     pub fn with_chain(plugin: Arc<PluginConn>, chain: Vec<Arc<dyn LlmProvider>>, timeout: Duration, retries: u32) -> Self {
         let label = format!("plugin:{}", plugin.name);
-        RemoteLlm { plugin, chain, timeout, label, retries, retry_wait: Duration::from_secs(1), breaker: crate::engine::circuit::CircuitBreaker::new(10, 0.6, Duration::from_secs(30)), history: Mutex::new(HistoryCache::default()) }
+        let instance = NEXT_HISTORY_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let history = Mutex::new(HistoryCache::with_namespace(format!("llm:{label}:{instance}")));
+        RemoteLlm { plugin, chain, timeout, label, retries, retry_wait: Duration::from_secs(1), breaker: crate::engine::circuit::CircuitBreaker::new(10, 0.6, Duration::from_secs(30)), history }
     }
 
     fn base_of(&self, run_id: &str, req: &LlmRequest) -> Option<(String, usize, usize)> {
-        // 返回 (基准 id, 基准条数, 本次消息条数)；None 表示需要全量发送。
         let mut cache = self.history.lock().ok()?;
-        let line = cache.touch(run_id);
-        if line.snapshot.is_empty() || req.messages.len() < line.snapshot.len() {
-            return None;
-        }
-        // 前缀比较跳过 messages[0](system 头):hook 的 on_context/before_llm
-        // 常只改 system(合规注入/脱敏)——历史中段未动则增量基准线保持,
-        // 慢的 system 变化不触发全量重发(KV Cache 的 system 段本每 run 各异)。
-        if !prefix_match_skipping_head(&req.messages, &line.snapshot) {
-            return None;
-        }
-        let id = line.id();
-        let count = line.snapshot.len();
-        Some((id, count, req.messages.len()))
+        history_base(&mut cache, run_id, &req.messages)
     }
 
     fn remember_full(&self, run_id: &str, req: &LlmRequest) -> String {
         if let Ok(mut cache) = self.history.lock() {
-            let line = cache.open_line(run_id);
-            line.snapshot = req.messages.clone();
-            return line.id();
+            return history_remember_full(&mut cache, run_id, &req.messages);
         }
-        "h0".to_string()
+        "llm:h0".to_string()
     }
 
     fn remember_suffix(&self, run_id: &str, req: &LlmRequest) {
         if let Ok(mut cache) = self.history.lock() {
-            let line = cache.touch(run_id);
-            line.snapshot = req.messages.clone();
+            history_remember_suffix(&mut cache, run_id, &req.messages);
         }
     }
 
@@ -172,12 +208,6 @@ impl RemoteLlm {
         payload
     }
 
-    fn is_history_miss(err: &AgentError) -> bool {
-        match err {
-            AgentError::Remote(code, _) => code == "history_miss",
-            _ => err.to_string().contains("history_miss"), // 兜底：经降级等路径包装过的错误
-        }
-    }
 }
 
 impl LlmProvider for RemoteLlm {
@@ -225,7 +255,7 @@ impl RemoteLlm {
         let outcome = self.execute(ctx, req, self.build_payload(&ctx.run_id, req), &mut on_delta);
         let value = match outcome {
             Ok(v) => v,
-            Err(e) if !Self::is_history_miss(&e) => {
+            Err(e) if !is_history_miss(&e) => {
                 // 降级链:按序尝试,首个成功即返回;全挂则上抛最后一个错误。
                 let mut last = e;
                 for fb in &self.chain {
@@ -310,7 +340,7 @@ impl RemoteLlm {
                     self.breaker.record(true);
                     return Ok(v);
                 }
-                Err(e) if Self::is_history_miss(&e) => return Err(e),
+                Err(e) if is_history_miss(&e) => return Err(e),
                 Err(e) => {
                     self.breaker.record(false);
                     last_err = Some(e);
@@ -671,6 +701,38 @@ pub struct RemoteContextAssembler {
     required: bool,
     fallback: Arc<dyn crate::contracts::ContextAssembler>,
     breaker: crate::engine::circuit::CircuitBreaker,
+    /// 增量历史按 run_id 分槽；命名空间 `ctx` 与 llm 的基准 id 隔离——
+    /// 同一 SDK 缓存里 `ctx:h1` 与 `llm:h1` 不会互相覆盖。
+    history: Mutex<HistoryCache>,
+}
+
+fn empty_ctx() -> CallCtx {
+    CallCtx {
+        session_id: String::new(),
+        run_id: String::new(),
+        call_id: String::new(),
+        trace_id: String::new(),
+        roles: vec![],
+    }
+}
+
+fn context_base_payload(
+    system: Option<&str>,
+    history: &[crate::contracts::Message],
+    memory_notes: &[String],
+    budget_chars: usize,
+    task_query: Option<&str>,
+) -> Value {
+    let mut payload = json!({
+        "system": system,
+        "messages": history,
+        "memory_notes": memory_notes,
+        "budget_chars": budget_chars,
+    });
+    if let Some(q) = task_query {
+        payload["task_query"] = json!(q);
+    }
+    payload
 }
 
 impl RemoteContextAssembler {
@@ -679,27 +741,71 @@ impl RemoteContextAssembler {
         required: bool,
         fallback: Arc<dyn crate::contracts::ContextAssembler>,
     ) -> Self {
-        RemoteContextAssembler { plugin, required, fallback, breaker: slot_breaker("RemoteContextAssembler") }
+        RemoteContextAssembler {
+            plugin,
+            required,
+            fallback,
+            breaker: slot_breaker("RemoteContextAssembler"),
+            history: Mutex::new(HistoryCache::with_namespace("ctx")),
+        }
     }
 
-    fn call(
+    /// 增量 payload：首步定义性全量；追加式历史只发后缀。
+    /// `run_id` 为空（直接调用 `assemble` 的旧路径）时不做增量，保持原语义。
+    fn build_payload(
         &self,
+        run_id: &str,
         system: Option<&str>,
         history: &[crate::contracts::Message],
         memory_notes: &[String],
         budget_chars: usize,
         task_query: Option<&str>,
-    ) -> crate::error::Result<crate::contracts::Assembled> {
-        let mut payload = json!({
-            "system": system,
-            "messages": history,
-            "memory_notes": memory_notes,
-            "budget_chars": budget_chars,
-        });
-        if let Some(q) = task_query {
-            payload["task_query"] = json!(q);
+    ) -> Value {
+        let mut payload = context_base_payload(system, history, memory_notes, budget_chars, task_query);
+        if run_id.is_empty() || !self.plugin.capabilities.incremental_history {
+            return payload;
         }
-        let v = guarded(&self.breaker, "context.assemble", || self.plugin.call_timeout("context", "assemble", "", payload, CONTEXT_TIMEOUT))?;
+        let Ok(mut cache) = self.history.lock() else { return payload };
+        match history_base(&mut cache, run_id, history) {
+            Some((id, count, total)) if total > count => {
+                payload["history_base"] = json!({ "id": id, "count": count });
+                payload["messages"] = json!(&history[count..]);
+                history_remember_suffix(&mut cache, run_id, history);
+            }
+            _ => {
+                let id = history_remember_full(&mut cache, run_id, history);
+                payload["history_base"] =
+                    json!({ "id": id, "count": history.len(), "defining": true });
+            }
+        }
+        payload
+    }
+
+    /// 插件回 `history_miss` 后的全量重发：开新基准线，消息全量。
+    fn full_payload(
+        &self,
+        run_id: &str,
+        system: Option<&str>,
+        history: &[crate::contracts::Message],
+        memory_notes: &[String],
+        budget_chars: usize,
+        task_query: Option<&str>,
+    ) -> Value {
+        let mut payload = context_base_payload(system, history, memory_notes, budget_chars, task_query);
+        if run_id.is_empty() || !self.plugin.capabilities.incremental_history {
+            return payload;
+        }
+        if let Ok(mut cache) = self.history.lock() {
+            let id = history_remember_full(&mut cache, run_id, history);
+            payload["history_base"] = json!({ "id": id, "count": history.len(), "defining": true });
+        }
+        payload
+    }
+
+    fn call_once(&self, trace_id: &str, payload: Value) -> crate::error::Result<crate::contracts::Assembled> {
+        let v = guarded(&self.breaker, "context.assemble", || {
+            self.plugin.call_timeout("context", "assemble", trace_id, payload, CONTEXT_TIMEOUT)
+        })?;
         let Ok(messages) =
             serde_json::from_value::<Vec<crate::contracts::Message>>(v.get("messages").cloned().unwrap_or(Value::Null))
         else {
@@ -720,20 +826,41 @@ impl RemoteContextAssembler {
         })
     }
 
-    fn assemble_inner(
+    fn call(
         &self,
+        ctx: &CallCtx,
         system: Option<&str>,
         history: &[crate::contracts::Message],
         memory_notes: &[String],
         budget_chars: usize,
         task_query: Option<&str>,
     ) -> crate::error::Result<crate::contracts::Assembled> {
-        match self.call(system, history, memory_notes, budget_chars, task_query) {
+        let payload = self.build_payload(&ctx.run_id, system, history, memory_notes, budget_chars, task_query);
+        match self.call_once(&ctx.trace_id, payload) {
+            Err(e) if is_history_miss(&e) => {
+                crate::elog!("[context] {} history base missed ({e}); resending full history", self.plugin.name);
+                let full = self.full_payload(&ctx.run_id, system, history, memory_notes, budget_chars, task_query);
+                self.call_once(&ctx.trace_id, full)
+            }
+            other => other,
+        }
+    }
+
+    fn assemble_inner(
+        &self,
+        ctx: &CallCtx,
+        system: Option<&str>,
+        history: &[crate::contracts::Message],
+        memory_notes: &[String],
+        budget_chars: usize,
+        task_query: Option<&str>,
+    ) -> crate::error::Result<crate::contracts::Assembled> {
+        match self.call(ctx, system, history, memory_notes, budget_chars, task_query) {
             Ok(a) => Ok(a),
             Err(e) if self.required => Err(AgentError::Pipeline(format!("context plugin (required) failed: {e}"))),
             Err(e) => {
                 crate::elog!("[registry] context plugin unavailable ({e}); falling back to manifest builtin assembler");
-                self.fallback.assemble(system, history, memory_notes, budget_chars)
+                self.fallback.assemble_with_ctx(ctx, system, history, memory_notes, budget_chars)
             }
         }
     }
@@ -747,7 +874,18 @@ impl crate::contracts::ContextAssembler for RemoteContextAssembler {
         memory_notes: &[String],
         budget_chars: usize,
     ) -> crate::error::Result<crate::contracts::Assembled> {
-        self.assemble_inner(system, history, memory_notes, budget_chars, None)
+        self.assemble_inner(&empty_ctx(), system, history, memory_notes, budget_chars, None)
+    }
+
+    fn assemble_with_ctx(
+        &self,
+        ctx: &CallCtx,
+        system: Option<&str>,
+        history: &[crate::contracts::Message],
+        memory_notes: &[String],
+        budget_chars: usize,
+    ) -> crate::error::Result<crate::contracts::Assembled> {
+        self.assemble_inner(ctx, system, history, memory_notes, budget_chars, None)
     }
 }
 
@@ -760,7 +898,19 @@ impl crate::contracts::TaskAwareAssembler for RemoteContextAssembler {
         budget_chars: usize,
         task_query: &str,
     ) -> crate::error::Result<crate::contracts::Assembled> {
-        self.assemble_inner(system, history, memory_notes, budget_chars, Some(task_query))
+        self.assemble_inner(&empty_ctx(), system, history, memory_notes, budget_chars, Some(task_query))
+    }
+
+    fn assemble_for_task_with_ctx(
+        &self,
+        ctx: &CallCtx,
+        system: Option<&str>,
+        history: &[crate::contracts::Message],
+        memory_notes: &[String],
+        budget_chars: usize,
+        task_query: &str,
+    ) -> crate::error::Result<crate::contracts::Assembled> {
+        self.assemble_inner(ctx, system, history, memory_notes, budget_chars, Some(task_query))
     }
 }
 
@@ -787,22 +937,79 @@ impl crate::contracts::Planner for RemotePlanner {
     }
 }
 
-/// 追踪代理:纯观测,fire-and-inform——传输失败静默(与 hooks 的 fail-open 同级)。
+/// 追踪代理：纯观测、fail-open，但**不再同步阻塞主循环**。
+///
+/// `span` 只把 (trace_id, payload) 投递到有界队列；独立线程串行调用插件。
+/// 队列满时丢最新并累加 `agent_kit_tracer_dropped_total`，绝不让慢观测插件
+/// 拖慢模型/工具执行。队列长度 `AGENT_KIT_TRACER_QUEUE`（缺省 1024，
+/// 1..65536；0/非法值按缺省）。
 pub struct RemoteTracer {
-    plugin: Arc<PluginConn>,
-    breaker: crate::engine::circuit::CircuitBreaker,
+    tx: SyncSender<TracerFrame>,
+    dropped: Arc<AtomicU64>,
+    metrics: Arc<crate::engine::metrics::Metrics>,
+}
+
+struct TracerFrame {
+    trace_id: String,
+    payload: Value,
+}
+
+fn tracer_queue_size() -> usize {
+    std::env::var("AGENT_KIT_TRACER_QUEUE")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(1024)
+        .min(65_536)
 }
 
 impl RemoteTracer {
     pub fn new(plugin: Arc<PluginConn>) -> Self {
-        RemoteTracer { plugin, breaker: slot_breaker("RemoteTracer") }
+        Self::with_queue_size(plugin, tracer_queue_size())
+    }
+
+    /// 测试/嵌入用：显式队列长度（clamp 1..65536）。
+    pub fn with_queue_size(plugin: Arc<PluginConn>, queue: usize) -> Self {
+        let metrics = crate::engine::metrics::shared_metrics();
+        let (tx, rx) = sync_channel::<TracerFrame>(queue.clamp(1, 65_536));
+        let dropped = Arc::new(AtomicU64::new(0));
+        std::thread::Builder::new()
+            .name("tracer-exporter".into())
+            .spawn(move || {
+                let breaker = slot_breaker("RemoteTracer");
+                while let Ok(frame) = rx.recv() {
+                    let _ = guarded(&breaker, "tracer.span", || {
+                        plugin.call_timeout("tracer", "span", &frame.trace_id, frame.payload, TRACER_TIMEOUT)
+                    });
+                }
+            })
+            .ok();
+        RemoteTracer { tx, dropped, metrics }
+    }
+
+    /// 因队列满被丢弃的 span 数（进程级指标同 `agent_kit_tracer_dropped_total`）。
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::SeqCst)
     }
 }
 
 impl crate::contracts::Tracer for RemoteTracer {
     fn span(&self, ctx: &crate::contracts::CallCtx, name: &str, detail: &str) {
-        let payload = json!({ "name": name, "detail": detail, "run_id": ctx.run_id });
-        let _ = guarded(&self.breaker, "tracer.span", || self.plugin.call_timeout("tracer", "span", &ctx.trace_id, payload, TRACER_TIMEOUT));
+        let frame = TracerFrame {
+            trace_id: ctx.trace_id.clone(),
+            payload: json!({ "name": name, "detail": detail, "run_id": ctx.run_id }),
+        };
+        match self.tx.try_send(frame) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                let n = self.dropped.fetch_add(1, Ordering::SeqCst) + 1;
+                self.metrics.tracer_dropped_total.fetch_add(1, Ordering::Relaxed);
+                if n == 1 {
+                    eprintln!("[tracer] async queue full; dropping newer spans (count={n})");
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
     }
 }
 

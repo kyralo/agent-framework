@@ -382,6 +382,60 @@ class IncrementalHistoryTest(unittest.TestCase):
             plugin.close()
 
 
+class ContextIncrementalHistoryTest(unittest.TestCase):
+    def test_context_slot_rebuilds_suffix_on_top_of_base(self):
+        from agentkit.spi import ContextAssembler
+
+        seen = []
+
+        class Ctx(ContextAssembler):
+            def assemble(self, system, history, memory_notes, budget_chars):
+                seen.append(list(history))
+                return list(history)
+
+        base = FakeBase()
+
+        def body(conn):
+            frames = [
+                {
+                    "history_base": {"id": "ctx:h1", "count": 2, "defining": True},
+                    "messages": [
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": "go"},
+                    ],
+                    "memory_notes": [],
+                    "budget_chars": 1000,
+                },
+                {
+                    "history_base": {"id": "ctx:h1", "count": 2},
+                    "messages": [{"role": "assistant", "content": "step1"}],
+                    "memory_notes": [],
+                    "budget_chars": 1000,
+                },
+                {
+                    "history_base": {"id": "ctx:h1", "count": 3},
+                    "messages": [{"role": "user", "content": "next"}],
+                    "memory_notes": [],
+                    "budget_chars": 1000,
+                },
+            ]
+            for i, payload in enumerate(frames):
+                write_frame(conn, request_frame("c%d" % i, "context", "assemble", payload))
+                read_frame(conn)
+
+        base.start(body)
+        plugin = PluginRuntime("t", context=Ctx())
+        plugin.connect("127.0.0.1", base.port, None, 3.0)
+        threading.Thread(target=plugin.serve, daemon=True).start()
+        try:
+            self.assertTrue(base.join(), "三次 context.assemble 都应有响应")
+            self.assertEqual([len(h) for h in seen], [2, 3, 4],
+                             "定义性全量 + 两次后缀应重建为 2/3/4 条")
+            self.assertEqual(seen[2][-1]["content"], "next")
+        finally:
+            plugin.close()
+
+
 class PermissionHookPipelineTest(unittest.TestCase):
     """permission/hooks 经管线接通:dispatch 分支的线上形状。"""
 
