@@ -27,6 +27,19 @@ jobs:
       - name: cargo clippy (default features, warnings are errors)
         run: cargo clippy --locked --all-targets -- -D warnings
 
+  rust-windows:
+    # 跨平台编译门禁：signal-hook 的 iterator 模块仅在非 Windows 提供，
+    # 捕获只被 Linux CI 掩盖的 cfg 编译回归。
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: agent-kit/core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo check (windows, all features)
+        run: cargo check --locked --all-targets --all-features
+
   python:
     runs-on: ubuntu-latest
     defaults:

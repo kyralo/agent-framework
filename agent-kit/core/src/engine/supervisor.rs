@@ -146,27 +146,48 @@ pub fn serve_base(manifest_path: &str, listen: Option<&str>, exit_on_stdin_eof: 
         }
     }
 
+    // SIGTERM / SIGINT 优雅关停：draining → 等在途运行 → 超时强退。
+    // 用 signal-hook iterator 的独立监视线程处理，回调只负责写入管道；
+    // 不在信号处理上下文中调用 eprintln!/Mutex 等非 async-signal-safe 操作。
+    let shutdown = Arc::new(ShutdownState::new());
+    let sig_server = server.clone();
+    let sig_shutdown = shutdown.clone();
+    #[cfg(not(windows))]
+    {
+        let mut signals = signal_hook::iterator::Signals::new([
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGINT,
+        ])?;
+        std::thread::spawn(move || {
+            for sig in signals.forever() {
+                let name = if sig == signal_hook::consts::SIGTERM { "SIGTERM" } else { "SIGINT" };
+                eprintln!("[serve] {name}: draining, waiting for in-flight runs");
+                sig_shutdown.draining.store(true, Ordering::SeqCst);
+                sig_server.request_shutdown();
+            }
+        });
+    }
+    #[cfg(windows)]
+    {
+        // signal-hook 的 iterator 模块在 Windows 上不存在；用 flag::register（信号处理器里
+        // 只做原子存储）+ 独立轮询线程达到同样的安全语义。
+        let got = Arc::new(AtomicBool::new(false));
+        for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+            signal_hook::flag::register(signal, got.clone())?;
+        }
+        std::thread::spawn(move || {
+            while !got.swap(false, Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            eprintln!("[serve] termination signal: draining, waiting for in-flight runs");
+            sig_shutdown.draining.store(true, Ordering::SeqCst);
+            sig_server.request_shutdown();
+        });
+    }
+
+    // 信号处理器就绪后再宣告 READY：入口进程收到就绪行后可立即发送终止信号。
     println!("AGENT_KIT_READY {}", server.local_addr());
     std::io::stdout().flush()?;
-
-    // SIGTERM / SIGINT 优雅关停：draining → 等在途运行 → 超时强退。
-    let shutdown = Arc::new(ShutdownState::new());
-    let sig1_server = server.clone();
-    let sig1_shutdown = shutdown.clone();
-    let sig2_server = server.clone();
-    let sig2_shutdown = shutdown.clone();
-    unsafe {
-        signal_hook::low_level::register(signal_hook::consts::SIGTERM, move || {
-            eprintln!("[serve] SIGTERM: draining, waiting for in-flight runs");
-            sig1_shutdown.draining.store(true, Ordering::SeqCst);
-            sig1_server.request_shutdown();
-        })?;
-        signal_hook::low_level::register(signal_hook::consts::SIGINT, move || {
-            eprintln!("[serve] SIGINT: draining, waiting for in-flight runs");
-            sig2_shutdown.draining.store(true, Ordering::SeqCst);
-            sig2_server.request_shutdown();
-        })?;
-    }
 
     if exit_on_stdin_eof {
         // 入口进程退出（包括被强杀）时，管道关闭，基座随之退出，避免留下孤儿进程。

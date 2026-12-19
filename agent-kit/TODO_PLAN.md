@@ -9,7 +9,7 @@
 
 | 目标 | 数量 | 命令 |
 |---|---|---|
-| Rust | 363 个 `#[test]`（src 166 + tests 197，其中 6 个 bench 默认 ignored，实跑 357 with test-tls；默认 features 由 CI 单独跑） | `cd core && cargo test --all-features --features test-tls` |
+| Rust | 364 个 `#[test]`（src 166 + tests 198，其中 6 个 bench 默认 ignored，实跑 358 with test-tls；默认 features 由 CI 单独跑） | `cd core && cargo test --all-features --features test-tls` |
 | Python SDK | 46（1 个可选 PG 测试在无 `PG_DSN` 时跳过） | `cd sdk-python && python -m unittest discover -s tests` |
 | TypeScript SDK | 30 | `cd sdk-typescript && npm test` |
 | Java SDK | 42 | `cd sdk-java && mvn test` |
@@ -125,7 +125,7 @@
 | 任务 | 状态 | 说明 |
 |---|---|---|
 | team_note 乐观锁（版本号 + run_id + CAS 冲突拒绝 + head_version 暴露） | ✅ | 乐观锁 |
-| delegate 结果可选验证步骤 | ⬜ | 声称完成≠完成 |
+| delegate 结果可选验证步骤 | ✅ | `delegate {verify:{profile,expect}}`：PASS 协议复核（同步/异步子运行），见 run_loop.rs |
 
 ### P2-H 经验沉淀闭环（§9.2）
 | 任务 | 状态 | 说明 |

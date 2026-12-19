@@ -245,7 +245,7 @@ agent-kit 的差异化不在“功能更多”，而在**故障隔离、语言�
 - **协议**：control hello 支持 `session_id`；`hello_ack` 回 `session_id` / `resumable` / `server: { version, protocol, features }`。新增 `agent.attach`（按 `request_id`/`run_id` 补发结果与事件）与事件帧 `seq`。
 - **内核**：新增 `engine/control.rs`（`ControlHub` / `ControlLink`）——Runtime 跨控制连接复用；请求按 `Envelope.id` + payload 哈希幂等；结果缓存上限 256 条；可恢复会话断开后按 `AGENT_KIT_CONTROL_GRACE_MS`（缺省 30s）等待重连。无 `session_id` 的旧客户端保持“断开即退出”。
 - **SDK**：Python / Java / TypeScript 控制客户端均带稳定 `session_id`、指数退避（100ms→5s）重连，并用原请求 id + payload 重放；旧基座无 `resumable` 能力时保持 fail-fast。
-- **测试**：Rust 363（实跑 357，6 个 bench ignored）；Python 46；TypeScript 30；Java 42。新增用例覆盖：同连接重复请求幂等、冲突请求拒绝、运行中断线重连不重复执行、`agent.attach` 结果/事件补发、双控制连接响应不串线、控制协议版本门禁、三语言重连复用请求 id/session id。
+- **测试**：Rust 364（实跑 358，6 个 bench ignored）；Python 46；TypeScript 30；Java 42。新增用例覆盖：同连接重复请求幂等、冲突请求拒绝、运行中断线重连不重复执行、`agent.attach` 结果/事件补发、双控制连接响应不串线、控制协议版本门禁、三语言重连复用请求 id/session id。
 - **兼容性**：协议只增字段（`seq`/`session_id`/`server`/`resumable`），旧 SDK/旧基座可继续工作；`AGENT_KIT_CONTROL_GRACE_MS=0` 可恢复旧语义。
 - **混沌演练（`scripts/p0/`）**：
   - `kill9_resume.py`：写工具审批挂起 → `SIGKILL` 基座 → 同 state dir 重启 → `resume_token` 恢复；PASS，工具恰好执行一次。

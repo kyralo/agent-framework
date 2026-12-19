@@ -131,8 +131,8 @@ cd sdk-java && mvn test
 完整诚实清单见 [known-limitations](docs/process/known-limitations.md)。部署前最需要知道：
 
 - **TLS 插件多路复用仅 Unix**：Unix 上由 split I/O driver 支撑 `max_in_flight > 1`；非 Unix TLS 退回串行。插件连接有心跳（ping/pong）与 SDK 自动重连（内核原地 rebind 稳定句柄）。
-- **控制连接无心跳/重连**：控制连接断开基座即退出；跨机部署需外部保活/重启策略。
-- **控制面并发在无法拆分的流上仍串行**：普通 TCP 与 Unix TLS 控制连接支持并发 `agent.run` 与 `agent.cancel`；Boxed/非 Unix TLS 退回串行。
+- **控制连接重连需客户端主动重放，且无控制面心跳**：带 `session_id` 的可恢复会话断开后进入宽限期（默认 30s），SDK 重连并用原 `request_id` 重放 `run`/`resume` 或 `agent.attach` 补发事件取回结果（结果缓存上限 256 条）；无 `session_id` 的旧客户端断开仍立即退出。空闲半开检测依赖 TCP/客户端调用，跨机部署仍需外部保活。
+- **控制面并发在无法拆分的流上仍串行**：普通 TCP 与 Unix TLS 控制连接支持并发 `agent.run`/`agent.resume` 与 `agent.cancel`；Boxed/非 Unix TLS 退回串行。
 - **本地沙箱非隔离**：`sandbox.builtin = "local"` 只做超时/输出上限；不可信代码接隔离沙箱扩展。
 - **多租户隔离不在内核**：TLS + 多令牌提供传输与认证防护；租户隔离与水平扩展是路线图项。
 - **分发**：Python wheel 可内嵌基座；Maven/npm 包尚未发布；`release.yml` 具备多平台二进制 + SBOM + cosign，但尚未打 tag 实际发布。
@@ -142,10 +142,10 @@ cd sdk-java && mvn test
 
 | 层 | 数量 | 命令 |
 |---|---|---|
-| Rust | 345 声明 / 340 实跑（5 个 bench ignored） | `cd core && cargo test --all-features --features test-tls` |
-| Python SDK | 44（1 个可选 PG 测试跳过） | `cd sdk-python && python3 -m unittest discover -s tests` |
-| TypeScript SDK | 28 | `cd sdk-typescript && npm test` |
-| Java SDK | 40 | `cd sdk-java && mvn test` |
+| Rust | 364 声明 / 358 实跑（6 个 bench ignored） | `cd core && cargo test --all-features --features test-tls` |
+| Python SDK | 46（1 个可选 PG 测试跳过） | `cd sdk-python && python3 -m unittest discover -s tests` |
+| TypeScript SDK | 30 | `cd sdk-typescript && npm test` |
+| Java SDK | 42 | `cd sdk-java && mvn test` |
 | 端到端 | 13 个场景 | `./scripts/e2e.sh` |
 
 CI：Rust 双 feature（test + clippy 各两次）+ 三语言 SDK + PostgreSQL 集成 + Docker 冒烟 + `cargo audit` / `npm audit`，见 [ci-cd](docs/engineering/ci-cd.md)。

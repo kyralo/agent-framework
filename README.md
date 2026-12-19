@@ -63,13 +63,13 @@ SDK 入口示例与完整接入步骤见 [快速开始](agent-kit/docs/getting-s
 ## 测试与基准
 
 ```bash
-# Rust：339 个测试声明 / 334 实跑（5 个 bench ignored），双 feature 门禁
+# Rust：364 个测试声明 / 358 实跑（6 个 bench ignored），双 feature 门禁
 (cd agent-kit/core && cargo test --all-features)
 
 # 三语言 SDK
-(cd agent-kit/sdk-python && python3 -m unittest discover -s tests)   # 42（1 个可选 PG 跳过）
-(cd agent-kit/sdk-typescript && npm test)                            # 27
-(cd agent-kit/sdk-java && mvn test)                                  # 38
+(cd agent-kit/sdk-python && python3 -m unittest discover -s tests)   # 46（1 个可选 PG 跳过）
+(cd agent-kit/sdk-typescript && npm test)                            # 30
+(cd agent-kit/sdk-java && mvn test)                                  # 42
 
 # 端到端：13 个场景（Java/Python/TS 各自作为入口 + 审批 + 四范式流水线 + 无孤儿）
 ./agent-kit/scripts/e2e.sh
@@ -84,9 +84,9 @@ SDK 入口示例与完整接入步骤见 [快速开始](agent-kit/docs/getting-s
 
 完整清单见 [known-limitations](agent-kit/docs/process/known-limitations.md)，最影响部署的是：
 
-- **TLS 下插件连接为串行**：TLS 流无法克隆专用读线程，`max_in_flight` 自动降级为 1；调用超时会关闭连接（插件需重连；当前 SDK 不做自动重连）。
-- **无心跳与断线重连**：控制连接断开基座即退出；跨机部署需要外部保活/重启策略。
-- **控制面并发仅限明文连接**：普通 TCP 控制连接支持并发 `agent.run` 与 `agent.cancel`；TLS 控制连接读端不可克隆，仍为串行。
+- **TLS 插件多路复用仅 Unix**：Unix 上由 split I/O driver 支撑 `max_in_flight > 1`；非 Unix（Windows）TLS 插件连接退回串行。插件连接有心跳（ping/pong）与 SDK 指数退避自动重连（内核原地 rebind 稳定句柄）。
+- **控制连接重连需客户端主动重放，且无控制面心跳**：带 `session_id` 的可恢复会话断开后进入宽限期（默认 30s），SDK 重连并用原 `request_id` 重放 `run`/`resume` 或 `agent.attach` 补发事件取回结果（结果缓存上限 256 条）；无 `session_id` 的旧客户端断开仍立即退出。空闲半开检测依赖 TCP/客户端调用，跨机部署仍需外部保活。
+- **控制面并发在无法拆分的流上仍为串行**：普通 TCP 与 Unix TLS 控制连接支持并发 `agent.run`/`agent.resume` 与 `agent.cancel`；Boxed/非 Unix TLS 读端不可拆分，仍为串行。
 - **本地沙箱非隔离**：`sandbox.builtin = "local"` 只做超时/输出上限，不可信代码请接隔离沙箱扩展。
 - **多租户数据隔离不在内核**：TLS + 多令牌提供传输与认证防护；租户隔离与水平扩展是路线图项，不是现状。
 - **分发**：Python wheel 可内嵌基座；Maven/npm 包尚未发布；`release.yml` 已具备多平台二进制 + SBOM + cosign 签名，但尚未打 tag 实际发布。

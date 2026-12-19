@@ -6,23 +6,26 @@
 
 | 层 | 位置 | 数量（debug + test-hooks） | 覆盖 |
 |---|---|---|---|
-| 单元（lib + bin） | `core/src/**` 内嵌 `#[cfg(test)]` | 158 | manifest 校验/MCP HTTP/guardrails/OTLP/evaluator/guard/budget/schema/会话快照（lib 154 + bin 4） |
+| 单元（lib + bin） | `core/src/**` 内嵌 `#[cfg(test)]` | 166 | manifest 校验/MCP HTTP/guardrails/OTLP/evaluator/guard/budget/schema/会话快照（lib 162 + bin 4） |
 | 集成（engine） | `core/tests/engine_it.rs` | 108 | 状态机/委派/取消/黑板/模型路由/沙箱/挂起恢复/运行注册表/guardrails/工具参数校验/会话续接/结构化输出/token+cost 预算/内容块/控制面取消 |
 | 集成（管线） | `core/tests/pipeline_it.rs` | 30 | 多路复用/增量历史/超时/幂等/流式/熔断/远程 guardrail/status_bar+usage/工具调用分片 |
 | MCP | `core/tests/mcp_it.rs` | 3 | stdio + Streamable HTTP（会话/工具调用） |
-| 控制通道 | `core/tests/control_it.rs` | 14 | run/resume/list_runs/status/scratch/shutdown/continue_session/并发 run 端到端 |
+| 控制通道 | `core/tests/control_it.rs` | 21 | run/resume/list_runs/status/scratch/shutdown/continue_session/并发 run 端到端 |
 | 文档契约 | `core/tests/docs_it.rs` | 9 | 命令存在/链接可解析/槽位表一致/事件数/事件名一致 |
 | eval | `core/tests/eval_it.rs` | 4 | CLI 判分/任务集口径 |
 | 环境相关 | `core/tests/env_it.rs` | 2 | 依赖 env 的用例（隔离防串扰） |
-| bench | `core/tests/bench.rs` | 5（默认 ignored） | 12 维度性能，退化时回归可见 |
+| bench | `core/tests/bench.rs` | 6（默认 ignored） | 12 维度性能，退化时回归可见 |
 | TLS | `core/tests/tls_it.rs` | 5 | TLS 控制/插件连接、插件与控制面多路复用、多令牌认证 |
 | 传输语义 | `core/tests/transport_it.rs` | 6 | 握手超时/空闲连接/心跳 ping-pong/无 pong 断开/断线重连 rebind |
 | TLS 拆分 spike | `core/tests/tls_multiplex_spike.rs` | 1（unix + test-tls） | TLS 下 I/O driver 多路复用可行性（P0-3） |
-| Python SDK | `sdk-python/tests/` | 44 | 入口/插件管线/evaluate/listRuns/adapters/guardrails/稠密检索/模型参数与 usage/内容块/心跳 |
-| TS SDK | `sdk-typescript/test/` | 28 | 同上（node:test）+ listRuns |
-| Java SDK | `sdk-java/src/test/` | 40 | 编排/管线/协议/模型 + listRuns |
+| 信号关停 | `core/tests/signals_it.rs` | 1 | SIGTERM/SIGINT 优雅排水并正常退出 |
+| 上下文增量 | `core/tests/context_delta_it.rs` | 1 | context.assemble 增量历史 |
+| 远端 tracer | `core/tests/remote_tracer_it.rs` | 1 | 异步远端 tracer 不阻塞 span |
+| Python SDK | `sdk-python/tests/` | 46（1 个可选 PG 跳过） | 入口/插件管线/evaluate/listRuns/adapters/guardrails/稠密检索/模型参数与 usage/内容块/心跳 |
+| TS SDK | `sdk-typescript/test/` | 30 | 同上（node:test）+ listRuns |
+| Java SDK | `sdk-java/src/test/` | 42 | 编排/管线/协议/模型 + listRuns |
 
-分文件合计（`grep -c '#\[test\]'` 等实测）：engine_it 108 + pipeline_it 30 + control_it 14 + docs_it 9 + eval_it 4 + mcp_it 3 + env_it 2 + tls_it 5 + transport_it 6 + tls_multiplex_spike 1 + bench 5（ignored）= 187（tests/）+ src 158 = 345；`--all-features --features test-tls` 实跑 340（bench 5 ignored）。
+分文件合计（`grep -c '#\[test\]'` 等实测）：engine_it 108 + pipeline_it 30 + control_it 21 + docs_it 9 + eval_it 4 + mcp_it 3 + env_it 2 + tls_it 5 + transport_it 6 + tls_multiplex_spike 1 + signals_it 1 + context_delta_it 1 + remote_tracer_it 1 + bench 6（ignored）= 198（tests/）+ src 166 = 364；`--all-features --features test-tls` 实跑 358（bench 6 ignored）。
 
 ## 特殊策略
 
