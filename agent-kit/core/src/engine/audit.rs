@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 /// 进入审计日志的事件类型（运行生命周期 + 工具调用）。
 const AUDITED: &[&str] = &[
@@ -22,10 +22,15 @@ const AUDITED: &[&str] = &[
     "run_failed",
 ];
 
+struct AuditFile {
+    file: Option<std::fs::File>,
+    written_bytes: u64,
+}
+
 pub struct AuditLog {
     path: PathBuf,
     max_bytes: u64,
-    file: Mutex<Option<std::fs::File>>,
+    state: Mutex<AuditFile>,
     /// 写失败计数（打开/写入任一环节）；首次失败发一次 WARNING。
     /// 审计缺失必须可见——静默失败曾让"看起来开了却没写"。
     write_failures: std::sync::atomic::AtomicU64,
@@ -47,10 +52,26 @@ impl AuditLog {
         Some(AuditLog {
             path: PathBuf::from(path),
             max_bytes,
-            file: Mutex::new(None),
+            state: Mutex::new(AuditFile { file: None, written_bytes: 0 }),
             write_failures: std::sync::atomic::AtomicU64::new(0),
             warned: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// 供 EventBus 订阅端在序列化之前过滤非治理事件（如高频 `LlmDelta`），避免无用 JSON 分配。
+    pub fn is_audited_event(event: &crate::contracts::Event) -> bool {
+        use crate::contracts::Event;
+        matches!(
+            event,
+            Event::RunStarted { .. }
+                | Event::DelegateStarted { .. }
+                | Event::ToolStarted { .. }
+                | Event::ToolFinished { .. }
+                | Event::RunSuspended { .. }
+                | Event::RunResumed { .. }
+                | Event::RunFinished { .. }
+                | Event::RunFailed { .. }
+        )
     }
 
     /// 累计写失败次数（运维可观测；持续增长说明审计不可用，需检查磁盘/权限）。
@@ -71,41 +92,56 @@ impl AuditLog {
         if !AUDITED.contains(&et) {
             return;
         }
-        let line = json!({ "ts": now_ms(), "event": event });
-        let Ok(mut line) = serde_json::to_string(&line) else { return };
+        #[derive(serde::Serialize)]
+        struct AuditRow<'a> {
+            ts: u64,
+            event: &'a Value,
+        }
+        let Ok(mut line) = serde_json::to_string(&AuditRow { ts: now_ms(), event }) else { return };
         line.push('\n');
 
-        let mut guard = match self.file.lock() {
+        let mut guard = match self.state.lock() {
             Ok(g) => g,
             Err(_) => {
                 self.note_failure();
                 return;
             }
         };
-        // 滚动：当前文件超限 → 改名 .1（覆盖旧归档），下次写入重建。
-        if let Ok(meta) = std::fs::metadata(&self.path) {
-            if meta.len() + line.len() as u64 > self.max_bytes {
-                *guard = None;
-                let rotated = self.path.with_extension("1");
-                let _ = std::fs::rename(&self.path, &rotated);
-            }
-        }
-        if guard.is_none() {
-            // 父目录不存在时静默失败曾让审计"看起来开了却没写"——先建目录。
+        if guard.file.is_none() {
             if let Some(parent) = self.path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             match std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
-                Ok(f) => *guard = Some(f),
+                Ok(f) => {
+                    let existing_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    guard.written_bytes = existing_len;
+                    guard.file = Some(f);
+                }
                 Err(_) => {
                     self.note_failure();
                     return;
                 }
             }
         }
-        if let Some(f) = guard.as_mut() {
+        // 内存跟踪已写字节数，避免每条审计事件触发一次 fs::metadata 系统调用。
+        if guard.written_bytes > 0 && guard.written_bytes + line.len() as u64 > self.max_bytes {
+            guard.file = None;
+            guard.written_bytes = 0;
+            let rotated = self.path.with_extension("1");
+            let _ = std::fs::rename(&self.path, &rotated);
+            match std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
+                Ok(f) => guard.file = Some(f),
+                Err(_) => {
+                    self.note_failure();
+                    return;
+                }
+            }
+        }
+        if let Some(f) = guard.file.as_mut() {
             if f.write_all(line.as_bytes()).is_err() {
                 self.note_failure();
+            } else {
+                guard.written_bytes += line.len() as u64;
             }
         }
     }

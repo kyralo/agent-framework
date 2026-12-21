@@ -6,8 +6,9 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// 全局指标计数器（基座进程唯一实例）。
 #[derive(Default)]
@@ -88,23 +89,50 @@ pub fn http_response(request: &str, body: &str) -> String {
     )
 }
 
+/// `/metrics` 与 `/healthz` 的并发连接上限与读写超时（防 Slowloris 与线程耗尽）。
+const MAX_METRICS_CONNS: usize = 32;
+const METRICS_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// 启动 /metrics HTTP 端点（后台线程）。`bind` 缺省 127.0.0.1——指标无认证，
 /// 只在容器内部网络被抓取时才设 `AGENT_KIT_METRICS_BIND=0.0.0.0`（且不要把
 /// 端口发布到宿主机）。
 pub fn start_metrics_server(metrics: Arc<Metrics>, bind: &str, port: u16) -> std::io::Result<()> {
     let listener = TcpListener::bind((bind, port))?;
     eprintln!("[metrics] listening on {bind}:{port}/metrics");
+    let active = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
+            if active.fetch_add(1, Ordering::Relaxed) >= MAX_METRICS_CONNS {
+                active.fetch_sub(1, Ordering::Relaxed);
+                let _ = stream.set_write_timeout(Some(METRICS_IO_TIMEOUT));
+                let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+                continue;
+            }
+            let guard = ActiveConnGuard(active.clone());
             let metrics = metrics.clone();
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]);
-                let resp = http_response(&request, &metrics.render());
-                let _ = stream.write_all(resp.as_bytes());
-            });
+            let _ = std::thread::Builder::new()
+                .name("agentkit-metrics".to_string())
+                .spawn(move || {
+                    let _guard = guard;
+                    let _ = stream.set_read_timeout(Some(METRICS_IO_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(METRICS_IO_TIMEOUT));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let resp = http_response(&request, &metrics.render());
+                    let _ = stream.write_all(resp.as_bytes());
+                });
         }
     });
     Ok(())

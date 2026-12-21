@@ -1208,6 +1208,8 @@ fn fail(rt: &Runtime, state: &mut RunState, err: AgentError) -> Result<()> {
 }
 
 fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
+    // 已归档溢盘的丢弃前缀条数：避免多步连续超预算时重复溢盘同一前缀并在 notes 里追加重复摘要。
+    let mut archived_dropped_count: usize = 0;
     loop {
         match state.cursor.clone() {
             Cursor::Done => return Ok(()),
@@ -1284,28 +1286,32 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                     }
                 };
                 if assembled.compressed() {
-                    if !assembled.dropped.is_empty() {
-                        // 压缩点不丢信息：被窗口丢弃的消息溢盘为引用，下一轮组装进入 notes，
-                        // 模型仍可经 read_reference 取回。这是将来"模型参与摘要"的机制位。
-                        let text = assembled
-                            .dropped
+                    if assembled.dropped.len() > archived_dropped_count {
+                        // 只对新增被丢弃片段溢盘并记录归档摘要，避免多步连续超预算时重复写盘与 notes 膨胀。
+                        let newly_dropped = &assembled.dropped[archived_dropped_count..];
+                        let text = newly_dropped
                             .iter()
                             .map(|m| m.content.as_str())
                             .collect::<Vec<_>>()
                             .join("\n");
-                        let count = assembled.dropped.len();
+                        let count = newly_dropped.len();
                         match rt.blobs.spill(&text) {
                             Ok(reference) => {
+                                archived_dropped_count = assembled.dropped.len();
                                 // 归档式逐轮摘要（git-log 式脉络）：丢弃原文溢盘的同时，
                                 // 把每轮"目标 → 结论"提炼成行留在 notes——模型不取回
                                 // 原文也能看到历史走向。
-                                let digest = archived_rounds_digest(&assembled.dropped)
+                                let digest = archived_rounds_digest(newly_dropped)
                                     .map(|d| format!("{d}\n\n"))
                                     .unwrap_or_default();
-                                state.notes.push(format!(
+                                let note = format!(
                                     "{digest}{count} older messages were dropped by the context window; full text stored as reference {}; use read_reference with {{\"id\":\"{}\"}} to view",
                                     reference.id, reference.id
-                                ));
+                                );
+                                // 跨 resume 幂等：相同引用已在 notes 中则不重复追加。
+                                if !state.notes.iter().any(|n| n.contains(&reference.id)) {
+                                    state.notes.push(note);
+                                }
                             }
                             Err(e) => eprintln!("[context] spill of dropped messages failed: {e}"),
                         }
@@ -1523,8 +1529,8 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                                     budget.spend_usage(total_tokens, cost_micros);
                                     state.used_tokens = state.used_tokens.saturating_add(total_tokens);
                                     state.used_cost_micros = state.used_cost_micros.saturating_add(cost_micros);
+                                    rt.metrics.llm_calls_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     if total_tokens > 0 {
-                                        rt.metrics.llm_calls_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         rt.metrics.llm_tokens_total.fetch_add(total_tokens, std::sync::atomic::Ordering::Relaxed);
                                     }
                                     if cost_micros > 0 {
@@ -1636,7 +1642,15 @@ fn drive(rt: &Runtime, state: &mut RunState, budget: &Budget) -> Result<()> {
                 match run_tool_batch(rt, state, budget, next) {
                     Batch::Done { results, executed } => {
                         append_results(rt, state, results);
-                        state.cursor = Cursor::RunTools { next: next + executed };
+                        let next_idx = next + executed;
+                        // 批次已完成全部 pending_calls 时直接切回 AwaitModel 并单次存检查点，
+                        // 消除旧实现“存 RunTools{len} → 下一循环立刻存 AwaitModel”的双写放大。
+                        if next_idx >= state.pending_calls.len() {
+                            state.pending_calls.clear();
+                            state.cursor = Cursor::AwaitModel;
+                        } else {
+                            state.cursor = Cursor::RunTools { next: next_idx };
+                        }
                         state.todos = rt.todos.get(&state.run_id);
                         rt.state.save(state)?;
                     }
@@ -1719,7 +1733,7 @@ enum Exec {
 /// `timeout_ms == 0` 仍表示不限时。
 fn invoke_with_timeout(tool: &Arc<dyn Tool>, ctx: &CallCtx, args: &Value) -> ToolResult {
     let spec = tool.spec();
-    if spec.timeout_ms == 0 {
+    if spec.timeout_ms == 0 || tool.manages_timeout() {
         return tool.invoke(ctx, args).unwrap_or_else(|e| ToolResult::error(e.to_string()));
     }
     let (tx, rx) = std::sync::mpsc::channel();

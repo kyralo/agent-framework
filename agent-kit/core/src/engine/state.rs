@@ -45,12 +45,19 @@ pub struct StateManager {
     /// run_index 去重：上次写入的 (steps, status)——同一步内多次游标迁移
     /// 产生的检查点共享同一 (steps,status)，跳过重复写。
     last_index: Mutex<HashMap<String, (u32, &'static str)>>,
+    /// 串行化 scratch_put 的读-改-写，防止并发写入不同 namespace 时后写覆盖前写。
+    scratch_lock: Mutex<()>,
 }
 
 impl StateManager {
     /// sqlite 直引版构造(装配侧已知后端时用,避免 downcast)。
     pub fn with_sqlite(store: Arc<dyn StateStore>, sqlite: Option<Arc<crate::defaults::SqliteStateStore>>) -> Self {
-        StateManager { store, sqlite, last_index: Mutex::new(HashMap::new()) }
+        StateManager {
+            store,
+            sqlite,
+            last_index: Mutex::new(HashMap::new()),
+            scratch_lock: Mutex::new(()),
+        }
     }
 
     pub fn new(store: Arc<dyn StateStore>) -> Self {
@@ -60,7 +67,12 @@ impl StateManager {
             .as_any()
             .and_then(|a| a.downcast_ref::<Arc<crate::defaults::SqliteStateStore>>())
             .cloned();
-        StateManager { store, sqlite, last_index: Mutex::new(HashMap::new()) }
+        StateManager {
+            store,
+            sqlite,
+            last_index: Mutex::new(HashMap::new()),
+            scratch_lock: Mutex::new(()),
+        }
     }
 
     /// sqlite 后端直引(GC 扫引用);其他后端 None。
@@ -147,6 +159,10 @@ impl StateManager {
                 "scratch namespace '{namespace}' is {size} bytes, limit is {MAX_NAMESPACE_BYTES}"
             )));
         }
+        let _guard = self
+            .scratch_lock
+            .lock()
+            .map_err(|_| AgentError::Storage("scratch lock poisoned".to_string()))?;
         let mut all = self.store.load_scratch(session_id)?;
         if !all.contains_key(namespace) && all.len() >= MAX_NAMESPACES {
             return Err(AgentError::Storage(format!("session already has {MAX_NAMESPACES} scratch namespaces")));

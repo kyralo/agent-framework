@@ -38,6 +38,8 @@ impl SqliteStateStore {
             PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16000;
 
             CREATE TABLE IF NOT EXISTS runs (
                 run_id       TEXT PRIMARY KEY,
@@ -72,6 +74,7 @@ impl SqliteStateStore {
                 created_at  TEXT DEFAULT (datetime('now'))
             );
             CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id);
+            CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
         "#)
         .map_err(|e| AgentError::Storage(format!("schema init failed: {e}")))?;
 
@@ -91,7 +94,8 @@ impl SqliteStateStore {
                 steps       INTEGER,
                 updated_at  TEXT DEFAULT (datetime('now'))
             );
-            CREATE INDEX IF NOT EXISTS idx_run_index_session ON run_index(session_id);",
+            CREATE INDEX IF NOT EXISTS idx_run_index_session ON run_index(session_id);
+            CREATE INDEX IF NOT EXISTS idx_run_index_updated ON run_index(updated_at);",
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(SqliteStateStore {
@@ -111,7 +115,7 @@ impl SqliteStateStore {
     pub fn list_runs(&self, session_id: &str) -> Result<Vec<(String, String, u32)>> {
         let conn = self.conn.lock().map_err(|_| poisoned())?;
         let mut stmt = conn
-            .prepare("SELECT run_id, status, steps FROM runs WHERE session_id = ? ORDER BY updated_at")
+            .prepare_cached("SELECT run_id, status, steps FROM runs WHERE session_id = ? ORDER BY updated_at")
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map(params![session_id], |row| {
@@ -125,20 +129,29 @@ impl SqliteStateStore {
         Ok(out)
     }
 
-    /// 写入事件（可选，用于事件持久化）。
     /// blob 引用日志：某 run 引用的溢盘 id 刷新 last_seen（blob GC 的存活依据）。
+    /// 批量包入单个事务并使用 prepare_cached，避免逐条 WAL 提交放大写延迟。
     /// 写失败计入 journal 健康统计（GC 据此保守跳过删除），错误本身返回给调用方。
     pub fn blob_touch(&self, ids: &[String], now_ms: i64) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         let result = on_locked(|| {
-            let conn = self.conn.lock().map_err(|_| poisoned())?;
-            for id in ids {
-                conn.execute(
-                    "INSERT INTO blob_refs (blob_id, last_seen) VALUES (?, ?)
-                     ON CONFLICT(blob_id) DO UPDATE SET last_seen = excluded.last_seen",
-                    params![id, now_ms],
-                )
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let mut conn = self.conn.lock().map_err(|_| poisoned())?;
+            let tx = conn.transaction().map_err(|e| AgentError::Storage(e.to_string()))?;
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO blob_refs (blob_id, last_seen) VALUES (?, ?)
+                         ON CONFLICT(blob_id) DO UPDATE SET last_seen = excluded.last_seen",
+                    )
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                for id in ids {
+                    stmt.execute(params![id, now_ms])
+                        .map_err(|e| AgentError::Storage(e.to_string()))?;
+                }
             }
+            tx.commit().map_err(|e| AgentError::Storage(e.to_string()))?;
             Ok(())
         });
         if result.is_err() {
@@ -178,27 +191,59 @@ impl SqliteStateStore {
     }
 
     pub fn save_event(&self, run_id: &str, event: &Value) -> Result<()> {
+        // 序列化移出 SQLite 互斥锁，减少持锁时间。
+        let json = serde_json::to_string(event)?;
         on_locked(|| {
             let conn = self.conn.lock().map_err(|_| poisoned())?;
-            let json = serde_json::to_string(event)?;
-            conn.execute("INSERT INTO events (run_id, event_json) VALUES (?, ?)", params![run_id, json])
+            let mut stmt = conn
+                .prepare_cached("INSERT INTO events (run_id, event_json) VALUES (?, ?)")
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
+            stmt.execute(params![run_id, json])
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    /// 批量写入已序列化事件（单事务 + prepare_cached），用于异步事件落盘线程大幅降低 WAL 事务次数。
+    pub fn save_events_batch(&self, batch: &[(String, String)]) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        on_locked(|| {
+            let mut conn = self.conn.lock().map_err(|_| poisoned())?;
+            let tx = conn.transaction().map_err(|e| AgentError::Storage(e.to_string()))?;
+            {
+                let mut stmt = tx
+                    .prepare_cached("INSERT INTO events (run_id, event_json) VALUES (?, ?)")
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                for (run_id, json) in batch {
+                    stmt.execute(params![run_id, json])
+                        .map_err(|e| AgentError::Storage(e.to_string()))?;
+                }
+            }
+            tx.commit().map_err(|e| AgentError::Storage(e.to_string()))?;
             Ok(())
         })
     }
 
     /// 读取某运行的事件（回放用）。
     pub fn load_events(&self, run_id: &str) -> Result<Vec<Value>> {
-        let conn = self.conn.lock().map_err(|_| poisoned())?;
-        let mut stmt = conn
-            .prepare("SELECT event_json FROM events WHERE run_id = ? ORDER BY seq")
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![run_id], |row| row.get::<_, String>(0))
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
-        let mut out = vec![];
-        for row in rows {
-            let json = row.map_err(|e| AgentError::Storage(e.to_string()))?;
+        let raw: Vec<String> = {
+            let conn = self.conn.lock().map_err(|_| poisoned())?;
+            let mut stmt = conn
+                .prepare_cached("SELECT event_json FROM events WHERE run_id = ? ORDER BY seq")
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![run_id], |row| row.get::<_, String>(0))
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let mut buf = vec![];
+            for row in rows {
+                buf.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+            }
+            buf
+        };
+        let mut out = Vec::with_capacity(raw.len());
+        for json in raw {
             out.push(serde_json::from_str(&json)?);
         }
         Ok(out)
@@ -208,14 +253,14 @@ impl SqliteStateStore {
     pub fn delete_events_before(&self, cutoff_ms: i64) -> Result<usize> {
         on_locked(|| {
             let conn = self.conn.lock().map_err(|_| poisoned())?;
-            // created_at 是 datetime('now') 文本（秒级 UTC）；strftime 返回 TEXT，
-            // 必须显式 CAST 成 INTEGER 再比较——SQLite 里 TEXT 与 INTEGER 比较恒为 TEXT 大。
+            // created_at 是 ISO-8601 UTC `YYYY-MM-DD HH:MM:SS`，与 datetime(?, 'unixepoch')
+            // 同格式且字典序单调，可直接命中 idx_events_created 索引（避免 CAST(strftime) 全表扫描）。
             let cutoff_secs = cutoff_ms / 1000;
-            let n = conn
-                .execute(
-                    "DELETE FROM events WHERE CAST(strftime('%s', created_at) AS INTEGER) < ?",
-                    params![cutoff_secs],
-                )
+            let mut stmt = conn
+                .prepare_cached("DELETE FROM events WHERE created_at < datetime(?, 'unixepoch')")
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let n = stmt
+                .execute(params![cutoff_secs])
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
             Ok(n)
         })
@@ -233,18 +278,20 @@ impl SqliteStateStore {
     ) -> Result<()> {
         on_locked(|| {
             let conn = self.conn.lock().map_err(|_| poisoned())?;
-            conn.execute(
-                "INSERT INTO run_index (run_id, session_id, profile, status, steps)
-                 VALUES (?, ?, ?, ?, ?)
-                 ON CONFLICT(run_id) DO UPDATE SET
-                   session_id = excluded.session_id,
-                   profile = excluded.profile,
-                   status = excluded.status,
-                   steps = COALESCE(excluded.steps, run_index.steps),
-                   updated_at = datetime('now')",
-                params![run_id, session_id, profile, status, steps],
-            )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "INSERT INTO run_index (run_id, session_id, profile, status, steps)
+                     VALUES (?, ?, ?, ?, ?)
+                     ON CONFLICT(run_id) DO UPDATE SET
+                       session_id = excluded.session_id,
+                       profile = excluded.profile,
+                       status = excluded.status,
+                       steps = COALESCE(excluded.steps, run_index.steps),
+                       updated_at = datetime('now')",
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            stmt.execute(params![run_id, session_id, profile, status, steps])
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
             Ok(())
         })
     }
@@ -253,13 +300,11 @@ impl SqliteStateStore {
     pub fn delete_run_index_before(&self, cutoff_ms: i64) -> Result<usize> {
         on_locked(|| {
             let conn = self.conn.lock().map_err(|_| poisoned())?;
-            // updated_at 是 datetime('now') 文本；strftime 返回 TEXT，必须 CAST 成
-            // INTEGER 再比较——SQLite 里 TEXT 与 INTEGER 比较恒为 TEXT 大。
-            conn.execute(
-                "DELETE FROM run_index WHERE CAST(strftime('%s', updated_at) AS INTEGER) < ?",
-                params![cutoff_ms / 1000],
-            )
-            .map_err(|e| AgentError::Storage(e.to_string()))
+            let mut stmt = conn
+                .prepare_cached("DELETE FROM run_index WHERE updated_at < datetime(?, 'unixepoch')")
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            stmt.execute(params![cutoff_ms / 1000])
+                .map_err(|e| AgentError::Storage(e.to_string()))
         })
     }
 
@@ -267,7 +312,7 @@ impl SqliteStateStore {
     pub fn list_indexed_runs(&self, session_id: &str) -> Result<Vec<(String, String, Option<u32>)>> {
         let conn = self.conn.lock().map_err(|_| poisoned())?;
         let mut stmt = conn
-            .prepare("SELECT run_id, status, steps FROM run_index WHERE session_id = ? ORDER BY updated_at")
+            .prepare_cached("SELECT run_id, status, steps FROM run_index WHERE session_id = ? ORDER BY updated_at")
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map(params![session_id], |row| {
@@ -330,19 +375,23 @@ impl StateStore for SqliteStateStore {
     }
 
     fn save_run(&self, state: &RunState) -> Result<()> {
-        on_locked(|| {
-        let conn = self.conn.lock().map_err(|_| poisoned())?;
+        // 大状态序列化移到锁外，避免阻塞同库其他读写线程。
         let json = serde_json::to_string(state)?;
         let status = format!("{:?}", state.status).to_lowercase();
-        conn.execute(
-            "INSERT INTO runs (run_id, parent_run_id, session_id, profile, status, steps, state_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(run_id) DO UPDATE SET
-               status = excluded.status,
-               steps = excluded.steps,
-               state_json = excluded.state_json,
-               updated_at = datetime('now')",
-            params![
+        on_locked(|| {
+            let conn = self.conn.lock().map_err(|_| poisoned())?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "INSERT INTO runs (run_id, parent_run_id, session_id, profile, status, steps, state_json)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(run_id) DO UPDATE SET
+                       status = excluded.status,
+                       steps = excluded.steps,
+                       state_json = excluded.state_json,
+                       updated_at = datetime('now')",
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            stmt.execute(params![
                 state.run_id,
                 state.parent_run_id,
                 state.session_id,
@@ -350,19 +399,22 @@ impl StateStore for SqliteStateStore {
                 status,
                 state.steps,
                 json,
-            ],
-        )
-        .map_err(|e| AgentError::Storage(e.to_string()))?;
-        Ok(())
+            ])
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            Ok(())
         })
     }
 
     fn load_run(&self, run_id: &str) -> Result<Option<RunState>> {
-        let conn = self.conn.lock().map_err(|_| poisoned())?;
-        let json: Option<String> = conn
-            .query_row("SELECT state_json FROM runs WHERE run_id = ?", params![run_id], |row| row.get(0))
-            .optional()
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let json: Option<String> = {
+            let conn = self.conn.lock().map_err(|_| poisoned())?;
+            let mut stmt = conn
+                .prepare_cached("SELECT state_json FROM runs WHERE run_id = ?")
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            stmt.query_row(params![run_id], |row| row.get(0))
+                .optional()
+                .map_err(|e| AgentError::Storage(e.to_string()))?
+        };
         match json {
             Some(j) => Ok(Some(serde_json::from_str(&j)?)),
             None => Ok(None),
@@ -370,52 +422,63 @@ impl StateStore for SqliteStateStore {
     }
 
     fn save_scratch(&self, session_id: &str, scratch: &BTreeMap<String, Value>) -> Result<()> {
-        on_locked(|| {
-        let mut conn = self.conn.lock().map_err(|_| poisoned())?;
-        let tx = conn.transaction().map_err(|e| AgentError::Storage(e.to_string()))?;
-        tx.execute("DELETE FROM scratch WHERE session_id = ?", params![session_id])
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut encoded = Vec::with_capacity(scratch.len());
         for (ns, value) in scratch {
-            let json = serde_json::to_string(value)?;
-            tx.execute(
-                "INSERT INTO scratch (session_id, namespace, value_json) VALUES (?, ?, ?)",
-                params![session_id, ns, json],
-            )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            encoded.push((ns.as_str(), serde_json::to_string(value)?));
         }
-        tx.commit().map_err(|e| AgentError::Storage(e.to_string()))?;
-        Ok(())
+        on_locked(|| {
+            let mut conn = self.conn.lock().map_err(|_| poisoned())?;
+            let tx = conn.transaction().map_err(|e| AgentError::Storage(e.to_string()))?;
+            tx.execute("DELETE FROM scratch WHERE session_id = ?", params![session_id])
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            {
+                let mut stmt = tx
+                    .prepare_cached("INSERT INTO scratch (session_id, namespace, value_json) VALUES (?, ?, ?)")
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                for (ns, json) in &encoded {
+                    stmt.execute(params![session_id, ns, json])
+                        .map_err(|e| AgentError::Storage(e.to_string()))?;
+                }
+            }
+            tx.commit().map_err(|e| AgentError::Storage(e.to_string()))?;
+            Ok(())
         })
     }
 
     fn load_scratch(&self, session_id: &str) -> Result<BTreeMap<String, Value>> {
-        let conn = self.conn.lock().map_err(|_| poisoned())?;
-        let mut stmt = conn
-            .prepare("SELECT namespace, value_json FROM scratch WHERE session_id = ?")
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![session_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let raw: Vec<(String, String)> = {
+            let conn = self.conn.lock().map_err(|_| poisoned())?;
+            let mut stmt = conn
+                .prepare_cached("SELECT namespace, value_json FROM scratch WHERE session_id = ?")
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![session_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let mut buf = Vec::new();
+            for row in rows {
+                buf.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+            }
+            buf
+        };
         let mut out = BTreeMap::new();
-        for row in rows {
-            let (ns, json) = row.map_err(|e| AgentError::Storage(e.to_string()))?;
+        for (ns, json) in raw {
             out.insert(ns, serde_json::from_str(&json)?);
         }
         Ok(out)
     }
 
     fn load_session(&self, session_id: &str) -> Result<Option<SessionSnapshot>> {
-        let conn = self.conn.lock().map_err(|_| poisoned())?;
-        let json: Option<String> = conn
-            .query_row(
-                "SELECT snapshot_json FROM sessions WHERE session_id = ?",
-                params![session_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let json: Option<String> = {
+            let conn = self.conn.lock().map_err(|_| poisoned())?;
+            let mut stmt = conn
+                .prepare_cached("SELECT snapshot_json FROM sessions WHERE session_id = ?")
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            stmt.query_row(params![session_id], |row| row.get(0))
+                .optional()
+                .map_err(|e| AgentError::Storage(e.to_string()))?
+        };
         match json {
             Some(j) => Ok(Some(serde_json::from_str(&j)?)),
             None => Ok(None),
@@ -423,36 +486,45 @@ impl StateStore for SqliteStateStore {
     }
 
     fn save_session(&self, session: &SessionSnapshot) -> Result<()> {
+        let updated_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        #[derive(serde::Serialize)]
+        struct SnapshotRef<'a> {
+            session_id: &'a str,
+            messages: &'a [crate::contracts::Message],
+            version: u64,
+            updated_at_ms: u64,
+        }
         on_locked(|| {
-            let conn = self.conn.lock().map_err(|_| poisoned())?;
-            let previous: Option<String> = conn
-                .query_row(
-                    "SELECT snapshot_json FROM sessions WHERE session_id = ?",
-                    params![session.session_id],
-                    |row| row.get(0),
-                )
+            let mut conn = self.conn.lock().map_err(|_| poisoned())?;
+            let tx = conn.transaction().map_err(|e| AgentError::Storage(e.to_string()))?;
+            // 用 SQLite json_extract 直接取 version，避免整份 SessionSnapshot 反序列化与消息深拷贝。
+            let prev_ver: Option<i64> = tx
+                .prepare_cached("SELECT CAST(json_extract(snapshot_json, '$.version') AS INTEGER) FROM sessions WHERE session_id = ?")
+                .map_err(|e| AgentError::Storage(e.to_string()))?
+                .query_row(params![session.session_id], |row| row.get(0))
                 .optional()
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
-            let version = previous
-                .and_then(|j| serde_json::from_str::<SessionSnapshot>(&j).ok())
-                .map(|s| s.version)
-                .unwrap_or(0)
-                + 1;
-            let mut snap = session.clone();
-            snap.version = version;
-            snap.updated_at_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let json = serde_json::to_string(&snap)?;
-            conn.execute(
+                .map_err(|e| AgentError::Storage(e.to_string()))?
+                .flatten();
+            let version = prev_ver.unwrap_or(0).max(0) as u64 + 1;
+            let json = serde_json::to_string(&SnapshotRef {
+                session_id: &session.session_id,
+                messages: &session.messages,
+                version,
+                updated_at_ms,
+            })?;
+            tx.prepare_cached(
                 "INSERT INTO sessions (session_id, snapshot_json) VALUES (?, ?)
                  ON CONFLICT(session_id) DO UPDATE SET
                    snapshot_json = excluded.snapshot_json,
                    updated_at = datetime('now')",
-                params![session.session_id, json],
             )
+            .map_err(|e| AgentError::Storage(e.to_string()))?
+            .execute(params![session.session_id, json])
             .map_err(|e| AgentError::Storage(e.to_string()))?;
+            tx.commit().map_err(|e| AgentError::Storage(e.to_string()))?;
             Ok(())
         })
     }
@@ -637,6 +709,27 @@ mod run_index_tests {
         assert_eq!(store.prune_blob_refs(5_000).unwrap(), 1);
         let journal = store.blob_journal().unwrap();
         assert_eq!(journal, vec![("b-fresh".into(), 10_000)]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_events_batch_persists_in_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "batch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() % 1_000_000
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStateStore::new(dir.join("batch.db")).unwrap();
+        let batch = vec![
+            ("r-1".into(), r#"{"type":"run_started","run_id":"r-1"}"#.into()),
+            ("r-1".into(), r#"{"type":"run_finished","run_id":"r-1"}"#.into()),
+        ];
+        store.save_events_batch(&batch).unwrap();
+        let loaded = store.load_events("r-1").unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0]["type"], "run_started");
+        assert_eq!(loaded[1]["type"], "run_finished");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

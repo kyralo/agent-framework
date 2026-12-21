@@ -80,33 +80,17 @@ fn tf_vector(text: &str) -> Vector {
     counts
 }
 
-fn cosine(a: &Vector, b: &Vector) -> f64 {
-    let dot: f64 = a.iter().filter_map(|(k, va)| b.get(k).map(|vb| va * vb)).sum();
-    if dot == 0.0 {
-        return 0.0;
-    }
-    let norm_a = a.values().map(|v| v * v).sum::<f64>().sqrt();
-    let norm_b = b.values().map(|v| v * v).sum::<f64>().sqrt();
-    if norm_a == 0.0 || norm_b == 0.0 {
-        return 0.0;
-    }
-    dot / (norm_a * norm_b)
-}
-
 // ---------------------------------------------------------------- 分块
 
 pub fn chunk_text(text: &str) -> Vec<String> {
-    // 中文文本几乎没有 \n\n——句号后强制段落边界,否则整篇中文成一块无法检索。
-    // 中英文句末都强制段落边界；全角 ！？ 与半角 !? 都要处理（旧实现重复 replace("!")
-    // 三次且漏掉全角，中文感叹句永远不切段）。
-    let normalized = text
-        .replace('。', "。\n\n")
-        .replace('！', "！\n\n")
-        .replace('？', "？\n\n")
-        .replace('；', "；\n\n")
-        .replace('!', "!\n\n")
-        .replace('?', "?\n\n")
-        .replace(';', ";\n\n");
+    // 中文文本几乎没有 \n\n——句末标点后强制段落边界；单次遍历构建，避免 7 次链式 replace 拷贝。
+    let mut normalized = String::with_capacity(text.len() + text.len() / 8);
+    for ch in text.chars() {
+        normalized.push(ch);
+        if matches!(ch, '。' | '！' | '？' | '；' | '!' | '?' | ';') {
+            normalized.push_str("\n\n");
+        }
+    }
     let text = normalized.as_str();
     let paragraphs: Vec<&str> = text
         .split("\n\n")
@@ -174,6 +158,8 @@ pub struct RetrievalStore {
     /// 文档频率（缓存，用于 IDF 计算）。
     df: Mutex<HashMap<String, f64>>,
     doc_count: Mutex<f64>,
+    /// 全部文档的词频总和（Σdl），供 add() O(新增词项) 增量更新 avgdl，免全表重建。
+    total_dl: Mutex<f64>,
     /// 平均文档长度（Σtf / doc_count，BM25 的 b 归一化项）。
     avgdl: Mutex<f64>,
 }
@@ -188,7 +174,10 @@ impl RetrievalStore {
         let conn = Connection::open(&path)
             .map_err(|e| AgentError::Storage(format!("cannot open {}: {e}", path.display())))?;
         conn.execute_batch(r#"
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS documents (
                 id      INTEGER PRIMARY KEY AUTOINCREMENT,
                 content TEXT NOT NULL,
@@ -209,6 +198,7 @@ impl RetrievalStore {
             conn: Mutex::new(conn),
             df: Mutex::new(HashMap::new()),
             doc_count: Mutex::new(0.0),
+            total_dl: Mutex::new(0.0),
             avgdl: Mutex::new(0.0),
         };
         store.rebuild_stats()?;
@@ -240,50 +230,71 @@ impl RetrievalStore {
         }
         *self.df.lock().map_err(|e| AgentError::Storage(e.to_string()))? = df;
 
-        // 平均文档长度（原始词频求和 / 文档数）——BM25 的长度归一化基准
-        let avgdl: f64 = conn
+        // 平均文档长度（原始词频求和 / 有词文档数）——BM25 的长度归一化基准
+        let (total_dl, non_empty_docs): (f64, f64) = conn
             .query_row(
-                "SELECT COALESCE(AVG(s), 0) FROM (SELECT doc_id, SUM(tf) AS s FROM terms GROUP BY doc_id)",
+                "SELECT COALESCE(SUM(s), 0), COUNT(*) FROM (SELECT doc_id, SUM(tf) AS s FROM terms GROUP BY doc_id)",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .unwrap_or(0.0);
-        *self.avgdl.lock().map_err(|e| AgentError::Storage(e.to_string()))? = avgdl;
+            .unwrap_or((0.0, 0.0));
+        *self.total_dl.lock().map_err(|e| AgentError::Storage(e.to_string()))? = total_dl;
+        *self.avgdl.lock().map_err(|e| AgentError::Storage(e.to_string()))? =
+            if non_empty_docs > 0.0 { total_dl / non_empty_docs } else { 0.0 };
         Ok(())
     }
 
-    /// 添加文档（自动分块、向量化、入库）。
+    /// 添加文档（自动分块、向量化、入库；增量更新 df/avgdl，避免每次全表扫描重建）。
     pub fn add(&self, content: &str, source: &str) -> Result<usize> {
         let chunks = chunk_text(content);
+        let vectors: Vec<Vector> = chunks.iter().map(|c| tf_vector(c)).collect();
         let mut conn = self.conn.lock().map_err(|e| AgentError::Storage(e.to_string()))?;
         let tx = conn
             .transaction()
             .map_err(|e| AgentError::Storage(e.to_string()))?;
 
-        for chunk in &chunks {
-            tx.execute(
-                "INSERT INTO documents (content, source) VALUES (?, ?)",
-                params![chunk, source],
-            )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
-            let doc_id = tx.last_insert_rowid();
-
-            let vector = tf_vector(chunk);
-            for (term, tf) in &vector {
-                tx.execute(
-                    "INSERT OR REPLACE INTO terms (doc_id, term, tf) VALUES (?, ?, ?)",
-                    params![doc_id, term, tf],
-                )
+        {
+            let mut ins_doc = tx
+                .prepare_cached("INSERT INTO documents (content, source) VALUES (?, ?)")
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let mut ins_term = tx
+                .prepare_cached("INSERT OR REPLACE INTO terms (doc_id, term, tf) VALUES (?, ?, ?)")
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            for (chunk, vector) in chunks.iter().zip(&vectors) {
+                ins_doc
+                    .execute(params![chunk, source])
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                let doc_id = tx.last_insert_rowid();
+                for (term, tf) in vector {
+                    ins_term
+                        .execute(params![doc_id, term, tf])
+                        .map_err(|e| AgentError::Storage(e.to_string()))?;
+                }
             }
         }
         tx.commit().map_err(|e| AgentError::Storage(e.to_string()))?;
         drop(conn);
-        self.rebuild_stats()?;
+
+        // 增量维护统计量（每块只增一次文档频率，避免全表 GROUP BY 扫描）。
+        let mut doc_count = self.doc_count.lock().map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut df = self.df.lock().map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut total_dl = self.total_dl.lock().map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut avgdl = self.avgdl.lock().map_err(|e| AgentError::Storage(e.to_string()))?;
+        for vector in &vectors {
+            *doc_count += 1.0;
+            let dl: f64 = vector.values().sum();
+            *total_dl += dl;
+            for term in vector.keys() {
+                *df.entry(term.clone()).or_insert(0.0) += 1.0;
+            }
+        }
+        if *doc_count > 0.0 {
+            *avgdl = *total_dl / *doc_count;
+        }
         Ok(chunks.len())
     }
 
-    /// 检索：返回 top-k 相关文档块。
+    /// 检索：返回 top-k 相关文档块（批量查询候选词项，消除 N+1 SQL 与每文档 HashMap 分配）。
     pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<(String, String, f64)>> {
         let query_vec = tf_vector(query);
         if query_vec.is_empty() {
@@ -294,27 +305,25 @@ impl RetrievalStore {
         let n_docs = *self.doc_count.lock().map_err(|e| AgentError::Storage(e.to_string()))?;
         let df = self.df.lock().map_err(|e| AgentError::Storage(e.to_string()))?;
 
-        // 计算 query 的 TF-IDF 向量
+        // 计算 query 的 TF-IDF 向量与范数
         let mut query_tfidf = Vector::new();
         for (term, tf) in &query_vec {
             let idf = (1.0 + n_docs / (1.0 + df.get(term).copied().unwrap_or(0.0))).ln();
             query_tfidf.insert(term.clone(), tf * idf);
         }
+        let norm_q = query_tfidf.values().map(|v| v * v).sum::<f64>().sqrt();
 
-        // 取所有包含 query 词的文档
+        // 1) 一次性取回所有命中 query 词的候选文档
         let terms: Vec<&String> = query_tfidf.keys().collect();
         let placeholders = terms.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
-            "SELECT d.id, d.content, d.source, t.term, t.tf \
+            "SELECT DISTINCT d.id, d.content, d.source \
              FROM documents d JOIN terms t ON t.doc_id = d.id \
-             WHERE t.term IN ({placeholders}) \
-             GROUP BY d.id"
+             WHERE t.term IN ({placeholders})"
         );
-
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| AgentError::Storage(e.to_string()))?;
-
         let params: Vec<&dyn rusqlite::ToSql> = terms.iter().map(|t| t as &dyn rusqlite::ToSql).collect();
         let rows = stmt
             .query_map(params.as_slice(), |row| {
@@ -326,23 +335,74 @@ impl RetrievalStore {
             })
             .map_err(|e| AgentError::Storage(e.to_string()))?;
 
-        // 计算每个文档的 TF-IDF 向量并算余弦
         let mut candidates: Vec<(i64, String, String)> = vec![];
         for row in rows {
-            let (id, content, source) = row.map_err(|e| AgentError::Storage(e.to_string()))?;
-            candidates.push((id, content, source));
+            candidates.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        if candidates.is_empty() {
+            return Ok(vec![]);
         }
 
-        // 混合检索：TF-IDF 余弦（语义权重）+ Okapi BM25（稀有词与长度归一化）
-        // 两路各自排名，经 RRF（Reciprocal Rank Fusion, k=60）融合——
-        // 单一信号的盲区互补：余弦对长文档偏置敏感，BM25 对稀有词更锐。
+        // 混合检索：TF-IDF 余弦 + Okapi BM25 → RRF(k=60)
         const BM25_K1: f64 = 1.2;
         const BM25_B: f64 = 0.75;
         const RRF_K: f64 = 60.0;
         const COSINE_MIN: f64 = 0.01;
         let avgdl = *self.avgdl.lock().map_err(|e| AgentError::Storage(e.to_string()))?;
 
-        // 每个候选文档：原始词频（tf）→ 文档长度 dl / TF-IDF 向量 / BM25 分
+        // 预计算 query 词项的 BM25 (idf * qtf)，避免对每篇候选文档重复 ln()
+        let mut query_bm25_w: HashMap<&str, f64> = HashMap::with_capacity(query_vec.len());
+        for (term, qtf) in &query_vec {
+            let df_q = df.get(term).copied().unwrap_or(0.0);
+            let idf = (1.0 + (n_docs - df_q + 0.5) / (df_q + 0.5)).ln();
+            if idf > 0.0 {
+                query_bm25_w.insert(term.as_str(), idf * qtf);
+            }
+        }
+
+        struct DocAccum {
+            dl: f64,
+            doc_norm_sq: f64,
+            dot: f64,
+            /// 仅保存命中 query 词的 (bm25_idf_qtf, doc_tf)，流式算完 dl 后直接求 BM25。
+            bm25_hits: Vec<(f64, f64)>,
+        }
+        let mut accums: HashMap<i64, DocAccum> = HashMap::with_capacity(candidates.len());
+
+        // 2) 分批（每批 <= 500 避免超出 SQLITE_MAX_VARIABLE_NUMBER）一次拉取候选文档全部词项，消除 N+1 查询。
+        for chunk in candidates.chunks(500) {
+            let in_clause = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let batch_sql = format!("SELECT doc_id, term, tf FROM terms WHERE doc_id IN ({in_clause})");
+            let mut bstmt = conn
+                .prepare(&batch_sql)
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let id_params: Vec<&dyn rusqlite::ToSql> = chunk.iter().map(|(id, _, _)| id as &dyn rusqlite::ToSql).collect();
+            let term_rows = bstmt
+                .query_map(id_params.as_slice(), |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?))
+                })
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            for row in term_rows {
+                let Ok((doc_id, term, tf)) = row else { continue };
+                let acc = accums.entry(doc_id).or_insert_with(|| DocAccum {
+                    dl: 0.0,
+                    doc_norm_sq: 0.0,
+                    dot: 0.0,
+                    bm25_hits: Vec::new(),
+                });
+                acc.dl += tf;
+                let idf = (1.0 + n_docs / (1.0 + df.get(&term).copied().unwrap_or(0.0))).ln();
+                let doc_w = tf * idf;
+                acc.doc_norm_sq += doc_w * doc_w;
+                if let Some(&q_w) = query_tfidf.get(&term) {
+                    acc.dot += q_w * doc_w;
+                }
+                if let Some(&bw) = query_bm25_w.get(term.as_str()) {
+                    acc.bm25_hits.push((bw, tf));
+                }
+            }
+        }
+
         struct Candidate {
             doc_id: i64,
             source: String,
@@ -350,42 +410,24 @@ impl RetrievalStore {
             cosine: f64,
             bm25: f64,
         }
-        let mut scored_docs: Vec<Candidate> = Vec::new();
-        for (doc_id, content, source) in candidates.into_iter() {
-            let mut stmt2 = conn
-                .prepare("SELECT term, tf FROM terms WHERE doc_id = ?")
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
-            let raw_rows = stmt2
-                .query_map(params![doc_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
-                })
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
-            let raw: Vec<(String, f64)> = raw_rows.filter_map(|r| r.ok()).collect();
-            let dl: f64 = raw.iter().map(|(_, tf)| tf).sum();
-
-            // TF-IDF 向量（tf·idf）与余弦
-            let mut doc_tfidf = Vector::new();
-            for (term, tf) in &raw {
-                let idf = (1.0 + n_docs / (1.0 + df.get(term).copied().unwrap_or(0.0))).ln();
-                doc_tfidf.insert(term.clone(), tf * idf);
-            }
-            let cosine = cosine(&query_tfidf, &doc_tfidf);
-
-            // Okapi BM25：Σ idf(q)·tf·(k1+1) / (tf + k1·(1-b+b·dl/avgdl))
-            let norm = if avgdl > 0.0 { dl / avgdl } else { 1.0 };
-            let mut bm25 = 0.0;
-            for (term, tf) in &raw {
-                let Some(qtf) = query_vec.get(term) else { continue };
-                let df_q = df.get(term).copied().unwrap_or(0.0);
-                let idf = (1.0 + (n_docs - df_q + 0.5) / (df_q + 0.5)).ln();
-                if idf <= 0.0 {
-                    continue; // 停用词级常见词对 BM25 无贡献
-                }
-                bm25 += idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * norm)) * qtf;
-            }
-
-            if cosine > COSINE_MIN || bm25 > 0.0 {
-                scored_docs.push(Candidate { doc_id, source, content, cosine, bm25 });
+        let mut scored_docs: Vec<Candidate> = Vec::with_capacity(candidates.len());
+        for (doc_id, content, source) in candidates {
+            let Some(acc) = accums.remove(&doc_id) else { continue };
+            let norm_d = acc.doc_norm_sq.sqrt();
+            let cos = if acc.dot == 0.0 || norm_q == 0.0 || norm_d == 0.0 {
+                0.0
+            } else {
+                acc.dot / (norm_q * norm_d)
+            };
+            let norm = if avgdl > 0.0 { acc.dl / avgdl } else { 1.0 };
+            let denom_base = BM25_K1 * (1.0 - BM25_B + BM25_B * norm);
+            let bm25: f64 = acc
+                .bm25_hits
+                .iter()
+                .map(|&(bw, tf)| bw * (tf * (BM25_K1 + 1.0)) / (tf + denom_base))
+                .sum();
+            if cos > COSINE_MIN || bm25 > 0.0 {
+                scored_docs.push(Candidate { doc_id, source, content, cosine: cos, bm25 });
             }
         }
 

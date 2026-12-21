@@ -14,6 +14,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -29,6 +30,8 @@ pub struct SplitWriter {
     tx: Sender<Vec<u8>>,
     /// self-pipe 写端：唤醒 driver 的 poll，避免出站方向最坏等满一个轮询周期。
     wake: Arc<UnixStream>,
+    /// 合并连续唤醒信号，避免高频写入对 self-pipe 重复触发系统调用。
+    woken: Arc<AtomicBool>,
 }
 
 impl Write for SplitWriter {
@@ -39,8 +42,10 @@ impl Write for SplitWriter {
         self.tx
             .send(buf.to_vec())
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tls driver gone"))?;
-        let mut w = &*self.wake;
-        let _ = w.write(&[1u8]);
+        if !self.woken.swap(true, Ordering::AcqRel) {
+            let mut w = &*self.wake;
+            let _ = w.write(&[1u8]);
+        }
         Ok(buf.len())
     }
 
@@ -97,13 +102,30 @@ pub fn split(
     }
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
-    // 线程创建失败属于进程级不可用（OS 资源耗尽）；启动不了新线程时基座已无法服务。
-    thread::Builder::new()
+    let woken = Arc::new(AtomicBool::new(false));
+    let woken_driver = Arc::clone(&woken);
+    // 用共享槽托管 (conn, sock)：spawn 失败时可完整取回并恢复阻塞模式，避免 panic 拖垮基座。
+    let handoff = Arc::new(std::sync::Mutex::new(Some((conn, sock))));
+    let handoff_driver = Arc::clone(&handoff);
+    if let Err(e) = thread::Builder::new()
         .name("tls-split-driver".into())
-        .spawn(move || driver(conn, sock, out_rx, in_tx, wake_rx))
-        .expect("spawn tls-split-driver");
+        .spawn(move || {
+            let pair = handoff_driver.lock().ok().and_then(|mut g| g.take());
+            if let Some((conn, sock)) = pair {
+                driver(conn, sock, out_rx, in_tx, wake_rx, woken_driver);
+            }
+        })
+    {
+        let (conn, sock) = handoff
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .expect("handoff intact on spawn error");
+        let _ = sock.set_nonblocking(false);
+        return Err(Box::new((conn, sock, e)));
+    }
     Ok((
-        SplitWriter { tx: out_tx, wake: Arc::new(wake_tx) },
+        SplitWriter { tx: out_tx, wake: Arc::new(wake_tx), woken },
         SplitReader { rx: in_rx, buf: Vec::new(), pos: 0 },
     ))
 }
@@ -114,6 +136,7 @@ fn driver(
     out_rx: Receiver<Vec<u8>>,
     in_tx: Sender<Vec<u8>>,
     wake: UnixStream,
+    woken: Arc<AtomicBool>,
 ) {
     let mut plain = [0u8; READ_CHUNK];
     let mut wake_buf = [0u8; 64];
@@ -207,6 +230,7 @@ fn driver(
                     Err(_) => break,
                 }
             }
+            woken.store(false, Ordering::Release);
         }
 
         let sock_ready = fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0;

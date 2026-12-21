@@ -266,10 +266,10 @@ impl Runtime {
             );
         }
 
-        // Skills 渐进披露（可选，AGENT_KIT_SKILLS_DIR 指向 skills 目录）
-        let skills = SkillRegistry::scan(
-            std::env::var("AGENT_KIT_SKILLS_DIR").unwrap_or_else(|_| "skills".to_string())
-        )?;
+        // Skills 渐进披露（可选，AGENT_KIT_SKILLS_DIR 指向 skills 目录，默认 "skills"；只扫描一次）
+        let skills_dir = std::env::var("AGENT_KIT_SKILLS_DIR").unwrap_or_else(|_| "skills".to_string());
+        let skills = SkillRegistry::scan(skills_dir)?;
+        let skills_catalog = skills.catalog();
         if !skills.is_empty() {
             let skills = Arc::new(std::sync::Mutex::new(skills));
             tools.register(Arc::new(SkillLoadTool { registry: skills.clone() }))?;
@@ -368,14 +368,20 @@ impl Runtime {
         };
         // context 扩展:管线代理——fallback 用**清单选择的内置组装器**(不是写死的 budget),
         // required 时运行期传输失败按 fail-closed 上抛;内置按 builtin 名路由。
+        // layered 实例只构造一次并由 context 与 task_context 共享，保证熔断计数一致。
         let ext_context = manifest.resolve("context").extensions.first().cloned();
         let ext_context_connected = ext_context.as_ref().and_then(|e| connected(pipeline, &e.plugin, "context"));
-        let builtin_context: Arc<dyn ContextAssembler> = match builtin("context").as_str() {
-            "simple" => Arc::new(SimpleAssembler::default()),
-            "layered" => Arc::new(LayeredAssembler {
+        let layered_shared: Option<Arc<LayeredAssembler>> = if builtin("context") == "layered" {
+            Some(Arc::new(LayeredAssembler {
                 summarizer: Some(summarizer.clone()),
                 ..LayeredAssembler::default()
-            }),
+            }))
+        } else {
+            None
+        };
+        let builtin_context: Arc<dyn ContextAssembler> = match builtin("context").as_str() {
+            "simple" => Arc::new(SimpleAssembler::default()),
+            "layered" => layered_shared.clone().expect("layered initialized") as Arc<dyn ContextAssembler>,
             _ => Arc::new(BudgetAssembler),
         };
         let remote_context: Option<Arc<RemoteContextAssembler>> = ext_context_connected.map(|conn| {
@@ -430,13 +436,22 @@ impl Runtime {
         };
         let state = Arc::new(StateManager::with_sqlite(state_store, local_sqlite.clone()));
         if let Some(store) = local_sqlite.clone() {
-            // 事件持久化走**有界异步队列**：发布线程（运行热路径）不做磁盘 IO——
-            // 同步 fsync 曾在多运行并行下显著拖慢运行延迟。队列满（4096 条积压）
-            // 丢弃新事件并告警一次（回放/归因是尽力而为，进程终止丢尾部）。
-            let (event_tx, event_rx) = std::sync::mpsc::sync_channel::<(String, serde_json::Value)>(4096);
+            // 事件持久化走**有界异步队列 + 批量事务**：发布线程（运行热路径）不做磁盘 IO；
+            // 写线程每次最多排干 128 条事件打入单个 SQLite 事务（消除逐条事务开销与二次 JSON 序列化）。
+            // 队列满（4096 条积压）丢弃新事件并告警一次（回放/归因是尽力而为，进程终止丢尾部）。
+            let (event_tx, event_rx) = std::sync::mpsc::sync_channel::<(String, String)>(4096);
             std::thread::spawn(move || {
-                for (rid, v) in event_rx {
-                    let _ = store.save_event(&rid, &v);
+                let mut batch: Vec<(String, String)> = Vec::with_capacity(128);
+                while let Ok(first) = event_rx.recv() {
+                    batch.clear();
+                    batch.push(first);
+                    while batch.len() < 128 {
+                        match event_rx.try_recv() {
+                            Ok(item) => batch.push(item),
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = store.save_events_batch(&batch);
                     // run_index 不在这里维护：StateManager::save 在每次检查点时
                     // 同步 upsert（含 steps/status），是权威源。若由事件线程更新，
                     // 队列积压时旧的 run_started 会把已完成的 status 写回 running。
@@ -444,23 +459,27 @@ impl Runtime {
             });
             let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
             bus.subscribe(Box::new(move |e| {
-                if let Ok(v) = serde_json::to_value(e) {
-                    let rid = v.get("run_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if let Ok(json) = serde_json::to_string(e) {
+                    let rid = e.run_id().to_string();
                     // **try_send**：队列满时丢弃新事件而不是阻塞发布线程——
                     // 运行热路径绝不能被慢磁盘反压（回放/归因是尽力而为）。
-                    if event_tx.try_send((rid, v)).is_err()
+                    if event_tx.try_send((rid, json)).is_err()
                         && !dropped.swap(true, std::sync::atomic::Ordering::Relaxed)
                     {
                         crate::elog!("[registry] WARNING: 事件持久化队列满/写线程退出——后续事件不再落盘（回放尽力而为）");
                     }
                 }
             }));
-            crate::elog!("[registry] event persistence enabled (async bounded queue)");
+            crate::elog!("[registry] event persistence enabled (async bounded batched queue)");
         }
         // 审计日志（可选）：AGENT_KIT_AUDIT_LOG 指向 JSONL 文件时，把治理相关事件
         // （run/tool/suspend/resume/fail）追加落盘，按大小滚动——审批与工具调用可追溯。
         if let Some(audit) = crate::engine::audit::AuditLog::from_env() {
             bus.subscribe(Box::new(move |e| {
+                // 先按 Event 枚举分支过滤，避免高频 LlmDelta 等非审计事件触发无用的 JSON 序列化。
+                if !crate::engine::audit::AuditLog::is_audited_event(e) {
+                    return;
+                }
                 if let Ok(v) = serde_json::to_value(e) {
                     audit.record(&v);
                 }
@@ -541,17 +560,12 @@ impl Runtime {
             todos,
             metrics,
             memory_store,
-            task_context: match (&remote_context, builtin("context").as_str()) {
+            task_context: match (&remote_context, &layered_shared) {
                 (Some(rc), _) => Some(rc.clone() as Arc<dyn crate::contracts::TaskAwareAssembler>),
-                (None, "layered") => Some(Arc::new(LayeredAssembler {
-                    summarizer: Some(summarizer.clone()),
-                    ..LayeredAssembler::default()
-                }) as Arc<dyn crate::contracts::TaskAwareAssembler>),
+                (None, Some(layered)) => Some(layered.clone() as Arc<dyn crate::contracts::TaskAwareAssembler>),
                 _ => None,
             },
-            skills_catalog: crate::engine::skills::SkillRegistry::scan(
-                std::env::var("AGENT_KIT_SKILLS_DIR").unwrap_or_default()).ok()
-                .and_then(|r| r.catalog()),
+            skills_catalog,
             memory: memory_slot,
             planner: {
                 let ext_planner = manifest.resolve("planner").extensions.first().cloned();

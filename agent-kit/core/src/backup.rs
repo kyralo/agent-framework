@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AgentError, Result};
 
 pub const BACKUP_FORMAT_VERSION: u32 = 1;
-const DB_FILES: [&str; 2] = ["agent-kit.db", "retrieval.db"];
+const DB_FILES: [&str; 3] = ["agent-kit.db", "retrieval.db", "memory.db"];
 const MANIFEST: &str = "backup.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,24 +123,35 @@ pub fn restore(from_dir: &Path, state_dir: &Path, force: bool) -> Result<usize> 
         fs::create_dir_all(state_dir).map_err(io_err)?;
     }
 
-    // 先整体校验（大小 + SHA-256），再落盘——避免半套恢复。
+    // 先整体校验（大小 + 流式 SHA-256），再落盘——避免半套恢复与大库整读 OOM。
     for f in &manifest.files {
         let rel = safe_rel(&f.path)?;
         let src = from_dir.join(rel);
-        let bytes = fs::read(&src).map_err(|e| {
+        let (bytes_len, digest) = sha256_file(&src).map_err(|e| {
             AgentError::Storage(format!("cannot read backup file {}: {e}", src.display()))
         })?;
-        if bytes.len() as u64 != f.bytes {
+        if bytes_len != f.bytes {
             return Err(AgentError::Storage(format!(
                 "backup file '{}' size mismatch",
                 f.path
             )));
         }
-        if sha256_hex(&bytes) != f.sha256 {
+        if digest != f.sha256 {
             return Err(AgentError::Storage(format!(
                 "backup file '{}' checksum mismatch",
                 f.path
             )));
+        }
+    }
+    // 覆盖 SQLite 库前先清理残留的 -wal/-shm，防止 SQLite 重开时把旧 WAL 回放到新恢复的库导致损坏。
+    for name in DB_FILES {
+        if manifest.files.iter().any(|f| f.path == name) {
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = state_dir.join(format!("{name}{suffix}"));
+                if sidecar.exists() {
+                    let _ = fs::remove_file(&sidecar);
+                }
+            }
         }
     }
     for f in &manifest.files {
@@ -223,14 +234,14 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<BackupFile>) -> Result<(
         if !ft.is_file() || path.file_name().map(|n| n == MANIFEST).unwrap_or(false) {
             continue;
         }
-        let bytes = fs::read(&path).map_err(io_err)?;
+        let (bytes_len, sha256) = sha256_file(&path)?;
         let rel = path
             .strip_prefix(root)
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         out.push(BackupFile {
             path: rel.to_string_lossy().replace('\\', "/"),
-            bytes: bytes.len() as u64,
-            sha256: sha256_hex(&bytes),
+            bytes: bytes_len,
+            sha256,
         });
     }
     Ok(())
@@ -256,13 +267,27 @@ fn safe_rel(path: &str) -> Result<PathBuf> {
     Ok(p.to_path_buf())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+fn sha256_file(path: &Path) -> Result<(u64, String)> {
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+    let mut file = fs::File::open(path).map_err(io_err)?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(io_err)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+        total += n as u64;
+    }
+    let digest = ctx.finish();
     let mut out = String::with_capacity(digest.as_ref().len() * 2);
     for b in digest.as_ref() {
-        out.push_str(&format!("{b:02x}"));
+        let _ = write!(out, "{b:02x}");
     }
-    out
+    Ok((total, out))
 }
 
 fn now_ms() -> u64 {
@@ -388,6 +413,35 @@ mod tests {
         let dst = temp("dst2");
         let err = restore(&out, &dst, true).unwrap_err().to_string();
         assert!(err.contains("checksum mismatch"), "{err}");
+        fs::remove_dir_all(&src).ok();
+        fs::remove_dir_all(&dst).ok();
+        fs::remove_dir_all(&out).ok();
+    }
+
+    #[test]
+    fn backup_includes_memory_db_and_restore_cleans_stale_wal() {
+        let src = temp("src3");
+        let dst = temp("dst3");
+        let out = temp("out3");
+        fs::remove_dir_all(&out).unwrap();
+
+        let db = crate::defaults::SqliteStateStore::new(src.join("agent-kit.db")).unwrap();
+        db.save_run(&state("r-clean")).unwrap();
+        let mem = crate::engine::memory::HybridMemoryStore::new(src.join("memory.db")).unwrap();
+        mem.store(&crate::engine::memory::MemoryRecord::simple("k", "v")).unwrap();
+
+        let manifest = backup(&src, &out).unwrap();
+        assert!(manifest.files.iter().any(|f| f.path == "memory.db"), "memory.db 应纳入备份");
+
+        // 在目标目录放置过期 WAL/SHM 残骸，确认 restore --force 覆盖前将其清理
+        fs::write(dst.join("agent-kit.db-wal"), b"stale wal junk").unwrap();
+        fs::write(dst.join("agent-kit.db-shm"), b"stale shm junk").unwrap();
+        restore(&out, &dst, true).unwrap();
+        assert!(!dst.join("agent-kit.db-wal").exists(), "恢复后不应残留旧 WAL");
+        assert!(!dst.join("agent-kit.db-shm").exists(), "恢复后不应残留旧 SHM");
+        let restored_mem = crate::engine::memory::HybridMemoryStore::new(dst.join("memory.db")).unwrap();
+        assert!(restored_mem.get_simple("k").unwrap().is_some());
+
         fs::remove_dir_all(&src).ok();
         fs::remove_dir_all(&dst).ok();
         fs::remove_dir_all(&out).ok();

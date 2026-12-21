@@ -79,6 +79,8 @@ impl StateStore for InMemoryStateStore {
 /// 目录来自 `AGENT_KIT_STATE_DIR`，缺省 `./.agent-kit-state`。
 pub struct FileStateStore {
     dir: PathBuf,
+    /// 串行化 runs.jsonl / messages.jsonl 追加与偏移记录，避免并发 save_run 偏移错位。
+    write_lock: Mutex<()>,
     /// 每个 run 已写入的消息数（增量游标）。重启后由 load 阶段重建，这里只在进程内加速。
     saved_messages: Mutex<BTreeMap<String, usize>>,
     /// 偏移索引（热路径）：run -> 最新状态行偏移；run -> 各消息行偏移。
@@ -93,6 +95,7 @@ impl FileStateStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         FileStateStore {
             dir: dir.into(),
+            write_lock: Mutex::new(()),
             saved_messages: Mutex::new(BTreeMap::new()),
             state_offsets: Mutex::new(BTreeMap::new()),
             message_offsets: Mutex::new(BTreeMap::new()),
@@ -135,6 +138,26 @@ impl FileStateStore {
         out
     }
 
+    /// 从单个打开的 BufReader 按指定偏移列表逐行 seek 直读（O(M) 而非每条读到 EOF 的 O(M·L)）。
+    fn read_lines_at(path: &PathBuf, offsets: &[u64]) -> Vec<String> {
+        use std::io::{BufRead, BufReader, Seek, SeekFrom};
+        let Ok(file) = std::fs::File::open(path) else { return vec![] };
+        let mut reader = BufReader::new(file);
+        let mut out = Vec::with_capacity(offsets.len());
+        let mut buf = String::new();
+        for &off in offsets {
+            if reader.seek(SeekFrom::Start(off)).is_err() {
+                continue;
+            }
+            buf.clear();
+            match reader.read_line(&mut buf) {
+                Ok(0) | Err(_) => continue,
+                Ok(_) => out.push(buf.trim_end_matches(['\r', '\n']).to_string()),
+            }
+        }
+        out
+    }
+
     /// 从 `AGENT_KIT_STATE_DIR` 读目录，缺省 `./.agent-kit-state`。
     pub fn from_env() -> Self {
         let dir = std::env::var("AGENT_KIT_STATE_DIR").unwrap_or_else(|_| ".agent-kit-state".to_string());
@@ -166,13 +189,35 @@ impl FileStateStore {
     }
 }
 
-/// 状态行的线上形状：除消息外的全部字段 + 消息引用（`run_id#下标` 列表）。
-#[derive(serde::Serialize, serde::Deserialize)]
-struct StateLine {
-    run_id: String,
+/// 状态行的零消息克隆序列化视图（避免 `..state.clone()` 先深拷贝全部 messages 再丢弃）。
+#[derive(serde::Serialize)]
+struct StateLineRef<'a> {
+    run_id: &'a str,
     message_refs: Vec<String>,
-    #[serde(flatten)]
-    rest: RunState,
+    parent_run_id: &'a Option<String>,
+    session_id: &'a str,
+    profile: &'a str,
+    depth: u32,
+    input: &'a str,
+    messages: &'static [Message],
+    notes: &'a [String],
+    steps: u32,
+    cursor: &'a crate::contracts::Cursor,
+    status: crate::contracts::RunStatus,
+    pending_calls: &'a [crate::contracts::ToolCall],
+    answer: &'a Option<String>,
+    suspended: &'a Option<crate::contracts::Suspension>,
+    approved_call: &'a Option<String>,
+    roles: &'a [String],
+    todos: &'a [crate::contracts::TodoItem],
+    revisions: u32,
+    output_retries: u32,
+    used_tokens: u64,
+    used_cost_micros: u64,
+    started_at_ms: u64,
+    continue_session: bool,
+    state_version: u32,
+    failure: &'a Option<String>,
 }
 
 fn message_id(run_id: &str, index: usize) -> String {
@@ -183,9 +228,43 @@ impl StateStore for FileStateStore {
     fn supports_sessions(&self) -> bool { true }
 
     fn save_run(&self, state: &RunState) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
         fs::create_dir_all(&self.dir).map_err(|e| AgentError::Storage(format!("cannot create {}: {e}", self.dir.display())))?;
 
-        // 1) 只追加新增的消息（每条只写一次；同 run 同下标不重写），并记录行偏移进索引。
+        // 状态行序列化放到写锁之外（零消息深拷贝）。
+        let refs: Vec<String> = (0..state.messages.len()).map(|i| message_id(&state.run_id, i)).collect();
+        let state_line = serde_json::to_string(&StateLineRef {
+            run_id: &state.run_id,
+            message_refs: refs,
+            parent_run_id: &state.parent_run_id,
+            session_id: &state.session_id,
+            profile: &state.profile,
+            depth: state.depth,
+            input: &state.input,
+            messages: &[],
+            notes: &state.notes,
+            steps: state.steps,
+            cursor: &state.cursor,
+            status: state.status,
+            pending_calls: &state.pending_calls,
+            answer: &state.answer,
+            suspended: &state.suspended,
+            approved_call: &state.approved_call,
+            roles: &state.roles,
+            todos: &state.todos,
+            revisions: state.revisions,
+            output_retries: state.output_retries,
+            used_tokens: state.used_tokens,
+            used_cost_micros: state.used_cost_micros,
+            started_at_ms: state.started_at_ms,
+            continue_session: state.continue_session,
+            state_version: state.state_version,
+            failure: &state.failure,
+        })?;
+
+        let _wguard = self.write_lock.lock().map_err(|_| poisoned())?;
+
+        // 1) 只追加新增的消息（每条只写一次；同 run 同下标不重写），并记录精确行偏移进索引。
         let mut cursor = self.saved_messages.lock().map_err(|_| poisoned())?;
         let already = *cursor.get(&state.run_id).unwrap_or(&0);
         if state.messages.len() > already {
@@ -196,32 +275,28 @@ impl StateStore for FileStateStore {
                 .append(true)
                 .open(self.messages_path())
                 .map_err(|e| AgentError::Storage(format!("cannot open {}: {e}", self.messages_path().display())))?;
+            let mut off = file.seek(SeekFrom::End(0)).unwrap_or_else(|_| Self::file_len(&self.messages_path()));
+            let mut batch = String::new();
             for (i, msg) in state.messages[already..].iter().enumerate() {
-                let off = Self::file_len(&self.messages_path());
                 let line = serde_json::to_string(&(i + already, &state.run_id, msg))?;
-                writeln!(file, "{line}")?;
                 entry.push(off);
+                off += line.len() as u64 + 1;
+                batch.push_str(&line);
+                batch.push('\n');
             }
+            file.write_all(batch.as_bytes())?;
             cursor.insert(state.run_id.clone(), state.messages.len());
         }
+        drop(cursor);
 
         // 2) 追加一条轻量状态行（引用消息而非内联）。
-        let refs: Vec<String> = (0..state.messages.len()).map(|i| message_id(&state.run_id, i)).collect();
-        let line = serde_json::to_string(&StateLine {
-            run_id: state.run_id.clone(),
-            message_refs: refs,
-            rest: RunState {
-                messages: vec![],
-                ..state.clone()
-            },
-        })?;
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.runs_path())
             .map_err(|e| AgentError::Storage(format!("cannot open {}: {e}", self.runs_path().display())))?;
-        let state_off = Self::file_len(&self.runs_path());
-        writeln!(file, "{line}")?;
+        let state_off = file.seek(SeekFrom::End(0)).unwrap_or_else(|_| Self::file_len(&self.runs_path()));
+        writeln!(file, "{state_line}")?;
         self.state_offsets.lock().map_err(|_| poisoned())?.insert(state.run_id.clone(), state_off);
         Ok(())
     }
@@ -243,63 +318,56 @@ impl StateStore for FileStateStore {
                     .rfind(|v| v.get("run_id").and_then(Value::as_str) == Some(run_id))
             }
             None => {
-                // 冷路径：全扫一遍状态日志，顺便为所有 run 重建偏移索引。
-                let Ok(text) = fs::read_to_string(self.runs_path()) else { return Ok(None) };
+                // 冷路径：用 BufReader 单次遍历状态日志并精确记录字节偏移，每行只解析 1 次 JSON。
+                let lines = Self::lines_from(&self.runs_path(), 0);
+                if lines.is_empty() && !self.runs_path().exists() {
+                    return Ok(None);
+                }
+                let count = lines.len();
                 let mut offsets = self.state_offsets.lock().map_err(|_| poisoned())?;
                 offsets.clear();
                 let mut last = None;
-                let mut pos = 0u64;
-                for l in text.lines() {
-                    let off = pos;
-                    pos += l.len() as u64 + 1;
-                    if serde_json::from_str::<serde_json::Value>(l).is_ok() {
-                        if let Some(id) = l.split(char::from(0x22)).nth(3) {
-                            offsets.insert(id.to_string(), off);
+                for (l, off) in lines {
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(&l) else { continue };
+                    if let Some(id) = v.get("run_id").and_then(Value::as_str) {
+                        offsets.insert(id.to_string(), off);
+                        if id == run_id {
+                            last = Some(v);
                         }
                     }
-                    if serde_json::from_str::<serde_json::Value>(l).ok()
-                        .and_then(|v| v.get("run_id").and_then(Value::as_str).map(String::from))
-                        .as_deref() == Some(run_id)
-                    {
-                        last = serde_json::from_str::<serde_json::Value>(l).ok();
-                    }
                 }
-                scan(text.lines().count());
+                scan(count);
                 last
             }
         };
         let Some(last) = last else { return Ok(None) };
 
-        // 消息：索引命中则逐行 seek；否则全扫消息日志重建索引与增量游标。
+        // 消息：索引命中则单文件句柄逐偏移读单行（O(M)）；否则全扫消息日志重建索引与增量游标。
         let indexed_msgs = self.message_offsets.lock().map_err(|_| poisoned())?.get(run_id).cloned();
         let mut messages: BTreeMap<usize, Message> = BTreeMap::new();
         match indexed_msgs {
             Some(offsets) => {
-                let mut lines = 0;
-                for off in offsets {
-                    if let Some((l, _)) = Self::lines_from(&self.messages_path(), off).into_iter().next() {
-                        lines += 1;
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&l) {
-                            let idx = v.get(0).and_then(Value::as_u64).unwrap_or(0) as usize;
-                            if let Ok(msg) = serde_json::from_value::<Message>(v.get(2).cloned().unwrap_or(Value::Null)) {
-                                messages.insert(idx, msg);
-                            }
+                let lines = Self::read_lines_at(&self.messages_path(), &offsets);
+                scan(lines.len());
+                for l in lines {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&l) {
+                        let idx = v.get(0).and_then(Value::as_u64).unwrap_or(0) as usize;
+                        if let Ok(msg) = serde_json::from_value::<Message>(v.get(2).cloned().unwrap_or(Value::Null)) {
+                            messages.insert(idx, msg);
                         }
                     }
                 }
-                scan(lines);
             }
             None => {
                 let mut saved_upto = 0usize;
-                if let Ok(log) = fs::read_to_string(self.messages_path()) {
+                let lines = Self::lines_from(&self.messages_path(), 0);
+                if !lines.is_empty() {
+                    let count = lines.len();
                     let mut index = self.message_offsets.lock().map_err(|_| poisoned())?;
                     let entry = index.entry(run_id.to_string()).or_default();
                     entry.clear();
-                    let mut pos = 0u64;
-                    for l in log.lines() {
-                        let off = pos;
-                        pos += l.len() as u64 + 1;
-                        let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
+                    for (l, off) in lines {
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(&l) else { continue };
                         if v.get(1).and_then(Value::as_str) != Some(run_id) {
                             continue;
                         }
@@ -310,7 +378,7 @@ impl StateStore for FileStateStore {
                             saved_upto = saved_upto.max(idx + 1);
                         }
                     }
-                    scan(log.lines().count());
+                    scan(count);
                 }
                 self.saved_messages
                     .lock()
@@ -363,11 +431,18 @@ impl StateStore for FileStateStore {
         snap.version = previous.map(|p| p.version).unwrap_or(0) + 1;
         snap.updated_at_ms = now_ms();
         let text = serde_json::to_string(&snap)?;
-        // 临时文件 + rename：并发读不会读到半截 JSON。
-        let tmp = path.with_extension("json.tmp");
+        // 唯一临时文件 + rename：并发保存同一会话不会撞上同一个 .tmp 文件，并发读不会读到半截 JSON。
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = path.with_extension(format!(
+            "json.tmp-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         fs::write(&tmp, text).map_err(|e| AgentError::Storage(format!("cannot write {}: {e}", tmp.display())))?;
-        fs::rename(&tmp, &path)
-            .map_err(|e| AgentError::Storage(format!("cannot rename {}: {e}", path.display())))?;
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(AgentError::Storage(format!("cannot rename {}: {e}", path.display())));
+        }
         Ok(())
     }
 }

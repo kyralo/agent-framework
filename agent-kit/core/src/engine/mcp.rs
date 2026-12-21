@@ -300,6 +300,10 @@ impl Tool for McpTool {
         self.spec.clone()
     }
 
+    fn manages_timeout(&self) -> bool {
+        true
+    }
+
     fn invoke(&self, _ctx: &CallCtx, args: &Value) -> Result<ToolResult> {
         let result = self.conn.call_tool(&self.spec.name, args, self.spec.timeout_ms)?;
         // MCP 返回 { content: [{type:"text", text:"..."}], isError: bool }

@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 
 from agentkit import AgentKit, PluginRuntime
 from agentkit.models import LlmResponse, Message, Role
@@ -65,39 +66,73 @@ class PgStateStore(StateStore):
             import psycopg2  # 可选依赖：pip install psycopg2-binary
         except ImportError as e:  # pragma: no cover
             raise SystemExit("缺少驱动：pip install psycopg2-binary") from e
+        self._psycopg2 = psycopg2
         self._dsn = dsn
-        self._conn = psycopg2.connect(dsn)
-        self._conn.autocommit = True
+        self._lock = threading.Lock()
+        self._conn = None
+        self._connect_locked()
         with self._conn.cursor() as cur:
             cur.execute(SCHEMA)
 
+    def _connect_locked(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+        self._conn = self._psycopg2.connect(self._dsn)
+        self._conn.autocommit = True
+
+    def _exec(self, fn):
+        """在互斥锁内执行数据库操作，连接断开时自动重连并重试一次（保证 PluginRuntime 多线程安全）。"""
+        with self._lock:
+            for attempt in range(2):
+                if self._conn is None or getattr(self._conn, "closed", 0):
+                    self._connect_locked()
+                try:
+                    return fn(self._conn)
+                except (self._psycopg2.OperationalError, self._psycopg2.InterfaceError):
+                    if attempt == 1:
+                        raise
+                    self._connect_locked()
+
     def save_run(self, state: dict) -> None:
-        with self._conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO agentkit_runs (run_id, state) VALUES (%s, %s) "
-                "ON CONFLICT (run_id) DO UPDATE SET state = EXCLUDED.state, updated_at = now()",
-                (state["run_id"], json.dumps(state)),
-            )
+        payload = json.dumps(state)
+        def _run(conn):
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO agentkit_runs (run_id, state) VALUES (%s, %s) "
+                    "ON CONFLICT (run_id) DO UPDATE SET state = EXCLUDED.state, updated_at = now()",
+                    (state["run_id"], payload),
+                )
+        self._exec(_run)
 
     def load_run(self, run_id: str) -> dict | None:
-        with self._conn.cursor() as cur:
-            cur.execute("SELECT state FROM agentkit_runs WHERE run_id = %s", (run_id,))
-            row = cur.fetchone()
-        return _load_jsonb(row[0]) if row else None
+        def _run(conn):
+            with conn.cursor() as cur:
+                cur.execute("SELECT state FROM agentkit_runs WHERE run_id = %s", (run_id,))
+                row = cur.fetchone()
+            return _load_jsonb(row[0]) if row else None
+        return self._exec(_run)
 
     def save_scratch(self, session_id: str, scratch: dict) -> None:
-        with self._conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO agentkit_scratch (session_id, scratch) VALUES (%s, %s) "
-                "ON CONFLICT (session_id) DO UPDATE SET scratch = EXCLUDED.scratch, updated_at = now()",
-                (session_id, json.dumps(scratch)),
-            )
+        payload = json.dumps(scratch)
+        def _run(conn):
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO agentkit_scratch (session_id, scratch) VALUES (%s, %s) "
+                    "ON CONFLICT (session_id) DO UPDATE SET scratch = EXCLUDED.scratch, updated_at = now()",
+                    (session_id, payload),
+                )
+        self._exec(_run)
 
     def load_scratch(self, session_id: str) -> dict | None:
-        with self._conn.cursor() as cur:
-            cur.execute("SELECT scratch FROM agentkit_scratch WHERE session_id = %s", (session_id,))
-            row = cur.fetchone()
-        return _load_jsonb(row[0]) if row else None
+        def _run(conn):
+            with conn.cursor() as cur:
+                cur.execute("SELECT scratch FROM agentkit_scratch WHERE session_id = %s", (session_id,))
+                row = cur.fetchone()
+            return _load_jsonb(row[0]) if row else None
+        return self._exec(_run)
 
 
 class EchoLlm(LlmProvider):

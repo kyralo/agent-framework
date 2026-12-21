@@ -67,32 +67,108 @@ export function pongEnvelope(id: string): Envelope {
 }
 
 export function encodeFrame(env: Envelope): Buffer {
-  const body = Buffer.from(JSON.stringify(env), "utf-8");
-  if (body.length > MAX_FRAME) {
-    throw new Error(`frame too large: ${body.length} bytes`);
+  const json = JSON.stringify(env);
+  const bodyLen = Buffer.byteLength(json, "utf-8");
+  if (bodyLen > MAX_FRAME) {
+    throw new Error(`frame too large: ${bodyLen} bytes`);
   }
-  const head = Buffer.alloc(4);
-  head.writeUInt32BE(body.length, 0);
-  return Buffer.concat([head, body]);
+  const frame = Buffer.allocUnsafe(4 + bodyLen);
+  frame.writeUInt32BE(bodyLen, 0);
+  frame.write(json, 4, bodyLen, "utf-8");
+  return frame;
 }
 
-/** 从 TCP 流的 chunk 里切出完整帧；不足一帧的部分留到下一个 chunk。 */
+/** 从 TCP 流的 chunk 里切出完整帧（O(N) 分块队列，避免大帧跨包时 Buffer.concat 的 O(N²) 拷贝）。 */
 export class FrameReader {
-  private buf: Buffer = Buffer.alloc(0);
+  private chunks: Buffer[] = [];
+  private offset = 0;
+  private totalBytes = 0;
+
+  private peekUInt32BE(): number {
+    const first = this.chunks[0];
+    if (first.length - this.offset >= 4) {
+      return first.readUInt32BE(this.offset);
+    }
+    const tmp = Buffer.allocUnsafe(4);
+    let copied = 0;
+    let idx = 0;
+    let off = this.offset;
+    while (copied < 4) {
+      const c = this.chunks[idx];
+      const avail = Math.min(4 - copied, c.length - off);
+      c.copy(tmp, copied, off, off + avail);
+      copied += avail;
+      idx += 1;
+      off = 0;
+    }
+    return tmp.readUInt32BE(0);
+  }
+
+  private skipBytes(n: number): void {
+    let rem = n;
+    this.totalBytes -= n;
+    while (rem > 0) {
+      const first = this.chunks[0];
+      const avail = first.length - this.offset;
+      if (avail > rem) {
+        this.offset += rem;
+        return;
+      }
+      rem -= avail;
+      this.chunks.shift();
+      this.offset = 0;
+    }
+  }
+
+  private takeBytes(n: number): Buffer {
+    if (n === 0) {
+      return Buffer.alloc(0);
+    }
+    const first = this.chunks[0];
+    const avail = first.length - this.offset;
+    if (avail >= n) {
+      const slice = first.subarray(this.offset, this.offset + n);
+      this.offset += n;
+      this.totalBytes -= n;
+      if (this.offset === first.length) {
+        this.chunks.shift();
+        this.offset = 0;
+      }
+      return slice;
+    }
+    const out = Buffer.allocUnsafe(n);
+    let copied = 0;
+    this.totalBytes -= n;
+    while (copied < n) {
+      const head = this.chunks[0];
+      const take = Math.min(n - copied, head.length - this.offset);
+      head.copy(out, copied, this.offset, this.offset + take);
+      copied += take;
+      this.offset += take;
+      if (this.offset === head.length) {
+        this.chunks.shift();
+        this.offset = 0;
+      }
+    }
+    return out;
+  }
 
   push(chunk: Buffer): Envelope[] {
-    this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk]);
+    if (chunk.length > 0) {
+      this.chunks.push(chunk);
+      this.totalBytes += chunk.length;
+    }
     const out: Envelope[] = [];
-    while (this.buf.length >= 4) {
-      const n = this.buf.readUInt32BE(0);
+    while (this.totalBytes >= 4) {
+      const n = this.peekUInt32BE();
       if (n > MAX_FRAME) {
         throw new Error(`bad frame length: ${n}`);
       }
-      if (this.buf.length < 4 + n) {
+      if (this.totalBytes < 4 + n) {
         break;
       }
-      const body = this.buf.subarray(4, 4 + n);
-      this.buf = this.buf.subarray(4 + n);
+      this.skipBytes(4);
+      const body = this.takeBytes(n);
       out.push(JSON.parse(body.toString("utf-8")) as Envelope);
     }
     return out;

@@ -10,7 +10,7 @@
 //! 原语义立即退出基座（向后兼容）。
 
 use std::collections::{HashMap, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -417,11 +417,21 @@ impl ControlHub {
     }
 }
 
-/// 请求 payload 的稳定哈希：同一进程内用于识别"同一请求 id 的相同重放"。
+/// 请求 payload 的稳定哈希（零堆分配流式哈希）：同一进程内用于识别"同一请求 id 的相同重放"。
 pub fn payload_hash(payload: &Value) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    serde_json::to_vec(payload).unwrap_or_default().hash(&mut h);
-    h.finish()
+    struct HashWriter(std::collections::hash_map::DefaultHasher);
+    impl Write for HashWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut w = HashWriter(std::collections::hash_map::DefaultHasher::new());
+    let _ = serde_json::to_writer(&mut w, payload);
+    w.0.finish()
 }
 
 /// 读取宽限期环境变量：`AGENT_KIT_CONTROL_GRACE_MS`（缺省 30s；0 = 关闭恢复窗口）。

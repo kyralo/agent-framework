@@ -6,6 +6,8 @@ import com.agentkit.sdk.protocol.Json;
 import com.agentkit.sdk.protocol.Kind;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -44,6 +46,7 @@ public final class ControlClient implements AutoCloseable {
     private volatile boolean resumable;
 
     private final Object connLock = new Object();
+    private volatile javax.net.ssl.SSLSocketFactory cachedSslFactory;
     private final AtomicLong seq = new AtomicLong(1);
     private final ConcurrentHashMap<String, CompletableFuture<Envelope>> pending = new ConcurrentHashMap<>();
 
@@ -68,33 +71,40 @@ public final class ControlClient implements AutoCloseable {
         return c;
     }
 
-    private Socket createSocket() throws IOException {
-        Socket s;
-        if (tls) {
-            javax.net.ssl.SSLSocketFactory factory;
-            if (tlsInsecure) {
-                try {
-                    javax.net.ssl.TrustManager trustAll = new javax.net.ssl.X509TrustManager() {
-                        @Override public void checkClientTrusted(java.security.cert.X509Certificate[] c, String a) { }
-                        @Override public void checkServerTrusted(java.security.cert.X509Certificate[] c, String a) { }
-                        @Override public java.security.cert.X509Certificate[] getAcceptedIssuers() { return new java.security.cert.X509Certificate[0]; }
-                    };
-                    javax.net.ssl.SSLContext ctx = javax.net.ssl.SSLContext.getInstance("TLS");
-                    ctx.init(null, new javax.net.ssl.TrustManager[] { trustAll }, new java.security.SecureRandom());
-                    factory = ctx.getSocketFactory();
-                } catch (java.security.GeneralSecurityException e) {
-                    throw new IOException("cannot build trust-all TLS context: " + e.getMessage());
-                }
-            } else {
-                factory = (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault();
+    private javax.net.ssl.SSLSocketFactory sslSocketFactory() throws IOException {
+        javax.net.ssl.SSLSocketFactory f = cachedSslFactory;
+        if (f != null) return f;
+        if (tlsInsecure) {
+            try {
+                javax.net.ssl.TrustManager trustAll = new javax.net.ssl.X509TrustManager() {
+                    @Override public void checkClientTrusted(java.security.cert.X509Certificate[] c, String a) { }
+                    @Override public void checkServerTrusted(java.security.cert.X509Certificate[] c, String a) { }
+                    @Override public java.security.cert.X509Certificate[] getAcceptedIssuers() { return new java.security.cert.X509Certificate[0]; }
+                };
+                javax.net.ssl.SSLContext ctx = javax.net.ssl.SSLContext.getInstance("TLS");
+                ctx.init(null, new javax.net.ssl.TrustManager[] { trustAll }, new java.security.SecureRandom());
+                f = ctx.getSocketFactory();
+            } catch (java.security.GeneralSecurityException e) {
+                throw new IOException("cannot build trust-all TLS context: " + e.getMessage());
             }
-            s = factory.createSocket(host, port);
         } else {
-            s = new Socket();
-            s.connect(new InetSocketAddress(host, port), 3000);
+            f = (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault();
         }
-        s.setTcpNoDelay(true);
-        return s;
+        cachedSslFactory = f;
+        return f;
+    }
+
+    private Socket createSocket() throws IOException {
+        // 先以 3000ms 超时建立底层 TCP 连接再包裹 TLS，保证 TLS 重连也有连接超时并复用 SSLSocketFactory。
+        Socket raw = new Socket();
+        raw.connect(new InetSocketAddress(host, port), 3000);
+        raw.setTcpNoDelay(true);
+        if (tls) {
+            Socket tlsSock = sslSocketFactory().createSocket(raw, host, port, true);
+            tlsSock.setTcpNoDelay(true);
+            return tlsSock;
+        }
+        return raw;
     }
 
     /** 建立一条新连接并完成 control 握手。调用方持有 connLock。 */
@@ -104,8 +114,8 @@ public final class ControlClient implements AutoCloseable {
             try {
                 // 握手短超时：重连到“还在 listen 但已无人 accept”的端口时不能永久阻塞。
                 s.setSoTimeout(5000);
-                InputStream sin = s.getInputStream();
-                OutputStream sout = s.getOutputStream();
+                InputStream sin = new BufferedInputStream(s.getInputStream(), 64 * 1024);
+                OutputStream sout = new BufferedOutputStream(s.getOutputStream(), 64 * 1024);
                 ObjectNode hello = Json.MAPPER.createObjectNode();
                 hello.put("protocol", Envelope.VERSION);
                 hello.put("role", "control");

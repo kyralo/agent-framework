@@ -87,11 +87,31 @@ pub fn accepted_tokens() -> Option<Vec<String>> {
         .map(|t| vec![t])
 }
 
-/// 令牌校验：accepted 为 None 表示不启用认证。
+/// 常量时间字节比较（借助 HMAC-SHA256 + `ring::hmac::verify` 消除长度与逐字节时序泄漏）。
+fn constant_time_eq(expected: &[u8], presented: &[u8]) -> bool {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"agent-kit-token-verify");
+    let tag = ring::hmac::sign(&key, expected);
+    ring::hmac::verify(&key, presented, tag.as_ref()).is_ok()
+}
+
+/// 令牌校验（常量时间比较，避免时序侧信道）：accepted 为 None 表示不启用认证。
 pub fn token_ok(accepted: &Option<Vec<String>>, presented: Option<&str>) -> bool {
     match accepted {
         None => true,
-        Some(list) => presented.is_some_and(|p| list.iter().any(|t| t == p)),
+        Some(list) => match presented {
+            None => false,
+            Some(p) => {
+                let pb = p.as_bytes();
+                // 遍历全部候选令牌，避免短路泄漏命中的索引位置。
+                let mut matched = false;
+                for t in list {
+                    if constant_time_eq(t.as_bytes(), pb) {
+                        matched = true;
+                    }
+                }
+                matched
+            }
+        },
     }
 }
 
@@ -210,5 +230,16 @@ mod tests {
 
         std::env::remove_var("AGENT_KIT_TLS_CERT");
         std::env::remove_var("AGENT_KIT_TLS_KEY");
+    }
+
+    #[test]
+    fn token_ok_constant_time_accepts_any_configured_token() {
+        assert!(token_ok(&None, None));
+        let tokens = Some(vec!["alpha-secret".to_string(), "beta-secret".to_string()]);
+        assert!(token_ok(&tokens, Some("alpha-secret")));
+        assert!(token_ok(&tokens, Some("beta-secret")));
+        assert!(!token_ok(&tokens, Some("alpha-secre")));
+        assert!(!token_ok(&tokens, Some("wrong")));
+        assert!(!token_ok(&tokens, None));
     }
 }

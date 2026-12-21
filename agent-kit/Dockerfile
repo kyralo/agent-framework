@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /build
 # core/ 内含 Cargo.toml/Cargo.lock——整体拷入（.dockerignore 排除 target 等）
 COPY core/ ./
-RUN cargo build --release
+RUN cargo build --release --locked
 
 # ---- 阶段 2：运行时 ----
 FROM debian:bookworm-slim
@@ -29,8 +29,8 @@ RUN useradd -m -u 1000 agentkit
 USER agentkit
 
 WORKDIR /app
-COPY --from=builder /build/target/release/agent-kit /usr/local/bin/
-COPY --from=builder /build/target/release/agent-kit /app/agent-kit
+COPY --from=builder /build/target/release/agent-kit /usr/local/bin/agent-kit
+RUN ln -s /usr/local/bin/agent-kit /app/agent-kit
 
 # 默认清单（可被 volume 覆盖）
 COPY manifest.minimal.json /app/manifest.json

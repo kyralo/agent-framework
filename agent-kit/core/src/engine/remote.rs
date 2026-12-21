@@ -76,7 +76,11 @@ impl HistoryCache {
     }
 
     fn touch(&mut self, run_id: &str) -> &mut HistoryLine {
-        if !self.lines.contains_key(run_id) {
+        // 真实 LRU：命中时将 run_id 移到队尾，避免活跃运行被 FIFO 误逐出。
+        if let Some(pos) = self.order.iter().position(|id| id == run_id) {
+            let id = self.order.remove(pos);
+            self.order.push(id);
+        } else {
             self.order.push(run_id.to_string());
             while self.order.len() > 8 {
                 let evict = self.order.remove(0);
@@ -129,9 +133,19 @@ fn history_remember_full(cache: &mut HistoryCache, run_id: &str, messages: &[Mes
     line.id(&namespace)
 }
 
-fn history_remember_suffix(cache: &mut HistoryCache, run_id: &str, messages: &[Message]) {
+fn history_remember_suffix(cache: &mut HistoryCache, run_id: &str, messages: &[Message], count: usize) {
     let line = cache.touch(run_id);
-    line.snapshot = messages.to_vec();
+    // 头部 system 消息可能被 hook 改写，同步更新第 0 条并仅追加新增后缀（避免每步克隆整段历史）。
+    if let (Some(dst), Some(src)) = (line.snapshot.first_mut(), messages.first()) {
+        if dst != src {
+            *dst = src.clone();
+        }
+    }
+    if line.snapshot.len() == count && messages.len() >= count {
+        line.snapshot.extend_from_slice(&messages[count..]);
+    } else {
+        line.snapshot = messages.to_vec();
+    }
 }
 
 /// 插件缓存未命中（可能被逐出）：内核全量重发一次并开新基准线。
@@ -173,39 +187,48 @@ impl RemoteLlm {
         "llm:h0".to_string()
     }
 
-    fn remember_suffix(&self, run_id: &str, req: &LlmRequest) {
+    fn remember_suffix(&self, run_id: &str, req: &LlmRequest, count: usize) {
         if let Ok(mut cache) = self.history.lock() {
-            history_remember_suffix(&mut cache, run_id, &req.messages);
+            history_remember_suffix(&mut cache, run_id, &req.messages, count);
         }
     }
 
-    /// 组装请求 payload。增量时 `messages` 只含新增后缀，并带 `history_base`；
+    /// 组装请求 payload。增量时先判定基准再仅序列化新增后缀（不重复序列化全量历史）；
     /// 定义性全量发送同样带 `history_base`（count == messages.len()），插件据此建缓存。
     fn build_payload(&self, run_id: &str, req: &LlmRequest) -> Value {
-        let mut payload = json!({
-            "messages": req.messages,
-            "tools": req.tools,
-            // 状态栏是独立协议字段：不进 messages（不破坏增量前缀/KV Cache），
-            // 由插件侧决定放到 system 尾部还是独立块。
-            "status_bar": req.status_bar,
-            "params": req.params,
-            "response_format": req.response_format,
-        });
         if !self.plugin.capabilities.incremental_history {
-            return payload;
+            return json!({
+                "messages": req.messages,
+                "tools": req.tools,
+                "status_bar": req.status_bar,
+                "params": req.params,
+                "response_format": req.response_format,
+            });
         }
         match self.base_of(run_id, req) {
             Some((id, count, total)) if total > count => {
-                payload["history_base"] = json!({ "id": id, "count": count });
-                payload["messages"] = json!(req.messages[count..]);
-                self.remember_suffix(run_id, req);
+                self.remember_suffix(run_id, req, count);
+                json!({
+                    "messages": &req.messages[count..],
+                    "tools": req.tools,
+                    "status_bar": req.status_bar,
+                    "params": req.params,
+                    "response_format": req.response_format,
+                    "history_base": { "id": id, "count": count },
+                })
             }
             _ => {
                 let id = self.remember_full(run_id, req);
-                payload["history_base"] = json!({ "id": id, "count": req.messages.len(), "defining": true });
+                json!({
+                    "messages": req.messages,
+                    "tools": req.tools,
+                    "status_bar": req.status_bar,
+                    "params": req.params,
+                    "response_format": req.response_format,
+                    "history_base": { "id": id, "count": req.messages.len(), "defining": true },
+                })
             }
         }
-        payload
     }
 
 }
@@ -304,6 +327,7 @@ impl RemoteLlm {
         if !self.breaker.allow() {
             return Err(AgentError::Pipeline(format!("{} circuit breaker open", self.label)));
         }
+        let mut payload_opt = Some(payload);
         let mut last_err = None;
         for attempt in 0..=self.retries {
             if attempt > 0 {
@@ -311,7 +335,12 @@ impl RemoteLlm {
                 eprintln!("[llm] {} attempt {} failed, retrying in {:?}", self.label, attempt, wait);
                 std::thread::sleep(wait);
             }
-            let p = payload.clone();
+            // 最后一次尝试（含 retries==0 的常见路径）直接 move payload，避免整包克隆。
+            let p = if attempt < self.retries {
+                payload_opt.as_ref().cloned().unwrap_or(Value::Null)
+            } else {
+                payload_opt.take().unwrap_or(Value::Null)
+            };
             let result = match on_delta {
                 Some(sink) => {
                     let mut on_payload = |v: &Value| -> Result<()> {
@@ -367,6 +396,10 @@ impl RemoteTool {
 impl Tool for RemoteTool {
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
+    }
+
+    fn manages_timeout(&self) -> bool {
+        true
     }
 
     fn invoke(&self, ctx: &CallCtx, args: &Value) -> Result<ToolResult> {
@@ -750,7 +783,7 @@ impl RemoteContextAssembler {
         }
     }
 
-    /// 增量 payload：首步定义性全量；追加式历史只发后缀。
+    /// 增量 payload：首步定义性全量；追加式历史先判基准再仅序列化新增后缀。
     /// `run_id` 为空（直接调用 `assemble` 的旧路径）时不做增量，保持原语义。
     fn build_payload(
         &self,
@@ -761,24 +794,34 @@ impl RemoteContextAssembler {
         budget_chars: usize,
         task_query: Option<&str>,
     ) -> Value {
-        let mut payload = context_base_payload(system, history, memory_notes, budget_chars, task_query);
         if run_id.is_empty() || !self.plugin.capabilities.incremental_history {
-            return payload;
+            return context_base_payload(system, history, memory_notes, budget_chars, task_query);
         }
-        let Ok(mut cache) = self.history.lock() else { return payload };
+        let Ok(mut cache) = self.history.lock() else {
+            return context_base_payload(system, history, memory_notes, budget_chars, task_query);
+        };
         match history_base(&mut cache, run_id, history) {
             Some((id, count, total)) if total > count => {
+                history_remember_suffix(&mut cache, run_id, history, count);
+                let mut payload = context_base_payload(
+                    system,
+                    &history[count..],
+                    memory_notes,
+                    budget_chars,
+                    task_query,
+                );
                 payload["history_base"] = json!({ "id": id, "count": count });
-                payload["messages"] = json!(&history[count..]);
-                history_remember_suffix(&mut cache, run_id, history);
+                payload
             }
             _ => {
                 let id = history_remember_full(&mut cache, run_id, history);
+                let mut payload =
+                    context_base_payload(system, history, memory_notes, budget_chars, task_query);
                 payload["history_base"] =
                     json!({ "id": id, "count": history.len(), "defining": true });
+                payload
             }
         }
-        payload
     }
 
     /// 插件回 `history_miss` 后的全量重发：开新基准线，消息全量。

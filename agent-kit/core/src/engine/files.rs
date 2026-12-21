@@ -130,6 +130,7 @@ impl Tool for FileReadTool {
     }
 
     fn invoke(&self, _ctx: &CallCtx, args: &Value) -> Result<ToolResult> {
+        use std::io::{Read, Seek, SeekFrom};
         let path = args.get("path").and_then(Value::as_str).unwrap_or("");
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let length = args.get("length").and_then(Value::as_u64).unwrap_or(MAX_READ as u64) as usize;
@@ -138,26 +139,48 @@ impl Tool for FileReadTool {
             Ok(p) => p,
             Err(e) => return Ok(ToolResult::error(e.to_string())),
         };
-        let content = match std::fs::read_to_string(&full) {
-            Ok(c) => c,
+        let mut file = match std::fs::File::open(&full) {
+            Ok(f) => f,
             Err(e) => return Ok(ToolResult::error(format!("cannot read '{path}': {e}"))),
         };
-
-        if offset >= content.len() {
+        let total_len = match file.metadata() {
+            Ok(m) => m.len() as usize,
+            Err(e) => return Ok(ToolResult::error(format!("cannot read '{path}': {e}"))),
+        };
+        if offset >= total_len {
             return Ok(ToolResult::error(format!(
-                "offset {offset} beyond file length {}; use offset 0 to read from start",
-                content.len()
+                "offset {offset} beyond file length {total_len}; use offset 0 to read from start"
             )));
         }
-        // 字节偏移可能落在多字节 UTF-8 字符内部（中文文件 + 模型算错 offset）——
-        // 直接切片会 panic 打掉基座；两端都回落到最近的字符边界再切。
-        let start = floor_char_boundary(&content, offset);
-        let end = ceil_char_boundary(&content, offset.saturating_add(length).min(content.len()));
-        let slice = &content[start..end];
-        let truncated = end < content.len();
+        // 按需 seek + 有界读取（最多前向回探 3 字节 + length + 后向延展 3 字节以对齐 UTF-8 字符边界），
+        // 避免对超大文件调用 read_to_string 造成整文件内存峰值。
+        let seek_start = offset.saturating_sub(3);
+        let delta = offset - seek_start;
+        let read_cap = delta.saturating_add(length).saturating_add(4).min(total_len - seek_start);
+        if let Err(e) = file.seek(SeekFrom::Start(seek_start as u64)) {
+            return Ok(ToolResult::error(format!("cannot read '{path}': {e}")));
+        }
+        let mut buf = Vec::with_capacity(read_cap.min(MAX_READ + 8));
+        if let Err(e) = file.take(read_cap as u64).read_to_end(&mut buf) {
+            return Ok(ToolResult::error(format!("cannot read '{path}': {e}")));
+        }
+        let mut start_rel = delta.min(buf.len());
+        while start_rel > 0 && (buf[start_rel] & 0xC0) == 0x80 {
+            start_rel -= 1;
+        }
+        let mut end_rel = delta.saturating_add(length).min(buf.len());
+        while end_rel < buf.len() && (buf[end_rel] & 0xC0) == 0x80 {
+            end_rel += 1;
+        }
+        let slice = match std::str::from_utf8(&buf[start_rel..end_rel]) {
+            Ok(s) => s,
+            Err(e) => return Ok(ToolResult::error(format!("cannot read '{path}': invalid UTF-8 ({e})"))),
+        };
+        let end = seek_start + end_rel;
+        let truncated = end < total_len;
         let mut text = String::from(slice);
         if truncated {
-            text.push_str(&format!("\n\n[truncated at byte {end}; file has {} bytes total; use offset={end} to read more]", content.len()));
+            text.push_str(&format!("\n\n[truncated at byte {end}; file has {total_len} bytes total; use offset={end} to read more]"));
         }
         Ok(ToolResult::ok(text))
     }
@@ -257,24 +280,6 @@ fn find_closest(content: &str, old: &str) -> Option<String> {
         }
     }
     best.map(|(_, s)| chars[s..s + target.len()].iter().collect())
-}
-
-/// 字节下标回落到最近的字符边界（向下取整）。
-fn floor_char_boundary(s: &str, mut i: usize) -> usize {
-    i = i.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-/// 字节下标回落到最近的字符边界（向上取整）。
-fn ceil_char_boundary(s: &str, mut i: usize) -> usize {
-    i = i.min(s.len());
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
 }
 
 pub struct FileWriteTool {

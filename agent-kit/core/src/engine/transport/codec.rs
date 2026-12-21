@@ -6,12 +6,17 @@ use crate::error::{AgentError, Result};
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 pub fn write_frame<W: Write + ?Sized>(w: &mut W, env: &Envelope) -> Result<()> {
-    let body = serde_json::to_vec(env)?;
-    if body.len() > MAX_FRAME {
-        return Err(AgentError::Pipeline(format!("frame too large: {} bytes", body.len())));
+    // 单缓冲合并 [4B 长度头 | JSON 体] 一次写出：避免 TCP_NODELAY 拆成 2 个 TCP 包，
+    // 且在 TLS SplitWriter 下只产生 1 次分配、1 次 channel 投递与 1 条 TLS 记录。
+    let mut frame = Vec::with_capacity(256);
+    frame.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut frame, env)?;
+    let body_len = frame.len() - 4;
+    if body_len > MAX_FRAME {
+        return Err(AgentError::Pipeline(format!("frame too large: {body_len} bytes")));
     }
-    w.write_all(&(body.len() as u32).to_be_bytes())?;
-    w.write_all(&body)?;
+    frame[..4].copy_from_slice(&(body_len as u32).to_be_bytes());
+    w.write_all(&frame)?;
     w.flush()?;
     Ok(())
 }

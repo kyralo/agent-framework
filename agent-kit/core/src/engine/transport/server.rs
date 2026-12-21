@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
+use std::io::BufReader;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -105,7 +106,7 @@ struct ConnInner {
 impl ConnInner {
     /// 发一帧：拆分模式走独立写端，串行模式走共享 Conn。
     fn write_env(&self, env: &Envelope) -> Result<()> {
-        if let Some(writer) = &self.split_writer {
+        let res = if let Some(writer) = &self.split_writer {
             let mut w = writer
                 .lock()
                 .map_err(|_| AgentError::Pipeline("connection writer poisoned".to_string()))?;
@@ -117,7 +118,13 @@ impl ConnInner {
             write_frame(&mut *w, env)
         } else {
             Err(AgentError::Pipeline("connection has no writer".to_string()))
+        };
+        if res.is_ok() {
+            crate::engine::metrics::shared_metrics()
+                .pipeline_messages_total
+                .fetch_add(1, Ordering::Relaxed);
         }
+        res
     }
 }
 
@@ -155,7 +162,8 @@ impl ConnInner {
         if let Ok(mut left) = self.permits.lock() {
             *left += 1;
         }
-        self.permits_cv.notify_all();
+        // 单次仅释放 1 个许可，用 notify_one 避免高并发下的惊群效应（close() 仍用 notify_all）。
+        self.permits_cv.notify_one();
     }
 
     /// 最近一次收到对端帧的时间（任何帧都算），心跳据此判定半开连接。
@@ -495,11 +503,15 @@ impl PluginConn {
 }
 
 /// 每个插件连接一个读线程：按请求 id 分发响应与增量，直到连接断开。
-fn read_loop<R: std::io::Read>(mut reader: R, inner: &ConnInner) {
+fn read_loop<R: std::io::Read>(reader: R, inner: &ConnInner) {
+    let mut reader = BufReader::with_capacity(64 * 1024, reader);
     loop {
         match read_frame(&mut reader) {
             Ok(Some(env)) => {
                 inner.touch();
+                crate::engine::metrics::shared_metrics()
+                    .pipeline_messages_total
+                    .fetch_add(1, Ordering::Relaxed);
                 match env.kind {
                     Kind::Response => {
                         let tx = inner.waiters.lock().ok().and_then(|mut w| w.remove(&env.id));
@@ -581,9 +593,34 @@ type Registry = Arc<Mutex<BTreeMap<String, Arc<PluginConn>>>>;
 /// 都会被内核误判为断开（慢 LLM 调用失败、空闲插件被关、空闲控制连接会关停基座）。
 pub const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 默认并发连接上限（防无界 thread::spawn 耗尽 OS 线程；可通过 AGENT_KIT_MAX_CONNECTIONS 覆盖）。
+const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+
+fn max_connections_from_env() -> usize {
+    std::env::var("AGENT_KIT_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_CONNECTIONS)
+}
+
+struct ConnCountGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnCountGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+        crate::engine::metrics::shared_metrics()
+            .connections_active
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone)]
 pub struct PipelineServer {
     plugins: Registry,
+    plugins_cv: Arc<Condvar>,
     addr: SocketAddr,
     shutdown: Arc<(Mutex<bool>, Condvar)>,
     /// 插件连接心跳间隔（零 = 关闭）。只有声明 heartbeat 能力的插件参与。
@@ -652,6 +689,7 @@ impl PipelineServer {
         let local = listener.local_addr()?;
         let server = PipelineServer {
             plugins: Arc::new(Mutex::new(BTreeMap::new())),
+            plugins_cv: Arc::new(Condvar::new()),
             addr: local,
             shutdown: Arc::new((Mutex::new(false), Condvar::new())),
             heartbeat,
@@ -659,9 +697,21 @@ impl PipelineServer {
             control: Arc::new(crate::engine::control::ControlHub::new()),
         };
         let handle = server.clone();
+        let max_conns = max_connections_from_env();
+        let active_conns = Arc::new(AtomicUsize::new(0));
         thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(stream) = conn else { continue };
+                if active_conns.fetch_add(1, Ordering::Relaxed) >= max_conns {
+                    active_conns.fetch_sub(1, Ordering::Relaxed);
+                    eprintln!("[pipeline] max connections ({max_conns}) reached; rejecting incoming socket");
+                    drop(stream);
+                    continue;
+                }
+                crate::engine::metrics::shared_metrics()
+                    .connections_active
+                    .fetch_add(1, Ordering::Relaxed);
+                let conn_guard = ConnCountGuard { active: active_conns.clone() };
                 // socket 层选项（TCP_NODELAY / 握手读超时）在 TLS 包裹前设置——两种流
                 // 都作用于底层 socket。超时只保护握手（等 hello 帧）；握手完成后由
                 // handle_connection 清除，慢响应/空闲由协议层 deadline 承载。
@@ -671,21 +721,27 @@ impl PipelineServer {
                 let handle = handle.clone();
                 let tokens = tokens.clone();
                 let tls = tls_config.clone();
-                thread::spawn(move || {
-                    let conn = match &tls {
-                        Some(cfg) => match super::tls::wrap_server(cfg, stream) {
-                            Ok(tls_stream) => super::tls::Conn::Tls(Box::new(tls_stream)),
-                            Err(e) => {
-                                eprintln!("[pipeline] TLS handshake failed: {e}");
-                                return;
-                            }
-                        },
-                        None => super::tls::Conn::Plain(stream),
-                    };
-                    if let Err(e) = handle_connection(conn, &manifest, &handle, &tokens) {
-                        eprintln!("[pipeline] connection ended: {e}");
-                    }
-                });
+                if let Err(e) = thread::Builder::new()
+                    .name("agentkit-conn".to_string())
+                    .spawn(move || {
+                        let _conn_guard = conn_guard;
+                        let conn = match &tls {
+                            Some(cfg) => match super::tls::wrap_server(cfg, stream) {
+                                Ok(tls_stream) => super::tls::Conn::Tls(Box::new(tls_stream)),
+                                Err(e) => {
+                                    eprintln!("[pipeline] TLS handshake failed: {e}");
+                                    return;
+                                }
+                            },
+                            None => super::tls::Conn::Plain(stream),
+                        };
+                        if let Err(e) = handle_connection(conn, &manifest, &handle, &tokens) {
+                            eprintln!("[pipeline] connection ended: {e}");
+                        }
+                    })
+                {
+                    eprintln!("[pipeline] failed to spawn connection thread: {e}");
+                }
             }
         });
         Ok(server)
@@ -725,15 +781,28 @@ impl PipelineServer {
         self.plugins.lock().ok()?.get(name).cloned()
     }
 
-    /// 等待指定插件全部连上，返回超时仍缺失的插件名。
+    /// 等待指定插件全部连上，返回超时仍缺失的插件名（基于 Condvar 唤醒，零轮询延迟）。
     pub fn wait_for(&self, names: &[String], timeout: Duration) -> Vec<String> {
+        if names.is_empty() {
+            return Vec::new();
+        }
         let deadline = Instant::now() + timeout;
+        let Ok(mut reg) = self.plugins.lock() else {
+            return names.to_vec();
+        };
         loop {
-            let missing: Vec<String> = names.iter().filter(|n| self.plugin(n).is_none()).cloned().collect();
-            if missing.is_empty() || Instant::now() >= deadline {
+            let missing: Vec<String> = names.iter().filter(|n| !reg.contains_key(n.as_str())).cloned().collect();
+            if missing.is_empty() {
                 return missing;
             }
-            thread::sleep(Duration::from_millis(20));
+            let now = Instant::now();
+            if now >= deadline {
+                return missing;
+            }
+            let Ok((next, _)) = self.plugins_cv.wait_timeout(reg, deadline - now) else {
+                return missing;
+            };
+            reg = next;
         }
     }
 }
@@ -864,5 +933,6 @@ fn handle_connection(
         .lock()
         .map_err(|_| AgentError::Pipeline("registry poisoned".to_string()))?
         .insert(conn.name.clone(), conn);
+    server.plugins_cv.notify_all();
     Ok(())
 }

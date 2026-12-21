@@ -18,6 +18,8 @@ import com.agentkit.sdk.spi.Tool;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -264,8 +266,8 @@ public final class PluginRuntime {
                 Thread.sleep(100);
             }
         }
-        in = socket.getInputStream();
-        out = socket.getOutputStream();
+        in = new BufferedInputStream(socket.getInputStream(), 64 * 1024);
+        out = new BufferedOutputStream(socket.getOutputStream(), 64 * 1024);
         handshake();
     }
 
@@ -346,7 +348,8 @@ public final class PluginRuntime {
      * request 交给线程池并发执行，cancel 标记对应的调用上下文，ping 立即回 pong。
      */
     public void serve() throws IOException {
-        executor = Executors.newCachedThreadPool(r -> {
+        // 使用按 maxInFlight 有界的线程池（与 Python SDK 一致），避免突发请求创建无界线程。
+        executor = Executors.newFixedThreadPool(maxInFlight, r -> {
             Thread t = new Thread(r, "agentkit-plugin-worker");
             t.setDaemon(true);
             return t;

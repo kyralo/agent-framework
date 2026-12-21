@@ -35,3 +35,8 @@ rustls-pki-types = { version = "1", features = ["std"] }
 webpki-roots = "1"
 ring = "0.17"
 rcgen = { version = "0.13", optional = true }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

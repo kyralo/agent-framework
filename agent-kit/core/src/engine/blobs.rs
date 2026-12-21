@@ -63,12 +63,26 @@ impl BlobStore {
     pub fn spill(&self, content: &str) -> Result<ResultRef> {
         let reference = ResultRef::of(content);
         let path = self.path_of(&reference.id)?;
+        // 内容寻址：同哈希文件已存在则跳过重写。
+        if path.is_file() {
+            return Ok(reference);
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| AgentError::Storage(format!("cannot create {}: {e}", parent.display())))?;
         }
-        fs::write(&path, content)
-            .map_err(|e| AgentError::Storage(format!("cannot write {}: {e}", path.display())))?;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = path.with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::write(&tmp, content)
+            .map_err(|e| AgentError::Storage(format!("cannot write {}: {e}", tmp.display())))?;
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(AgentError::Storage(format!("cannot rename {}: {e}", path.display())));
+        }
         Ok(reference)
     }
 
@@ -91,36 +105,58 @@ impl BlobStore {
         Ok(removed)
     }
 
-    /// 从 RunState 的消息历史中提取全部溢盘引用 id(用于 cleanup_orphans 的输入)。
+    fn extract_refs(text: &str, ids: &mut Vec<String>) {
+        let mut rest = text;
+        while let Some(pos) = rest.find("b-") {
+            rest = &rest[pos..];
+            let id: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect();
+            if id.len() > 10 {
+                // b- + 至少 16 hex
+                ids.push(id);
+            }
+            rest = &rest[2.min(rest.len())..];
+        }
+    }
+
+    /// 从 RunState 的消息历史与 notes 中提取全部溢盘引用 id（用于 blob journal / cleanup_orphans）。
     pub fn refs_in_state(state: &crate::contracts::RunState) -> Vec<String> {
         let mut ids = Vec::new();
         for m in &state.messages {
-            // 引用出现在两类位置:溢盘摘要文本(stored as reference b-xx)与 notes 里的提示
-            let text = &m.content;
-            let mut rest = text.as_str();
-            while let Some(pos) = rest.find("b-") {
-                rest = &rest[pos..];
-                let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-                if id.len() > 10 {  // b- + 至少 16 hex
-                    ids.push(id);
-                }
-                rest = &rest[2.min(rest.len())..];
-            }
+            Self::extract_refs(&m.content, &mut ids);
+        }
+        for note in &state.notes {
+            Self::extract_refs(note, &mut ids);
         }
         ids
     }
 
     pub fn read(&self, id: &str) -> Result<String> {
+        use std::io::Read;
         let path = self.path_of(id)?;
-        let text = fs::read_to_string(&path)
+        let file = fs::File::open(&path)
             .map_err(|e| AgentError::Storage(format!("cannot read reference '{id}': {e}")))?;
-        if text.len() > MAX_READ {
-            // 字节上限截断回落到 UTF-8 字符边界——字节切片在多字节字符内部会 panic
-            // （中文 blob + 256KB 上限即触发）。
-            let shown = crate::engine::truncate_utf8(&text, MAX_READ);
-            Ok(format!("{}…[{} of {} bytes shown]", shown, shown.len(), text.len()))
+        let total_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        // 仅读取至多 MAX_READ + 4 字节（保留 UTF-8 字符边界探测余量），避免把超大 blob 整份载入内存。
+        let mut buf = Vec::with_capacity(total_len.min(MAX_READ + 4));
+        file.take((MAX_READ + 4) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| AgentError::Storage(format!("cannot read reference '{id}': {e}")))?;
+        if total_len > MAX_READ || buf.len() > MAX_READ {
+            // 先按最大字节限回退到合法 UTF-8 字符边界，避免多字节字符被截断在 buf 尾部。
+            let mut valid_len = buf.len().min(MAX_READ);
+            while valid_len > 0 && std::str::from_utf8(&buf[..valid_len]).is_err() {
+                valid_len -= 1;
+            }
+            let shown = std::str::from_utf8(&buf[..valid_len])
+                .map_err(|e| AgentError::Storage(format!("invalid UTF-8 in reference '{id}': {e}")))?;
+            let total = total_len.max(buf.len());
+            Ok(format!("{shown}…[{} of {total} bytes shown]", shown.len()))
         } else {
-            Ok(text)
+            String::from_utf8(buf)
+                .map_err(|e| AgentError::Storage(format!("invalid UTF-8 in reference '{id}': {e}")))
         }
     }
 }
@@ -217,5 +253,44 @@ mod tests {
             std::path::PathBuf::from("/var/lib/agent-kit/blobs"),
             "blank override must fall back to the durable state dir"
         );
+    }
+
+    #[test]
+    fn refs_in_state_scans_both_messages_and_notes() {
+        let state = crate::contracts::RunState {
+            run_id: "r-1".into(),
+            parent_run_id: None,
+            session_id: "s-1".into(),
+            profile: "default".into(),
+            depth: 0,
+            input: "go".into(),
+            messages: vec![crate::contracts::Message::tool_result(
+                "c1",
+                "stored as reference b-1111111111111111 in message",
+            )],
+            notes: vec![
+                "dropped history stored as reference b-2222222222222222 in notes".into(),
+            ],
+            steps: 1,
+            cursor: crate::contracts::Cursor::AwaitModel,
+            status: crate::contracts::RunStatus::Running,
+            pending_calls: vec![],
+            answer: None,
+            suspended: None,
+            approved_call: None,
+            roles: vec![],
+            todos: vec![],
+            revisions: 0,
+            output_retries: 0,
+            used_tokens: 0,
+            used_cost_micros: 0,
+            started_at_ms: 0,
+            continue_session: false,
+            state_version: crate::contracts::RUN_STATE_VERSION,
+            failure: None,
+        };
+        let refs = BlobStore::refs_in_state(&state);
+        assert!(refs.contains(&"b-1111111111111111".to_string()), "{refs:?}");
+        assert!(refs.contains(&"b-2222222222222222".to_string()), "notes 里的溢盘引用不得漏扫: {refs:?}");
     }
 }

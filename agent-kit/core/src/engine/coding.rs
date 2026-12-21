@@ -245,7 +245,33 @@ impl Tool for CodeSearch {
         let mut stack = vec![root.clone()];
         let mut scanned = 0usize;
         let skip = |p: &std::path::Path| {
-            p.file_name().map(|n| n == ".git" || n == "target" || n == "node_modules").unwrap_or(false)
+            p.file_name()
+                .map(|n| {
+                    n == ".git"
+                        || n == "target"
+                        || n == "node_modules"
+                        || n == ".venv"
+                        || n == "venv"
+                        || n == "dist"
+                        || n == "build"
+                        || n == "__pycache__"
+                        || n == ".agent-kit-state"
+                })
+                .unwrap_or(false)
+        };
+        let ascii_query = query.is_ascii();
+        let q_bytes = query.as_bytes();
+        let contains_query = |line: &str| -> bool {
+            if ascii_query {
+                let lb = line.as_bytes();
+                if q_bytes.len() > lb.len() {
+                    return false;
+                }
+                lb.windows(q_bytes.len())
+                    .any(|w| w.eq_ignore_ascii_case(q_bytes))
+            } else {
+                line.to_lowercase().contains(&query)
+            }
         };
         'outer: while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -268,7 +294,7 @@ impl Tool for CodeSearch {
                     if !path_filter.is_empty() && !rel.contains(&path_filter) { continue; }
                     let Ok(text) = std::fs::read_to_string(&p) else { continue };
                     for (i, line) in text.lines().enumerate() {
-                        if line.to_lowercase().contains(&query) {
+                        if contains_query(line) {
                             hits.push(format!("{}:{}: {}", p.strip_prefix(&root).unwrap_or(&p).display(), i + 1, line.trim()));
                             if hits.len() >= max { break; }
                         }

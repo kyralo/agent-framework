@@ -41,44 +41,49 @@ pub struct BudgetAssembler;
 impl ContextAssembler for BudgetAssembler {
     fn assemble(&self, system: Option<&str>, history: &[Message], memory_notes: &[String], budget_chars: usize) -> crate::error::Result<Assembled> {
         let head = system_head(system.unwrap_or("You are a helpful agent."), memory_notes);
-        let budget = budget_chars.saturating_sub(head.content.len() + MSG_OVERHEAD).max(512);
+        let budget = budget_chars.saturating_sub(head.content.chars().count() + MSG_OVERHEAD).max(512);
 
         let mut msgs = history.to_vec();
         let original_len = msgs.len();
+        // 维护累计字符权重（O(N) 替代每轮重扫的 O(N²)）。
+        let mut total_used = used(&msgs);
         // 1) 超预算：从最旧开始，把过长的工具结果替换为占位符（截断不改条数，配对关系不动）。
-        let mut over = used(&msgs) > budget;
         let mut trimmed = 0;
         let mut i = 0;
-        while i < msgs.len() && over {
+        while i < msgs.len() && total_used > budget {
             if msgs[i].role == Role::Tool && (msgs[i].content.len() > TRIM_MIN || !msgs[i].parts.is_empty()) {
+                let old_w = msg_weight(&msgs[i]);
                 let n = msgs[i].content.len();
                 msgs[i].content = format!("[tool result trimmed: {n} chars]");
                 // 媒体块也一起丢：只截文本会让图片/文档继续占上下文。
                 msgs[i].parts.clear();
+                let new_w = msg_weight(&msgs[i]);
+                total_used = total_used.saturating_sub(old_w).saturating_add(new_w);
                 trimmed += 1;
-                over = used(&msgs) > budget;
             }
             i += 1;
         }
         // 2) 仍超：滚动窗口。窗口起点必须是 user/assistant，不能落在悬空的工具结果上。
         let mut start = 0;
-        while over && start + 1 < msgs.len() {
+        while total_used > budget && start + 1 < msgs.len() {
+            total_used = total_used.saturating_sub(msg_weight(&msgs[start]));
             start += 1;
             while start < msgs.len() && msgs[start].role == Role::Tool {
+                total_used = total_used.saturating_sub(msg_weight(&msgs[start]));
                 start += 1;
             }
-            over = used(&msgs[start..]) > budget;
         }
         let start = start.min(msgs.len().saturating_sub(1)); // 至少保留最后一条
 
-        let mut messages = Vec::with_capacity(msgs.len() - start + 1);
+        let dropped: Vec<Message> = msgs.drain(..start).collect();
+        let mut messages = Vec::with_capacity(msgs.len() + 1);
         messages.push(head);
-        messages.extend_from_slice(&msgs[start..]);
+        messages.extend(msgs);
         Ok(Assembled {
             messages,
             trimmed_tool_results: trimmed,
             dropped_messages: start.min(original_len),
-            dropped: msgs.drain(..start).collect(),
+            dropped,
             pruned_noise: 0,
             summarized: 0,
         })
@@ -98,14 +103,14 @@ fn system_head(system: &str, memory_notes: &[String]) -> Message {
     Message::system(text)
 }
 
+fn msg_weight(m: &Message) -> usize {
+    m.content.chars().count()
+        + m.parts.iter().map(|p| p.weight_chars()).sum::<usize>()
+        + MSG_OVERHEAD
+}
+
 fn used(msgs: &[Message]) -> usize {
-    msgs.iter()
-        .map(|m| {
-            m.content.chars().count()
-                + m.parts.iter().map(|p| p.weight_chars()).sum::<usize>()
-                + MSG_OVERHEAD
-        })
-        .sum()
+    msgs.iter().map(msg_weight).sum()
 }
 
 #[cfg(test)]
@@ -362,7 +367,7 @@ impl crate::contracts::TaskAwareAssembler for LayeredAssembler {
         task_query: &str,
     ) -> crate::error::Result<Assembled> {
         let head = system_head(system.unwrap_or("You are a helpful agent."), memory_notes);
-        let budget = budget_chars.saturating_sub(head.content.len() + MSG_OVERHEAD).max(512);
+        let budget = budget_chars.saturating_sub(head.content.chars().count() + MSG_OVERHEAD).max(512);
 
         let mut msgs = history.to_vec();
         let original_len = msgs.len();
@@ -370,62 +375,65 @@ impl crate::contracts::TaskAwareAssembler for LayeredAssembler {
         let mut summarized = 0usize;
 
         // 阈值触发：不超预算不压缩（自适应窗口——保留原始信息给初期信息收集）
-        let over = used(&msgs) > budget;
+        let mut total_used = used(&msgs);
 
-        if over {
+        if total_used > budget {
             // ---- 层 A：噪声直接删除（先于截断——已识别的噪声不值得截断保留）----
             for m in msgs.iter_mut() {
                 if m.role == Role::Tool && Self::is_noise(&m.content) && !m.content.contains(COMPRESSED_MARK) {
+                    let old_w = msg_weight(m);
                     m.content = format!("{} [noise removed]", COMPRESSED_MARK);
                     m.parts.clear();
+                    total_used = total_used.saturating_sub(old_w).saturating_add(msg_weight(m));
                     pruned += 1;
                 }
             }
-            let mut over1 = used(&msgs) > budget;
 
             // ---- 层 B：截断超长工具结果（保条数，配对关系不动）----
             let mut trimmed = 0;
             let mut i = 0;
-            while i < msgs.len() && over1 {
+            while i < msgs.len() && total_used > budget {
                 if msgs[i].role == Role::Tool
                     && (msgs[i].content.len() > TRIM_MIN || !msgs[i].parts.is_empty())
                     && !msgs[i].content.contains(COMPRESSED_MARK)
                 {
+                    let old_w = msg_weight(&msgs[i]);
                     let n = msgs[i].content.len();
                     msgs[i].content = format!("[tool result trimmed: {n} chars]");
                     msgs[i].parts.clear();
+                    total_used = total_used.saturating_sub(old_w).saturating_add(msg_weight(&msgs[i]));
                     trimmed += 1;
-                    over1 = used(&msgs) > budget;
                 }
                 i += 1;
             }
 
             // ---- 层 3：上下文感知 LLM 摘要（带查询意图 + 防重复标记 + 熔断）----
-            if over1 {
+            if total_used > budget {
                 if let Some((summary, count)) = self.summarize_old_turns(task_query, &msgs) {
                     // 把旧轮替换为一条摘要消息（不再回传原始轮次——缓存代价与 §2.7.3 权衡一致）
                     let cutoff = msgs.len().saturating_sub(4);
                     msgs.drain(..cutoff);
-                    msgs.insert(0, Message::system(summary.clone()));
+                    msgs.insert(0, Message::system(summary));
                     summarized = count;
-                    over1 = used(&msgs) > budget;
+                    total_used = used(&msgs);
                 }
             }
 
             // ---- 层 4：滚动窗口（最后手段）----
             let mut start = 0;
-            while over1 && start + 1 < msgs.len() {
+            while total_used > budget && start + 1 < msgs.len() {
+                total_used = total_used.saturating_sub(msg_weight(&msgs[start]));
                 start += 1;
                 while start < msgs.len() && msgs[start].role == Role::Tool {
+                    total_used = total_used.saturating_sub(msg_weight(&msgs[start]));
                     start += 1;
                 }
-                over1 = used(&msgs[start..]) > budget;
             }
             let start = start.min(msgs.len().saturating_sub(1));
             let dropped: Vec<Message> = msgs.drain(..start).collect();
             let mut messages = Vec::with_capacity(msgs.len() + 1);
             messages.push(head);
-            messages.extend_from_slice(&msgs);
+            messages.extend(msgs);
             return Ok(Assembled {
                 messages,
                 trimmed_tool_results: trimmed,
@@ -436,10 +444,10 @@ impl crate::contracts::TaskAwareAssembler for LayeredAssembler {
             });
         }
 
-        // 未超预算：透传
+        // 未超预算：透传（move 而非二次克隆）
         let mut messages = Vec::with_capacity(msgs.len() + 1);
         messages.push(head);
-        messages.extend_from_slice(&msgs);
+        messages.extend(msgs);
         Ok(Assembled {
             messages,
             trimmed_tool_results: 0,

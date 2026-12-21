@@ -138,18 +138,17 @@ pub fn serve_base(manifest_path: &str, listen: Option<&str>, exit_on_stdin_eof: 
                 // 时 fail-closed（依赖指标告警的部署不应带病启动）。
                 if std::env::var("AGENT_KIT_METRICS_REQUIRED").map(|v| v == "1").unwrap_or(false) {
                     return Err(AgentError::Pipeline(format!(
-                        "metrics bind failed on 127.0.0.1:{port}: {e} (AGENT_KIT_METRICS_REQUIRED=1)"
+                        "metrics bind failed on {metrics_bind}:{port}: {e} (AGENT_KIT_METRICS_REQUIRED=1)"
                     )));
                 }
-                crate::elog!("[metrics] WARNING: bind failed on 127.0.0.1:{port}: {e} — /metrics 不可用（设 AGENT_KIT_METRICS_REQUIRED=1 可改为启动失败）");
+                crate::elog!("[metrics] WARNING: bind failed on {metrics_bind}:{port}: {e} — /metrics 不可用（设 AGENT_KIT_METRICS_REQUIRED=1 可改为启动失败）");
             }
         }
     }
 
-    // SIGTERM / SIGINT 优雅关停：draining → 等在途运行 → 超时强退。
-    // 用 signal-hook iterator 的独立监视线程处理，回调只负责写入管道；
-    // 不在信号处理上下文中调用 eprintln!/Mutex 等非 async-signal-safe 操作。
-    let shutdown = Arc::new(ShutdownState::new());
+    // SIGTERM / SIGINT 优雅关停：复用 server.supervisor_state（与控制连接共享同一份
+    // draining / in_flight 状态，避免信号标记与控制面脱节）。
+    let shutdown = server.supervisor_state.clone();
     let sig_server = server.clone();
     let sig_shutdown = shutdown.clone();
     #[cfg(not(windows))]
@@ -315,12 +314,13 @@ fn serve_control_inner(
 fn request_loop(
     link: &Arc<ControlLink>,
     conn_writer: &SharedWriter,
-    mut read_conn: Option<Box<dyn std::io::Read + Send>>,
+    read_conn: Option<Box<dyn std::io::Read + Send>>,
     serial_reader: Option<Arc<Mutex<crate::engine::transport::tls::Conn>>>,
     rt: &Runtime,
     server: &PipelineServer,
     shutdown: &Arc<ShutdownState>,
 ) -> Result<()> {
+    let mut read_conn = read_conn.map(|r| std::io::BufReader::with_capacity(64 * 1024, r));
     let concurrent = read_conn.is_some();
     loop {
         let maybe_req = match &mut read_conn {
@@ -430,6 +430,29 @@ fn response_run_id(env: &Envelope) -> String {
     env.payload.get("run_id").and_then(Value::as_str).unwrap_or("").to_string()
 }
 
+struct InFlightGuard {
+    shutdown: Arc<ShutdownState>,
+}
+
+impl InFlightGuard {
+    fn enter(shutdown: &Arc<ShutdownState>) -> Self {
+        shutdown.in_flight.fetch_add(1, Ordering::SeqCst);
+        crate::engine::metrics::shared_metrics()
+            .in_flight
+            .fetch_add(1, Ordering::Relaxed);
+        InFlightGuard { shutdown: shutdown.clone() }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.shutdown.in_flight.fetch_sub(1, Ordering::SeqCst);
+        crate::engine::metrics::shared_metrics()
+            .in_flight
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// `agent.run` 的幂等入口：同一请求 id + 相同 payload 只启动一次。
 /// 重连后的重放会命中 Existing 并等待原运行结果；不同 payload 复用同一 id 直接拒绝。
 /// 响应由调用方写回**本连接**（不是共享 link）：原连接已断时写失败即可，
@@ -462,10 +485,8 @@ fn handle_run(
     let reply = if shutdown.draining.load(Ordering::SeqCst) {
         Envelope::failure(&req.id, "draining", "base is shutting down, not accepting new tasks")
     } else if let Some(input) = str_field(req, "input") {
-        shutdown.in_flight.fetch_add(1, Ordering::SeqCst);
-        let result = handle_run_inner(rt, req, before, input);
-        shutdown.in_flight.fetch_sub(1, Ordering::SeqCst);
-        result
+        let _guard = InFlightGuard::enter(shutdown);
+        handle_run_inner(rt, req, before, input)
     } else {
         bad_request(req, "payload.input (string) is required")
     };
@@ -489,7 +510,7 @@ fn handle_run_inner(rt: &Runtime, req: &Envelope, before: u64, input: &str) -> E
         continue_session: req.payload.get("continue_session").and_then(Value::as_bool).unwrap_or(false),
     };
     match run_loop::start(rt, request) {
-        Ok(state) => run_response(&req.id, &state, rt.bus.since(before)),
+        Ok(state) => run_response(&req.id, &state, rt.bus.since_for_tree(before, &state.run_id)),
         Err(e) => Envelope::failure(&req.id, "run_failed", &e.to_string()),
     }
 }
@@ -519,9 +540,8 @@ fn handle_resume(
         }
         BeginRequest::New => {}
     }
-    shutdown.in_flight.fetch_add(1, Ordering::SeqCst);
+    let _guard = InFlightGuard::enter(shutdown);
     let reply = handle_resume_inner(rt, req, before);
-    shutdown.in_flight.fetch_sub(1, Ordering::SeqCst);
     link.finish_request(&req.id, &response_run_id(&reply), reply.clone());
     reply
 }
@@ -534,7 +554,7 @@ fn handle_resume_inner(rt: &Runtime, req: &Envelope, before: u64) -> Envelope {
         return bad_request(req, "payload.approve (bool) is required");
     };
     match run_loop::resume(rt, token, approve) {
-        Ok(state) => run_response(&req.id, &state, rt.bus.since(before)),
+        Ok(state) => run_response(&req.id, &state, rt.bus.since_for_tree(before, &state.run_id)),
         Err(e) => Envelope::failure(&req.id, "resume_failed", &e.to_string()),
     }
 }
@@ -642,28 +662,7 @@ fn handle_attach(rt: &Runtime, link: &ControlLink, req: &Envelope) -> Envelope {
 
 /// 事件重放：`last_seq` 之后的事件，按运行树（root + 其 delegate 子运行）过滤。
 fn replay_events(rt: &Runtime, root_run_id: &str, last_seq: u64) -> Vec<crate::contracts::Event> {
-    let events = rt.bus.since(last_seq);
-    if root_run_id.is_empty() {
-        return events;
-    }
-    // 用完整历史建立父→子关系（子运行的 run_started 可能早于 last_seq）。
-    let history = rt.bus.history();
-    let mut tree = std::collections::HashSet::new();
-    tree.insert(root_run_id.to_string());
-    loop {
-        let before = tree.len();
-        for e in &history {
-            if let Some(parent) = e.parent_run_id() {
-                if tree.contains(parent) {
-                    tree.insert(e.run_id().to_string());
-                }
-            }
-        }
-        if tree.len() == before {
-            break;
-        }
-    }
-    events.into_iter().filter(|e| tree.contains(e.run_id())).collect()
+    rt.bus.since_for_tree(last_seq, root_run_id)
 }
 
 fn handle_cancel(rt: &Runtime, req: &Envelope) -> Envelope {

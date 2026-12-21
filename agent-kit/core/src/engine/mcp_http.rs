@@ -116,7 +116,8 @@ struct HttpResponseHead {
 pub(crate) struct HttpConn {
     endpoint: HttpEndpoint,
     headers: Vec<(String, String)>,
-    ca_pem: Option<String>,
+    /// 构造期构建并复用 TLS ClientConfig（避免每次 HTTPS 请求重复克隆 ~140 份 webpki 根证书并启用 session resumption）。
+    tls_cfg: Option<Arc<rustls::ClientConfig>>,
     session: Mutex<Option<String>>,
     protocol: Mutex<Option<String>>,
     seq: AtomicU64,
@@ -170,10 +171,15 @@ impl HttpConn {
                 "tools.mcp: non-loopback MCP servers require https:// + bearer token/Authorization".to_string(),
             ));
         }
+        let tls_cfg = if endpoint.tls {
+            Some(tls_config(ca_pem.as_deref()).map_err(AgentError::Manifest)?)
+        } else {
+            None
+        };
         Ok(HttpConn {
             endpoint,
             headers,
-            ca_pem,
+            tls_cfg,
             session: Mutex::new(None),
             protocol: Mutex::new(None),
             seq: AtomicU64::new(0),
@@ -217,7 +223,7 @@ impl HttpConn {
     }
 
     fn post(&self, body: &[u8], want_id: Option<u64>, timeout: Duration) -> Result<(u16, HttpResponseHead, Value)> {
-        let mut stream = connect(&self.endpoint, self.ca_pem.as_deref(), timeout)?;
+        let mut stream = connect(&self.endpoint, self.tls_cfg.as_ref(), timeout)?;
         let session = self.session.lock().ok().and_then(|s| s.clone());
         let protocol = self.protocol.lock().ok().and_then(|p| p.clone());
         let mut req = format!(
@@ -236,8 +242,11 @@ impl HttpConn {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         req.push_str("\r\n");
-        stream.write_all(req.as_bytes()).map_err(|e| AgentError::Pipeline(format!("MCP HTTP write failed: {e}")))?;
-        stream.write_all(body).map_err(|e| AgentError::Pipeline(format!("MCP HTTP write failed: {e}")))?;
+        // 单缓冲合并请求头与请求体一次写出。
+        let mut wire = Vec::with_capacity(req.len() + body.len());
+        wire.extend_from_slice(req.as_bytes());
+        wire.extend_from_slice(body);
+        stream.write_all(&wire).map_err(|e| AgentError::Pipeline(format!("MCP HTTP write failed: {e}")))?;
 
         let mut reader = BufReader::new(stream);
         let head = read_head(&mut reader)?;
@@ -279,7 +288,11 @@ impl HttpConn {
     }
 }
 
-fn connect(endpoint: &HttpEndpoint, ca_pem: Option<&str>, timeout: Duration) -> Result<Box<dyn ReadWrite>> {
+fn connect(
+    endpoint: &HttpEndpoint,
+    tls_cfg: Option<&Arc<rustls::ClientConfig>>,
+    timeout: Duration,
+) -> Result<Box<dyn ReadWrite>> {
     use std::net::ToSocketAddrs;
     let addr = format!("{}:{}", endpoint.host, endpoint.port);
     let connect_timeout = timeout.min(Duration::from_secs(30));
@@ -303,12 +316,15 @@ fn connect(endpoint: &HttpEndpoint, ca_pem: Option<&str>, timeout: Duration) -> 
             last_err.map(|e| e.to_string()).unwrap_or_else(|| "no address".to_string())
         ))
     })?;
+    let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(timeout)).map_err(|e| AgentError::Pipeline(e.to_string()))?;
     stream.set_write_timeout(Some(timeout)).map_err(|e| AgentError::Pipeline(e.to_string()))?;
     if !endpoint.tls {
         return Ok(Box::new(stream));
     }
-    let cfg = tls_config(ca_pem).map_err(AgentError::Pipeline)?;
+    let cfg = tls_cfg
+        .cloned()
+        .ok_or_else(|| AgentError::Pipeline("MCP HTTP missing TLS config".to_string()))?;
     let server = rustls::pki_types::ServerName::try_from(endpoint.host.trim_matches(['[', ']']).to_string())
         .map_err(|e| AgentError::Pipeline(format!("MCP HTTP invalid TLS server name: {e}")))?;
     let conn = rustls::ClientConnection::new(cfg, server)

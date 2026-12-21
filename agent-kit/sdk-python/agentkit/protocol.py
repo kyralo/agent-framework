@@ -124,15 +124,19 @@ def encode_frame(env: Envelope) -> bytes:
     return len(body).to_bytes(4, "big") + body
 
 
-def _read_exact(sock: socket.socket, n: int) -> Optional[bytes]:
-    """读满 n 字节；对端关闭（无论边界内外）返回 None，由调用方区分语义。"""
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
+def _read_exact(sock: socket.socket, n: int) -> Optional[bytearray]:
+    """读满 n 字节（recv_into + memoryview 零额外拼接拷贝）；对端关闭返回 None。"""
+    if n == 0:
+        return bytearray()
+    buf = bytearray(n)
+    view = memoryview(buf)
+    got = 0
+    while got < n:
+        r = sock.recv_into(view[got:], n - got)
+        if r == 0:
             return None
-        buf.extend(chunk)
-    return bytes(buf)
+        got += r
+    return buf
 
 
 def read_frame(sock: socket.socket) -> Optional[Envelope]:
@@ -140,13 +144,14 @@ def read_frame(sock: socket.socket) -> Optional[Envelope]:
     head = _read_exact(sock, 4)
     if head is None:
         return None
-    (n,) = int.from_bytes(head, "big"),
+    n = int.from_bytes(head, "big")
     if n > MAX_FRAME:
         raise ValueError("bad frame length: %d" % n)
     body = _read_exact(sock, n)
     if body is None:
         raise ConnectionError("connection closed mid-frame")
-    return Envelope.from_dict(json.loads(body.decode("utf-8")))
+    # Python 3.6+ json.loads 直接接受 bytes/bytearray，省去 body.decode("utf-8") 整份拷贝。
+    return Envelope.from_dict(json.loads(body))
 
 
 def write_frame(sock: socket.socket, env: Envelope) -> None:
